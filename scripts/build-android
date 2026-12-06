@@ -1,0 +1,238 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# -lt 1 || $# -gt 4 || ( $1 != reference && $1 != ondemand ) ]]; then
+    echo "Usage: $0 reference|ondemand [cpu|vulkan] [build-root] [llama.cpp checkout or URL]" >&2
+    echo "Env overrides: ANDROID_NDK_HOME, PPR_ANDROID_ABI (arm64-v8a), PPR_ANDROID_PLATFORM (android-31)," >&2
+    echo "               PPR_ANDROID_ARM_ARCH (armv8-a; set armv8.2-a+dotprod+fp16 for modern SoCs)," >&2
+    echo "               PPR_SQLITE_DIR, PPR_ALLOW_UNVERIFIED_SQLITE=0|1, PPR_BUILD_CLI_SERVER=0|1" >&2
+    exit 2
+fi
+
+project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+mode=$1
+backend=${2:-cpu}
+if [[ $backend != cpu && $backend != vulkan ]]; then
+    echo "Unsupported Android backend '$backend' (expected cpu or vulkan)" >&2
+    exit 2
+fi
+build_root=$(realpath -m -- "${3:-$project/build/android-$backend}")
+repository=${4:-https://github.com/ggml-org/llama.cpp.git}
+if [[ -d $repository ]]; then
+    repository=$(realpath -- "$repository")
+fi
+
+# shellcheck source=llama-pin.env
+source "$project/scripts/llama-pin.env"
+trace_patch="$project/engine/router-trace.patch"
+source_dir="$build_root/$mode/source"
+binary_dir="$build_root/$mode/cmake"
+mkdir -p -- "$build_root/$mode"
+exec 9>"$build_root/$mode/build.lock"
+flock 9
+
+# 1. Locate Android NDK toolchain
+ndk_home=${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}
+if [[ -z $ndk_home ]]; then
+    while IFS= read -r cand; do
+        if [[ -f "$cand/build/cmake/android.toolchain.cmake" ]]; then
+            ndk_home=$cand
+            break
+        fi
+    done < <(printf '%s\n' "${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}"/ndk/* /opt/android-ndk* 2>/dev/null | sort -Vr)
+fi
+if [[ -z $ndk_home || ! -f "$ndk_home/build/cmake/android.toolchain.cmake" ]]; then
+    echo "Android NDK not found. Set ANDROID_NDK_HOME to an NDK root containing build/cmake/android.toolchain.cmake." >&2
+    exit 1
+fi
+android_abi=${PPR_ANDROID_ABI:-arm64-v8a}
+android_platform=${PPR_ANDROID_PLATFORM:-android-31}
+android_arm_arch=${PPR_ANDROID_ARM_ARCH:-armv8-a}
+
+# 2. Prepare pinned llama.cpp source tree (strict 0 ggml/ diff)
+printf '%s  %s\n' "$trace_patch_sha256" "$trace_patch" | sha256sum --check
+if [[ ! -d $source_dir ]]; then
+    staging=$(mktemp -d "$build_root/$mode/source.XXXXXXXX")
+    trap 'rm -rf -- "$staging"' EXIT
+    git -C "$staging" init --quiet
+    git -C "$staging" fetch --no-tags --depth=1 "$repository" "$commit"
+    git -C "$staging" switch --detach FETCH_HEAD
+    test "$(git -C "$staging" rev-parse 'HEAD^{tree}')" = "$base_tree"
+    git -C "$staging" apply --index "$trace_patch"
+    test "$(git -C "$staging" write-tree)" = "$reference_tree"
+    if [[ $mode == ondemand ]]; then
+        git -C "$staging" apply --index "$project/engine/llama-cpu-ondemand.patch"
+    fi
+    mv -- "$staging" "$source_dir"
+    trap - EXIT
+fi
+
+test "$(git -C "$source_dir" rev-parse HEAD)" = "$commit"
+test -z "$(git -C "$source_dir" status --porcelain --untracked-files=all | awk 'substr($0,2,1)!=" "')"
+tree=$(git -C "$source_dir" write-tree)
+ondemand=OFF
+adapter_patch_sha256=none
+if [[ $mode == reference ]]; then
+    test "$tree" = "$reference_tree"
+else
+    ondemand=ON
+    adapter_patch_sha256=$(sha256sum "$project/engine/llama-cpu-ondemand.patch" | cut -d ' ' -f1)
+    staged_index=$(mktemp "$build_root/$mode/index.XXXXXXXX")
+    trap 'rm -f -- "$staged_index" "$staged_index.lock"' EXIT
+    GIT_INDEX_FILE="$staged_index" git -C "$source_dir" read-tree "$reference_tree"
+    GIT_INDEX_FILE="$staged_index" git -C "$source_dir" apply --cached "$project/engine/llama-cpu-ondemand.patch"
+    if [[ $tree != "$(GIT_INDEX_FILE="$staged_index" git -C "$source_dir" write-tree)" ]]; then
+        echo "Engine patch changed. Choose a new build root or remove the generated $source_dir checkout." >&2
+        exit 1
+    fi
+    if [[ "$(git -C "$source_dir" rev-parse "$reference_tree:ggml")" != "$(git -C "$source_dir" rev-parse "$tree:ggml")" ]]; then
+        echo "Forbidden ggml/ modification detected in engine tree (0 ggml/ diff invariant violated)." >&2
+        exit 1
+    fi
+fi
+
+# 3. Resolve pinned SQLite 3.50.3 amalgamation (standalone)
+sqlite_ver=3500300
+sqlite_url="https://www.sqlite.org/2025/sqlite-amalgamation-${sqlite_ver}.zip"
+sqlite_zip_sha256="9ad6d16cbc1df7cd55c8b55127c82a9bca5e9f287818de6dc87e04e73599d754"
+sqlite_c_sha256="4946267f79081e3abbca035ec48a6ad95edab6a59c3c300224226e2689b852fe"
+sqlite_h_sha256="cca50ac4a1326697f34a4f99835374d326db17b5890cfab7cf5704d46ca6cc87"
+
+sqlite_dir=${PPR_SQLITE_DIR:-}
+if [[ -z $sqlite_dir ]]; then
+    deps_root="$project/build/.deps"
+    mkdir -p -- "$deps_root"
+    sqlite_dir="$deps_root/sqlite-${sqlite_ver}"
+    (
+        exec 8>"$deps_root/sqlite.lock"
+        flock 8
+        if [[ ! -f "$sqlite_dir/sqlite3.c" || ! -f "$sqlite_dir/sqlite3.h" ]]; then
+            tmp_dir=$(mktemp -d "$deps_root/sqlite-${sqlite_ver}.XXXXXXXX")
+            trap 'rm -rf -- "$tmp_dir"' EXIT
+            tmp_zip="$tmp_dir/sqlite.zip"
+            curl -fLsS "$sqlite_url" -o "$tmp_zip"
+            printf '%s  %s\n' "$sqlite_zip_sha256" "$tmp_zip" | sha256sum --check
+            python3 - "$tmp_zip" "$tmp_dir" <<'PY'
+import sys, zipfile
+from pathlib import Path
+zpath, outdir = Path(sys.argv[1]), Path(sys.argv[2])
+with zipfile.ZipFile(zpath) as zf:
+    for name in zf.namelist():
+        base = Path(name).name
+        if base in ("sqlite3.c", "sqlite3.h"):
+            (outdir / base).write_bytes(zf.read(name))
+PY
+            rm -f -- "$tmp_zip"
+            printf '%s  %s\n%s  %s\n' \
+                "$sqlite_c_sha256" "$tmp_dir/sqlite3.c" \
+                "$sqlite_h_sha256" "$tmp_dir/sqlite3.h" | sha256sum --check
+            rm -rf -- "$sqlite_dir"
+            mv -- "$tmp_dir" "$sqlite_dir"
+            trap - EXIT
+        fi
+    )
+fi
+sqlite_dir=$(realpath -- "$sqlite_dir")
+if [[ ${PPR_ALLOW_UNVERIFIED_SQLITE:-0} != 1 ]]; then
+    printf '%s  %s\n%s  %s\n' \
+        "$sqlite_c_sha256" "$sqlite_dir/sqlite3.c" \
+        "$sqlite_h_sha256" "$sqlite_dir/sqlite3.h" | sha256sum --check
+fi
+
+# 4. Backend-specific flags (CPU vs Adreno/Mali Vulkan UMA)
+vk_flags=(-DPPR_VULKAN=OFF -DGGML_VULKAN=OFF)
+if [[ $backend == vulkan ]]; then
+    glslc_bin=${Vulkan_GLSLC_EXECUTABLE:-}
+    if [[ -z $glslc_bin ]]; then
+        if [[ -x "$ndk_home/shader-tools/linux-x86_64/glslc" ]]; then
+            glslc_bin="$ndk_home/shader-tools/linux-x86_64/glslc"
+        elif command -v glslc >/dev/null 2>&1; then
+            glslc_bin=$(command -v glslc)
+        fi
+    fi
+    if [[ -z $glslc_bin || ! -x $glslc_bin ]]; then
+        echo "glslc not found for Android Vulkan build (checked $ndk_home/shader-tools/linux-x86_64/glslc and PATH)." >&2
+        exit 1
+    fi
+
+    spirv_arg=()
+    if [[ -n ${SPIRV_Headers_DIR:-} ]]; then
+        spirv_arg=(-DSPIRV-Headers_DIR="$SPIRV_Headers_DIR")
+    else
+        ndk_spirv="$ndk_home/sources/third_party/shaderc/third_party/spirv-tools/external/spirv-headers/include"
+        if [[ -f "$ndk_spirv/spirv/unified1/spirv.hpp" ]]; then
+            shim_dir="$build_root/$mode/spirv-headers-cmake"
+            mkdir -p -- "$shim_dir"
+            cat > "$shim_dir/SPIRV-HeadersConfig.cmake" <<EOF
+if(NOT TARGET SPIRV-Headers::SPIRV-Headers)
+    add_library(SPIRV-Headers::SPIRV-Headers INTERFACE IMPORTED)
+    set_target_properties(SPIRV-Headers::SPIRV-Headers PROPERTIES
+        INTERFACE_INCLUDE_DIRECTORIES "$ndk_spirv")
+endif()
+include_directories(SYSTEM "$ndk_spirv")
+set(SPIRV-Headers_FOUND TRUE)
+EOF
+            spirv_arg=(-DSPIRV-Headers_DIR="$shim_dir")
+        fi
+    fi
+
+    vk_hdr_arg=()
+    vk_hpp_root=${VULKAN_HPP_INCLUDE_DIR:-}
+    if [[ -z $vk_hpp_root ]]; then
+        for cand in "${VULKAN_SDK:-}/include" /usr/include /usr/local/include; do
+            if [[ -f "$cand/vulkan/vulkan.hpp" ]]; then
+                vk_hpp_root=$cand
+                break
+            fi
+        done
+    fi
+    if [[ -z $vk_hpp_root || ! -f "$vk_hpp_root/vulkan/vulkan.hpp" ]]; then
+        echo "vulkan/vulkan.hpp (Vulkan-Hpp C++ headers) not found. Install vulkan-headers or set VULKAN_HPP_INCLUDE_DIR." >&2
+        exit 1
+    fi
+    vk_hpp_root=$(realpath -- "$vk_hpp_root")
+    vk_hdr_shim="$build_root/$mode/vulkan-headers"
+    mkdir -p -- "$vk_hdr_shim"
+    ln -sfn "$vk_hpp_root/vulkan" "$vk_hdr_shim/vulkan"
+    if [[ -d "$vk_hpp_root/vk_video" ]]; then
+        ln -sfn "$vk_hpp_root/vk_video" "$vk_hdr_shim/vk_video"
+    fi
+    vk_hdr_arg=(-DVulkan_INCLUDE_DIR="$vk_hdr_shim")
+
+    vk_flags=(
+        -DPPR_VULKAN=ON
+        -DGGML_VULKAN=ON
+        -DVulkan_GLSLC_EXECUTABLE="$glslc_bin"
+        "${vk_hdr_arg[@]}"
+        "${spirv_arg[@]}"
+    )
+fi
+
+cli_server_flag=OFF
+extra_targets=()
+if [[ ${PPR_BUILD_CLI_SERVER:-0} == 1 ]]; then
+    cli_server_flag=ON
+    extra_targets=(llama-cli llama-server)
+fi
+
+cmake -S "$project" -B "$binary_dir" -G Ninja \
+    -DCMAKE_TOOLCHAIN_FILE="$ndk_home/build/cmake/android.toolchain.cmake" \
+    -DANDROID_ABI="$android_abi" \
+    -DANDROID_PLATFORM="$android_platform" \
+    -DANDROID_STL=c++_static \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DPPR_LLAMA_SOURCE="$source_dir" -DPPR_ENGINE_COMMIT="$commit" -DPPR_ENGINE_TREE="$tree" \
+    -DPPR_ADAPTER_PATCH_SHA256="$adapter_patch_sha256" -DPPR_ON_DEMAND="$ondemand" \
+    -DPPR_PORTABLE_DEPS=ON -DPPR_SQLITE_DIR="$sqlite_dir" \
+    -DPPR_HIP=OFF -DPPR_CUDA=OFF \
+    "${vk_flags[@]}" \
+    -DBUILD_SHARED_LIBS=ON -DLLAMA_USE_SYSTEM_GGML=OFF -DGGML_CPU=ON \
+    -DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH="$android_arm_arch" \
+    -DGGML_HIP=OFF -DGGML_CUDA=OFF \
+    -DGGML_OPENMP=OFF -DGGML_BLAS=OFF -DGGML_BACKEND_DL=OFF -DGGML_CCACHE=OFF \
+    -DGGML_CPU_REPACK=OFF \
+    -DLLAMA_BUILD_COMMON="$cli_server_flag" -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_TESTS=OFF \
+    -DLLAMA_BUILD_TOOLS="$cli_server_flag" -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER="$cli_server_flag" \
+    -DLLAMA_BUILD_UI=OFF -DLLAMA_BUILD_MTMD=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_LLGUIDANCE=OFF
+
+cmake --build "$binary_dir" --target ppr-replay ppr-inspect ppr-train ppr-typec-probe "${extra_targets[@]}" --parallel "$(nproc)"

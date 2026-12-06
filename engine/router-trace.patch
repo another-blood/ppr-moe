@@ -1,0 +1,382 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 426c487..cd51cd7 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -29,6 +29,7 @@ set(LLAMA_CORE_SOURCES
+     llama-kv-cache-dsv4.cpp
+     llama-memory.cpp
+     llama-moe-cache.cpp
++    ppr-trace.cpp
+     llama-memory-hybrid.cpp
+     llama-memory-hybrid-iswa.cpp
+     llama-memory-hybrid-idx.cpp
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 394e39d..e26fdf4 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -14,6 +14,8 @@
+ #include "llama-sampler.h"
+ #include "llama.h"
+ 
++#include "ppr-trace.h"
++
+ #include <algorithm>
+ #include <cinttypes>
+ #include <cmath>
+@@ -1853,6 +1855,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+ 
+         //const auto t_start_us = ggml_time_us();
+ 
++        // PPR: the previous graph (and its traced tensors) is about to be replaced
++        ppr_trace_clear();
++
+         gf = model.build_graph(gparams);
+ 
+         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+@@ -1889,6 +1894,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         return nullptr;
+     }
+ 
++    // PPR: export the real router tensors of the traced layer (CPU read-back)
++    if (ppr_trace_active()) {
++        ggml_backend_sched_synchronize(sched.get());
++        if (!ubatch.token || !ppr_trace_dump(ubatch.token, (int32_t) ubatch.n_tokens)) {
++            LLAMA_LOG_ERROR("%s: PPR trace capture failed\n", __func__);
++            ret = GGML_STATUS_FAILED;
++            return nullptr;
++        }
++    }
++
+     ret = GGML_STATUS_SUCCESS;
+ 
+     return res;
+@@ -3155,6 +3170,12 @@ ggml_status llama_context::graph_compute(
+ 
+     copy_experts.reset();
+ 
++    // PPR: snapshot the traced router tensors as their nodes are computed; the
++    // graph allocator may reuse their buffers before the graph finishes.
++    if (ppr_trace_active()) {
++        ggml_backend_sched_set_eval_callback(sched.get(), ppr_trace_eval_callback, nullptr);
++    }
++
+     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+     if (status != GGML_STATUS_SUCCESS) {
+         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 0f7d8ab..6811c1e 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -17,6 +17,8 @@
+ #include "llama-memory-hybrid-iswa.h"
+ #include "llama-memory-recurrent.h"
+ 
++#include "ppr-trace.h"
++
+ #include <cassert>
+ #include <cmath>
+ #include <algorithm>
+@@ -2423,6 +2425,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         cb(weights, "ffn_moe_weights_scaled", il);
+     }
+ 
++    // Capture actual compute nodes, not possibly skipped view/reshape nodes.
++    // The copies are also used by the FFN, so the recorded values and the
++    // router decisions consumed by the experts belong to the same ubatch.
++    if (ppr_trace_wants_layer(il)) {
++        cur              = ggml_cont(ctx0, cur);
++        weights          = ggml_cont(ctx0, weights);
++        selected_experts = ggml_cont(ctx0, selected_experts);
++    }
++    ppr_trace_register(il, cur, selected_experts, weights);
++
+     //call early so that topk-moe can be used
+     ggml_build_forward_expand(gf, weights);
+ 
+diff --git a/src/ppr-trace.cpp b/src/ppr-trace.cpp
+new file mode 100644
+index 0000000..2cc8a13
+--- /dev/null
++++ b/src/ppr-trace.cpp
+@@ -0,0 +1,235 @@
++// PPR router trace export implementation.  See ppr-trace.h.
++#include "ppr-trace.h"
++
++#include "ggml-backend.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++namespace {
++
++struct trace_point {
++    int           layer  = -1;
++    ggml_tensor * cur     = nullptr;
++    ggml_tensor * ids     = nullptr;
++    ggml_tensor * weights = nullptr;
++
++    // Snapshots taken at node-execution time (see ppr_trace_eval_callback):
++    // the graph allocator may reuse these buffers later in the same graph.
++    std::vector<float>   cur_data;
++    std::vector<int32_t> ids_data;
++    std::vector<float>   weights_data;
++    bool got_cur     = false;
++    bool got_ids     = false;
++    bool got_weights = false;
++};
++
++// Only one model/context is traced per process; the driver creates the
++// contexts serially and points PPR_TRACE_OUT at a per-case file.
++std::vector<trace_point> g_points;
++int                      g_target_layer = -2;  // -2 = not resolved yet
++std::string              g_last_out;
++int64_t                  g_step = 0;
++
++int target_layer() {
++    if (g_target_layer == -2) {
++        const char * s = std::getenv("PPR_TRACE_LAYER");
++        g_target_layer = (s && s[0]) ? std::atoi(s) : -1;
++    }
++    return g_target_layer;
++}
++
++bool write_all(FILE * f, const void * p, size_t n) {
++    return n == 0 || std::fwrite(p, 1, n, f) == n;
++}
++
++void reset_snapshots(trace_point & p) {
++    p.got_cur = p.got_ids = p.got_weights = false;
++}
++
++}  // namespace
++
++bool ppr_trace_wants_layer(int layer) {
++    return target_layer() >= 0 && layer == target_layer();
++}
++
++void ppr_trace_clear() {
++    g_points.clear();
++}
++
++void ppr_trace_register(int layer, ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * weights) {
++    if (layer != target_layer()) {
++        return;
++    }
++    for (auto & p : g_points) {
++        if (p.layer == layer) {
++            p.cur = cur;
++            p.ids = ids;
++            p.weights = weights;
++            reset_snapshots(p);
++            return;
++        }
++    }
++    trace_point p;
++    p.layer = layer;
++    p.cur = cur;
++    p.ids = ids;
++    p.weights = weights;
++    g_points.push_back(std::move(p));
++}
++
++bool ppr_trace_active() {
++    if (target_layer() < 0) {
++        return false;
++    }
++    for (const auto & p : g_points) {
++        if (p.layer == target_layer() && p.cur && p.ids && p.weights) {
++            return true;
++        }
++    }
++    return false;
++}
++
++bool ppr_trace_eval_callback(ggml_tensor * t, bool ask, void * user_data) {
++    (void) user_data;
++    if (target_layer() < 0) {
++        return false;
++    }
++    for (auto & p : g_points) {
++        if (p.layer != target_layer()) {
++            continue;
++        }
++        if (ask) {
++            // request the after-compute call for a tensor that is not yet captured
++            if ((t == p.cur && !p.got_cur) ||
++                (t == p.ids && !p.got_ids) ||
++                (t == p.weights && !p.got_weights)) {
++                return true;
++            }
++            continue;
++        }
++        // t has just been computed and its backend is synchronized
++        if (t == p.cur && !p.got_cur) {
++            if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
++                return false;
++            }
++            p.cur_data.resize((size_t) ggml_nelements(t));
++            ggml_backend_tensor_get(t, p.cur_data.data(), 0, p.cur_data.size() * sizeof(float));
++            p.got_cur = true;
++            return true;
++        }
++        if (t == p.ids && !p.got_ids) {
++            if (t->type != GGML_TYPE_I32 || !ggml_is_contiguous(t)) {
++                return false;
++            }
++            p.ids_data.resize((size_t) ggml_nelements(t));
++            ggml_backend_tensor_get(t, p.ids_data.data(), 0, p.ids_data.size() * sizeof(int32_t));
++            p.got_ids = true;
++            return true;
++        }
++        if (t == p.weights && !p.got_weights) {
++            if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
++                return false;
++            }
++            p.weights_data.resize((size_t) ggml_nelements(t));
++            ggml_backend_tensor_get(t, p.weights_data.data(), 0, p.weights_data.size() * sizeof(float));
++            p.got_weights = true;
++            return true;
++        }
++    }
++    return false;
++}
++
++bool ppr_trace_dump(const int32_t * tokens, int32_t n_tokens) {
++    if (!ppr_trace_active() || !tokens || n_tokens <= 0) {
++        return false;
++    }
++
++    const char * out = std::getenv("PPR_TRACE_OUT");
++    if (!out || !out[0]) {
++        return false;
++    }
++
++    trace_point * tp = nullptr;
++    for (auto & p : g_points) {
++        if (p.layer == target_layer()) {
++            tp = &p;
++            break;
++        }
++    }
++    if (!tp) {
++        return false;
++    }
++
++    if (!tp->got_cur || !tp->got_ids || !tp->got_weights) {
++        std::fprintf(stderr, "ppr-trace: incomplete snapshot (cur=%d ids=%d weights=%d)\n",
++                     (int) tp->got_cur, (int) tp->got_ids, (int) tp->got_weights);
++        return false;
++    }
++
++    const int64_t n_embd = tp->cur->ne[0];
++    const int64_t n_tok  = tp->cur->ne[1];
++    const int64_t n_used = tp->ids->ne[0];
++
++    if (n_tok != n_tokens || n_embd <= 0 || n_used <= 0 ||
++        tp->cur->ne[2] != 1 || tp->cur->ne[3] != 1 ||
++        tp->ids->ne[1] != n_tok || tp->ids->ne[2] != 1 || tp->ids->ne[3] != 1 ||
++        tp->weights->ne[0] != 1 || tp->weights->ne[1] != n_used ||
++        tp->weights->ne[2] != n_tok || tp->weights->ne[3] != 1) {
++        std::fprintf(stderr, "ppr-trace: ubatch/tensor shape mismatch (%lld vs %d tokens)\n",
++                     (long long) n_tok, n_tokens);
++        return false;
++    }
++    if (tp->cur_data.size() != (size_t) n_embd * n_tok ||
++        tp->ids_data.size() != (size_t) n_used * n_tok ||
++        tp->weights_data.size() != (size_t) n_used * n_tok) {
++        std::fprintf(stderr, "ppr-trace: snapshot size mismatch\n");
++        return false;
++    }
++
++    if (g_last_out != out) {
++        g_last_out = out;
++        g_step = 0;
++    }
++
++    FILE * f = std::fopen(out, "ab");
++    if (!f) {
++        std::fprintf(stderr, "ppr-trace: cannot open %s\n", out);
++        return false;
++    }
++
++    const char    magic[4] = { 'P', 'P', 'R', 'T' };
++    const int32_t version  = 1;
++    const int32_t layer    = tp->layer;
++    const int32_t nt       = (int32_t) n_tok;
++    const int32_t k        = (int32_t) n_used;
++    const int32_t ne       = (int32_t) n_embd;
++    const int32_t flags    = 0;
++    const int64_t step     = g_step++;
++
++    bool ok = write_all(f, magic, sizeof(magic)) &&
++              write_all(f, &version, sizeof(version)) &&
++              write_all(f, &layer, sizeof(layer)) &&
++              write_all(f, &nt, sizeof(nt)) &&
++              write_all(f, &k, sizeof(k)) &&
++              write_all(f, &ne, sizeof(ne)) &&
++              write_all(f, &flags, sizeof(flags)) &&
++              write_all(f, &step, sizeof(step)) &&
++              write_all(f, tokens, (size_t) n_tokens * sizeof(int32_t)) &&
++              write_all(f, tp->ids_data.data(), tp->ids_data.size() * sizeof(int32_t)) &&
++              write_all(f, tp->weights_data.data(), tp->weights_data.size() * sizeof(float)) &&
++              write_all(f, tp->cur_data.data(), tp->cur_data.size() * sizeof(float));
++
++    if (std::fclose(f) != 0) {
++        ok = false;
++    }
++    if (!ok) {
++        std::fprintf(stderr, "ppr-trace: write failed for %s\n", out);
++    }
++
++    reset_snapshots(*tp);
++    return ok;
++}
+diff --git a/src/ppr-trace.h b/src/ppr-trace.h
+new file mode 100644
+index 0000000..3dcc82f
+--- /dev/null
++++ b/src/ppr-trace.h
+@@ -0,0 +1,40 @@
++// PPR router trace export (E2 real-trace supplement).
++//
++// Captures, for one MoE layer selected by the PPR_TRACE_LAYER environment
++// variable, the real router inputs/outputs of a forward pass:
++//   - cur     : FFN input hidden state, [n_embd, n_tokens] F32
++//   - ids     : top-k selected expert ids, [n_expert_used, n_tokens] I32
++//   - weights : post-norm router weights, [1, n_expert_used, n_tokens] F32
++//
++// On every ubatch compute the tensors are exported (appended as one binary
++// record) to the file named by PPR_TRACE_OUT.  Records are only written when
++// both environment variables are set; with PPR_TRACE_LAYER unset the hook is
++// inert.
++#pragma once
++
++#include "ggml.h"
++
++#include <cstdint>
++
++// Forget trace points registered by a previous graph build.
++void ppr_trace_clear();
++
++// True when PPR_TRACE_LAYER selects this layer (used to make the traced
++// tensors contiguous before they are registered).
++bool ppr_trace_wants_layer(int layer);
++
++// Register the layer tensors while the graph is being built.  Only the layer
++// equal to PPR_TRACE_LAYER is kept.
++void ppr_trace_register(int layer, ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * weights);
++
++// True when a trace point for the requested layer has been registered.
++bool ppr_trace_active();
++
++// Export the registered tensors.  The backend must be synchronized by the
++// caller before this is invoked. `tokens` must contain the ubatch tokens.
++bool ppr_trace_dump(const int32_t * tokens, int32_t n_tokens);
++
++// Scheduler eval callback used to snapshot each traced tensor right after its
++// node is computed: the graph allocator is free to reuse those buffers later
++// in the same graph, so reading them after the whole graph has run is unsafe.
++bool ppr_trace_eval_callback(ggml_tensor * t, bool ask, void * user_data);

@@ -1,0 +1,298 @@
+#pragma once
+
+#include "ppr/device_backend.hpp"
+#include "ppr/expert_source.hpp"
+#include "ppr/pinned_ring.hpp"
+#include "ppr/slot_pool.hpp"
+
+#include <array>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace ppr {
+
+struct DeviceVramBudgetOptions {
+    std::uint64_t resident_non_expert_bytes = 0;
+    std::uint64_t kv_and_ssm_bytes = 0;
+    std::uint64_t compute_workspace_bytes = 0;
+    // 0 = auto-resolved from desktop_guard (2 GiB when desktop guard active, 256 MiB headless CLI).
+    std::uint64_t safety_headroom_bytes = 0;
+    std::uint64_t cs_budget_cap_bytes = 0; // 0 = no extra cap beyond available VRAM & model size
+    DesktopVramGuardMode desktop_guard = DesktopVramGuardMode::auto_detect;
+    // Optional probe override for deterministic tests; nullptr runs live probe_desktop_environment().
+    const DesktopEnvironmentProbe * desktop_probe_override = nullptr;
+};
+
+struct DeviceVramBudgetPlan {
+    std::uint64_t total_vram_bytes = 0;
+    std::uint64_t observed_free_vram_bytes = 0;
+    std::uint64_t resident_non_expert_bytes = 0;
+    std::uint64_t kv_and_ssm_bytes = 0;
+    std::uint64_t compute_workspace_bytes = 0;
+    std::uint64_t safety_headroom_bytes = 0;
+    std::uint64_t available_for_cs_bytes = 0;
+    std::uint64_t max_chunk_bytes = kDefaultMaxDeviceChunkBytes;
+    ResolvedDesktopVramGuard desktop_guard{};
+    bool fits = false;
+    std::string error;
+
+    std::string json() const;
+};
+
+// Explicit fail-closed VRAM budget planner. Reserves desktop/compositor safety
+// headroom (default 2 GiB) plus resident non-expert, KV/SSM, and compute buffers
+// before exposing discretionary VRAM CS budget. Never allows silent GTT spill.
+DeviceVramBudgetPlan plan_device_vram_budget(const DeviceInfo & device,
+                                             const ExpertSource & source,
+                                             const DeviceVramBudgetOptions & options = {});
+
+struct DeviceSlotPoolConfig {
+    std::uint64_t vram_cs_budget_bytes = 0;
+    std::uint64_t max_chunk_bytes = 0; // 0 = use DeviceInfo::max_chunk_bytes
+    std::vector<double> class_weights;
+    // Extra sentinel/guard slots per active class (e.g. 1 for HeteroExperts guard_slot).
+    // Accounted against both max_chunk_bytes and vram_cs_budget_bytes during planning.
+    std::size_t extra_guard_slots = 0;
+};
+
+struct DeviceSlotClassPlan {
+    std::size_t class_id = 0;
+    BankClassKey key;
+    std::vector<std::size_t> layers;
+    std::size_t experts_per_layer = 0;
+    std::size_t max_top_k = 0;
+    std::size_t stride = 0;
+    std::size_t slots = 0;
+    std::array<std::size_t, 3> role_chunk_bytes{};
+    std::size_t total_bytes = 0;
+    bool fallback_to_host = false;
+    double effective_weight = 0.0;
+};
+
+struct DeviceSlotLayerPlan {
+    std::size_t layer = 0;
+    std::size_t class_id = 0;
+    std::size_t experts = 0;
+    std::size_t top_k = 0;
+    std::array<std::size_t, 3> role_bytes{};
+};
+
+struct DeviceSlotPoolPlan {
+    std::uint64_t max_chunk_bytes = kDefaultMaxDeviceChunkBytes;
+    std::vector<DeviceSlotClassPlan> classes;
+    std::vector<DeviceSlotLayerPlan> layers;
+    std::size_t total_slots = 0;
+    std::size_t total_bytes = 0;
+    std::size_t total_chunks = 0;
+    std::size_t active_classes = 0;
+    std::size_t fallback_classes = 0;
+    std::size_t max_active_class_slots = 0;
+
+    std::string json() const;
+};
+
+// Plans a chunk-safe (<= max_chunk_bytes per role DeviceChunk) VRAM SoA slot pool.
+// If a discovered BankClass would exceed max_chunk_bytes on any role array, its layers
+// are split deterministically across sub-classes so every layer still binds to one
+// contiguous SoA role chunk per role (0 ggml diff) while strictly obeying <= 4 GiB.
+DeviceSlotPoolPlan plan_device_slot_pool(const ExpertSource & source,
+                                         const DeviceInfo & device,
+                                         const DeviceSlotPoolConfig & config);
+
+struct DeviceSlotPoolStats {
+    std::size_t total_slots = 0;
+    std::size_t total_bytes = 0;
+    std::size_t total_chunks = 0;
+    std::uint64_t requests = 0;
+    std::uint64_t hits = 0;
+    std::uint64_t evictions = 0;
+    std::uint64_t miss_bytes = 0;
+    std::uint64_t host_hs_hits = 0;
+    std::uint64_t nvme_reads = 0;
+    std::uint64_t h2d_bytes = 0;
+    std::uint64_t prefetch_admitted = 0;
+    std::uint64_t prefetch_ready = 0;
+    std::uint64_t prefetch_hits = 0;
+    std::uint64_t probation_evictions = 0;
+    std::uint64_t inflight_waits = 0;
+    std::uint64_t fence_stream_waits = 0;
+};
+
+// Backend-agnostic VRAM-domain BankClass SoA SlotPool (Type C v1.0).
+// Manages <= max_chunk_bytes DeviceChunks per (class, role), whole-expert atomic
+// state transitions with Probation anti-pollution, single-reader deduplication,
+// and async completion via uint64_t ready_fence.
+class DeviceSlotPool {
+public:
+    class DecodeLease {
+    public:
+        DecodeLease() = default;
+        ~DecodeLease() noexcept;
+        DecodeLease(DecodeLease && other) noexcept;
+        DecodeLease & operator=(DecodeLease &&) = delete;
+        DecodeLease(const DecodeLease &) = delete;
+        DecodeLease & operator=(const DecodeLease &) = delete;
+
+        bool active() const noexcept { return active_ && owner_ != nullptr; }
+        std::size_t layer() const noexcept { return layer_; }
+        std::size_t class_id() const noexcept { return class_id_; }
+        std::size_t class_slots() const noexcept { return class_slots_; }
+        std::size_t count() const noexcept { return count_; }
+        const std::array<DeviceChunk, 3> & role_chunks() const noexcept { return role_chunks_; }
+        const std::uint8_t * already_ready() const noexcept { return already_ready_.data(); }
+        std::size_t physical_slot(std::size_t logical_slot) const noexcept { return phys_slots_[logical_slot]; }
+        std::array<std::size_t, 3> slot_byte_offsets(std::size_t logical_slot) const noexcept {
+            return slot_offsets_[logical_slot];
+        }
+
+        // Commits newly transferred demand-miss slots with optional async `ready_fence`
+        // (recorded after H2D copies on transfer_h2d) and unpins all slots in this group.
+        void commit(std::uint64_t ready_fence = 0) noexcept;
+
+    private:
+        friend class DeviceSlotPool;
+        DeviceSlotPool * owner_ = nullptr;
+        std::size_t layer_ = 0;
+        std::size_t class_id_ = 0;
+        std::size_t class_slots_ = 0;
+        std::size_t count_ = 0;
+        std::array<DeviceChunk, 3> role_chunks_{};
+        std::vector<std::int32_t> expert_ids_;
+        std::vector<std::size_t> phys_slots_;
+        std::vector<std::array<std::size_t, 3>> slot_offsets_;
+        std::vector<std::uint8_t> already_ready_;
+        bool active_ = false;
+        bool committed_ = false;
+    };
+
+    class PrefetchLease {
+    public:
+        PrefetchLease() = default;
+        ~PrefetchLease() noexcept;
+        PrefetchLease(PrefetchLease && other) noexcept;
+        PrefetchLease & operator=(PrefetchLease && other) noexcept;
+        PrefetchLease(const PrefetchLease &) = delete;
+        PrefetchLease & operator=(const PrefetchLease &) = delete;
+
+        bool valid() const noexcept { return active_ && owner_ != nullptr; }
+        std::size_t layer() const noexcept { return layer_; }
+        std::size_t expert() const noexcept { return expert_; }
+        std::size_t class_id() const noexcept { return class_id_; }
+        std::size_t physical_slot() const noexcept { return phys_slot_; }
+        const std::array<DeviceChunk, 3> & role_chunks() const noexcept { return role_chunks_; }
+        const std::array<std::size_t, 3> & slot_byte_offsets() const noexcept { return slot_offsets_; }
+
+        void commit(std::uint64_t ready_fence) noexcept;
+        void rollback() noexcept;
+
+    private:
+        friend class DeviceSlotPool;
+        DeviceSlotPool * owner_ = nullptr;
+        std::size_t layer_ = 0;
+        std::size_t expert_ = 0;
+        std::size_t class_id_ = 0;
+        std::size_t phys_slot_ = SIZE_MAX;
+        std::array<DeviceChunk, 3> role_chunks_{};
+        std::array<std::size_t, 3> slot_offsets_{};
+        bool active_ = false;
+        bool committed_ = false;
+    };
+
+    DeviceSlotPool(DeviceSlotPoolPlan plan, std::shared_ptr<DeviceSlotBackend> backend);
+    ~DeviceSlotPool();
+
+    DeviceSlotPool(const DeviceSlotPool &) = delete;
+    DeviceSlotPool & operator=(const DeviceSlotPool &) = delete;
+
+    bool supports_layer(std::size_t layer) const;
+    const DeviceSlotPoolPlan & plan() const noexcept { return plan_; }
+    const std::shared_ptr<DeviceSlotBackend> & backend() const noexcept { return backend_; }
+
+    bool contains(std::size_t layer, std::size_t expert) const;
+
+    // Acquires a cold/probation VRAM slot for P2 asynchronous H2D prefetch.
+    PrefetchLease acquire_prefetch_slot(std::size_t layer, std::size_t expert);
+
+    // Acquires & pins VRAM slots for a decode layer's active experts.
+    // Waits for overlapping in-flight P2/P0 reads, enqueues non-blocking device-side
+    // stream waits on any hit slot's ready_fence, and reserves slots for misses.
+    DecodeLease acquire_decode_group(std::size_t layer, const std::int32_t * expert_ids,
+                                     std::size_t count);
+
+    // Two-tier / three-tier staging helper:
+    // Reads expert from optional `host_hs_pool` (fast path) or `source` (NVMe fallback +
+    // optional Host HS retain) into `ring`, launches async H2D copies into `dst_chunks`
+    // at `dst_offsets`, records a transfer_h2d fence, releases the ring slot with that
+    // fence, and returns the monotonic ready_fence.
+    std::uint64_t stage_expert_async(const ExpertSource & source,
+                                     PinnedRing & ring,
+                                     SlotPool * host_hs_pool,
+                                     std::size_t layer,
+                                     std::size_t expert,
+                                     const std::array<DeviceChunk, 3> & dst_chunks,
+                                     const std::array<std::size_t, 3> & dst_offsets,
+                                     bool * out_host_hs_hit = nullptr);
+
+    DeviceSlotPoolStats stats() const;
+
+private:
+    static constexpr std::size_t missing = SIZE_MAX;
+    static constexpr std::size_t ghost_capacity = 128;
+    static constexpr std::uint64_t kProbationGraceEpochs = 4;
+
+    struct SlotEntry {
+        std::size_t layer = missing;
+        std::size_t expert = 0;
+        std::uint64_t last_use = 0;
+        SlotState state = SlotState::free;
+        bool probation = false;
+        std::uint32_t pin_count = 0;
+        std::uint64_t ready_fence = 0;
+        std::uint64_t probation_epoch = 0;
+    };
+
+    struct GhostEntry {
+        std::size_t layer = missing;
+        std::size_t expert = 0;
+    };
+
+    struct ClassState {
+        std::array<DeviceChunk, 3> chunks{};
+        std::vector<SlotEntry> entries;
+        std::array<GhostEntry, ghost_capacity> ghost{};
+        std::size_t ghost_head = 0;
+        std::size_t probation_count = 0;
+    };
+
+    struct LayerState {
+        std::vector<std::size_t> slots;
+        std::vector<std::size_t> prefetch_reading;
+        std::vector<std::size_t> demand_reading;
+    };
+
+    std::array<std::size_t, 3> slot_offsets_for(std::size_t class_id, std::size_t slot) const noexcept;
+    std::size_t select_victim_locked(std::size_t class_id) const;
+    std::size_t select_prefetch_victim_locked(std::size_t class_id, bool probation_only) const;
+    void record_ghost(ClassState & cls, std::size_t layer, std::size_t expert) noexcept;
+    void commit_decode_lease(DecodeLease & lease, std::uint64_t ready_fence) noexcept;
+    void rollback_decode_lease(DecodeLease & lease) noexcept;
+    void commit_prefetch_lease(PrefetchLease & lease, std::uint64_t ready_fence) noexcept;
+    void rollback_prefetch_lease(PrefetchLease & lease) noexcept;
+
+    DeviceSlotPoolPlan plan_;
+    std::shared_ptr<DeviceSlotBackend> backend_;
+    mutable std::mutex mutex_;
+    std::condition_variable ready_cv_;
+    std::vector<ClassState> classes_;
+    std::vector<LayerState> layers_;
+    std::uint64_t clock_ = 0;
+    std::uint64_t decode_group_epoch_ = 0;
+    DeviceSlotPoolStats stats_{};
+};
+
+} // namespace ppr

@@ -1,0 +1,272 @@
+#pragma once
+
+#include "ppr/expert_source.hpp"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+namespace ppr {
+
+inline constexpr std::uint64_t kDefaultMaxDeviceChunkBytes = 4ULL * 1024 * 1024 * 1024;
+inline constexpr std::uint64_t kDefaultVramSafetyHeadroomBytes = 2ULL * 1024 * 1024 * 1024;
+inline constexpr std::uint64_t kHeadlessVramReserveBytes = 256ULL * 1024 * 1024;
+inline constexpr std::uint64_t kDesktopMinFreeVramGuardBytes = 512ULL * 1024 * 1024;
+inline constexpr std::uint64_t kHeadlessMinFreeVramGuardBytes = 128ULL * 1024 * 1024;
+
+// Controls whether Type C reserves extra VRAM headroom to avoid crashing an active
+// Wayland/X11 desktop compositor. In `auto_detect` (default), startup probes both
+// session env and OS compositor/DRM display state (so SSH into a desktop host is
+// still detected as desktop, while pure headless CLI reclaims the full headroom).
+enum class DesktopVramGuardMode : std::uint8_t {
+    auto_detect = 0,
+    always_on = 1,
+    off = 2,
+};
+
+const char * desktop_vram_guard_mode_name(DesktopVramGuardMode mode) noexcept;
+DesktopVramGuardMode parse_desktop_vram_guard_mode(std::string_view raw);
+
+struct DesktopEnvironmentProbe {
+    bool desktop_active = false;
+    bool env_gui_present = false;
+    bool compositor_socket_present = false;
+    bool drm_display_enabled = false;
+    std::string reason = "headless_cli";
+
+    std::string json() const;
+};
+
+DesktopEnvironmentProbe probe_desktop_environment() noexcept;
+
+struct ResolvedDesktopVramGuard {
+    DesktopVramGuardMode requested_mode = DesktopVramGuardMode::auto_detect;
+    DesktopEnvironmentProbe probe;
+    bool guard_active = true;
+    std::uint64_t safety_headroom_bytes = kDefaultVramSafetyHeadroomBytes;
+    std::uint64_t min_free_vram_guard_bytes = kDesktopMinFreeVramGuardBytes;
+    bool unsafe_override_warning = false;
+
+    std::string json() const;
+};
+
+ResolvedDesktopVramGuard resolve_desktop_vram_guard(
+    DesktopVramGuardMode mode,
+    const DesktopEnvironmentProbe & probe,
+    std::uint64_t custom_headroom_bytes = 0);
+
+enum class DeviceStreamKind : std::uint8_t {
+    compute = 0,
+    transfer_h2d = 1,
+    transfer_d2h = 2,
+};
+
+const char * device_stream_kind_name(DeviceStreamKind stream) noexcept;
+
+struct SysfsVramInfo {
+    bool available = false;
+    std::uint64_t total_vram_bytes = 0;
+    std::uint64_t used_vram_bytes = 0;
+    std::uint64_t free_vram_bytes = 0;
+    std::string card_name;
+};
+
+// Queries Linux DRM sysfs (/sys/class/drm/card*/device/mem_info_vram_{total,used}) to capture
+// true system-wide VRAM usage (including Wayland/X11 desktop compositors that ROCm hipMemGetInfo
+// does not always subtract from process-local free VRAM).
+SysfsVramInfo query_linux_drm_vram_info(const std::string & pci_bus_id = "",
+                                        std::uint64_t expected_total_bytes = 0) noexcept;
+
+enum class DeviceTopologyClass : std::uint8_t {
+    unknown = 0,
+    discrete_gpu = 1,   // Dedicated VRAM + PCIe (dual-tier VRAM CS + Host HS + optional ColdExpertExecutor)
+    strong_uma_gpu = 2, // Unified memory + strong GPU (cu >= 8; single zero-copy pool, no CPU cold split)
+    weak_igpu = 3,      // Unified memory + weak GPU (cu < 8, e.g. 2 CU iGPU; fail-closed rejected)
+    cpu_only = 4,       // Host CPU-only execution (no GPU offload active)
+};
+
+const char * device_topology_name(DeviceTopologyClass topology) noexcept;
+DeviceTopologyClass parse_device_topology_class(std::string_view raw);
+DeviceTopologyClass classify_device_topology(bool is_integrated_or_uma,
+                                             std::uint32_t compute_units,
+                                             std::uint64_t total_vram_bytes) noexcept;
+
+struct DeviceInfo {
+    std::string backend_name;      // e.g. "hip", "cuda", "vulkan", "host_mock"
+    std::string device_name;       // GPU device name reported by backend
+    std::string arch_name;         // e.g. "gfx1100"
+    std::string pci_bus_id;        // e.g. "0000:03:00.0"
+    std::int32_t device_index = -1;
+    std::uint32_t compute_units = 0;
+    std::uint64_t total_vram_bytes = 0;
+    std::uint64_t free_vram_bytes = 0;
+    std::uint64_t max_chunk_bytes = kDefaultMaxDeviceChunkBytes;
+    bool discrete_gpu = true;
+    bool supports_timeline_fence = true;
+    bool supports_host_cached_d2h = true;
+    DeviceTopologyClass topology = DeviceTopologyClass::unknown;
+};
+
+// Opaque chunk handle for <= max_chunk_bytes device-local storage.
+// On HIP/CUDA, base_ptr is a device pointer; on Vulkan it may be a mapped/opaque
+// handle paired with backend_handle (VkBuffer / VkDeviceMemory).
+struct DeviceChunk {
+    void * base_ptr = nullptr;
+    std::size_t bytes = 0;
+    std::uint64_t backend_handle = 0;
+
+    bool valid() const noexcept { return base_ptr != nullptr && bytes > 0; }
+};
+
+// Pre-allocated, page-aligned pinned host memory buffer for zero-overhead DMA H2D/D2H.
+struct PinnedHostBuffer {
+    void * host_ptr = nullptr;
+    std::size_t bytes = 0;
+    std::uint64_t backend_handle = 0;
+
+    bool valid() const noexcept { return host_ptr != nullptr && bytes > 0; }
+};
+
+// Backend-agnostic GPU slot & transfer primitive interface.
+// Core PPR (DeviceSlotPool, PinnedRing, schedulers) depends ONLY on this interface
+// and never includes HIP, CUDA, or Vulkan headers.
+class DeviceSlotBackend {
+public:
+    virtual ~DeviceSlotBackend() = default;
+
+    virtual DeviceInfo query_device_info() const = 0;
+    virtual std::uint64_t query_free_vram_bytes() const = 0;
+
+    // Allocates one contiguous device-local chunk of `bytes` (must be > 0 and <= max_chunk_bytes).
+    // Throws ppr::Error(Failure::allocation / Failure::insufficient_budget) on failure; never spills.
+    virtual DeviceChunk alloc_device_chunk(std::size_t bytes) = 0;
+    virtual void free_device_chunk(DeviceChunk & chunk) noexcept = 0;
+
+    // Allocates page-aligned pinned host memory (startup-only; never called on hot token path).
+    virtual PinnedHostBuffer alloc_pinned_host(std::size_t bytes, std::size_t alignment = 4096) = 0;
+    virtual void free_pinned_host(PinnedHostBuffer & buf) noexcept = 0;
+
+    // Asynchronous host <-> device copies on the specified stream.
+    virtual void copy_h2d_async(const DeviceChunk & dst_chunk, std::size_t dst_offset,
+                                const void * src_host, std::size_t bytes,
+                                DeviceStreamKind stream = DeviceStreamKind::transfer_h2d) = 0;
+    virtual void copy_d2h_async(void * dst_host, const DeviceChunk & src_chunk,
+                                std::size_t src_offset, std::size_t bytes,
+                                DeviceStreamKind stream = DeviceStreamKind::transfer_d2h) = 0;
+
+    // Monotonic non-zero completion fence primitives mapping 1:1 to hipEvent / cudaEvent /
+    // VK_KHR_timeline_semaphore.
+    virtual std::uint64_t record_fence(DeviceStreamKind stream) = 0;
+    virtual bool query_fence(std::uint64_t fence) const = 0;
+    // Blocks host until fence completes or timeout_ns expires (0 = unbounded).
+    virtual bool wait_fence_host(std::uint64_t fence, std::uint64_t timeout_ns = 0) = 0;
+    // Enqueues non-blocking device-side dependency on `waiting_stream`.
+    virtual bool wait_fence_stream(DeviceStreamKind waiting_stream, std::uint64_t fence) = 0;
+    virtual void synchronize_stream(DeviceStreamKind stream) = 0;
+
+    // Optional native stream handle for engine interop (e.g. hipStream_t / cudaStream_t).
+    virtual void * native_stream(DeviceStreamKind) noexcept { return nullptr; }
+};
+
+struct HostMockDeviceConfig {
+    std::uint64_t total_vram_bytes = 20ULL * 1024 * 1024 * 1024;
+    std::uint64_t initial_used_vram_bytes = 2ULL * 1024 * 1024 * 1024;
+    std::uint64_t max_chunk_bytes = kDefaultMaxDeviceChunkBytes;
+    bool async_transfer_thread = true;
+    std::uint64_t simulated_copy_delay_us = 0;
+    std::string device_name = "HostMock Discrete GPU";
+    std::string arch_name = "mock_gfx";
+    std::string pci_bus_id = "0000:ff:00.0";
+};
+
+// Thread-safe CPU-backed mock implementation of DeviceSlotBackend for unit,
+// concurrency (TSan), UBSan, and fault-injection testing without GPU hardware.
+class HostMockDeviceBackend final : public DeviceSlotBackend {
+public:
+    explicit HostMockDeviceBackend(HostMockDeviceConfig config = {});
+    ~HostMockDeviceBackend() override;
+
+    HostMockDeviceBackend(const HostMockDeviceBackend &) = delete;
+    HostMockDeviceBackend & operator=(const HostMockDeviceBackend &) = delete;
+
+    DeviceInfo query_device_info() const override;
+    std::uint64_t query_free_vram_bytes() const override;
+
+    DeviceChunk alloc_device_chunk(std::size_t bytes) override;
+    void free_device_chunk(DeviceChunk & chunk) noexcept override;
+
+    PinnedHostBuffer alloc_pinned_host(std::size_t bytes, std::size_t alignment = 4096) override;
+    void free_pinned_host(PinnedHostBuffer & buf) noexcept override;
+
+    void copy_h2d_async(const DeviceChunk & dst_chunk, std::size_t dst_offset,
+                        const void * src_host, std::size_t bytes,
+                        DeviceStreamKind stream = DeviceStreamKind::transfer_h2d) override;
+    void copy_d2h_async(void * dst_host, const DeviceChunk & src_chunk,
+                        std::size_t src_offset, std::size_t bytes,
+                        DeviceStreamKind stream = DeviceStreamKind::transfer_d2h) override;
+
+    std::uint64_t record_fence(DeviceStreamKind stream) override;
+    bool query_fence(std::uint64_t fence) const override;
+    bool wait_fence_host(std::uint64_t fence, std::uint64_t timeout_ns = 0) override;
+    bool wait_fence_stream(DeviceStreamKind waiting_stream, std::uint64_t fence) override;
+    void synchronize_stream(DeviceStreamKind stream) override;
+
+    // Fault-injection and introspection hooks for tests.
+    void set_fail_alloc(bool fail) noexcept { fail_alloc_.store(fail, std::memory_order_release); }
+    void set_fail_copy(bool fail) noexcept { fail_copy_.store(fail, std::memory_order_release); }
+    void set_fail_stream_wait(bool fail) noexcept { fail_stream_wait_.store(fail, std::memory_order_release); }
+    std::uint64_t allocated_device_bytes() const;
+    std::uint64_t allocated_pinned_bytes() const;
+    std::size_t live_chunk_count() const;
+    std::uint64_t h2d_calls() const noexcept { return h2d_calls_.load(std::memory_order_relaxed); }
+    std::uint64_t h2d_bytes() const noexcept { return h2d_bytes_.load(std::memory_order_relaxed); }
+    std::uint64_t d2h_calls() const noexcept { return d2h_calls_.load(std::memory_order_relaxed); }
+    std::uint64_t stream_wait_calls() const noexcept { return stream_wait_calls_.load(std::memory_order_relaxed); }
+    std::uint64_t host_wait_calls() const noexcept { return host_wait_calls_.load(std::memory_order_relaxed); }
+
+private:
+    struct PendingOp {
+        enum class Kind : std::uint8_t { h2d, d2h, fence };
+        Kind kind = Kind::fence;
+        void * dst = nullptr;
+        const void * src = nullptr;
+        std::size_t bytes = 0;
+        std::uint64_t fence = 0;
+    };
+
+    void worker_loop();
+    void validate_chunk_bounds(const DeviceChunk & chunk, std::size_t offset, std::size_t bytes) const;
+
+    HostMockDeviceConfig config_;
+    mutable std::mutex mutex_;
+    std::condition_variable cv_;
+    std::condition_variable done_cv_;
+    std::uint64_t allocated_device_bytes_ = 0;
+    std::uint64_t allocated_pinned_bytes_ = 0;
+    std::size_t live_chunks_ = 0;
+    std::uint64_t next_fence_ = 1;
+    std::uint64_t completed_fence_ = 0;
+    std::deque<PendingOp> queue_;
+    bool stop_ = false;
+    std::thread worker_;
+
+    std::atomic<bool> fail_alloc_{false};
+    std::atomic<bool> fail_copy_{false};
+    std::atomic<bool> fail_stream_wait_{false};
+    std::atomic<std::uint64_t> h2d_calls_{0};
+    std::atomic<std::uint64_t> h2d_bytes_{0};
+    std::atomic<std::uint64_t> d2h_calls_{0};
+    std::atomic<std::uint64_t> stream_wait_calls_{0};
+    std::atomic<std::uint64_t> host_wait_calls_{0};
+};
+
+} // namespace ppr

@@ -1,0 +1,2626 @@
+diff --git a/include/llama.h b/include/llama.h
+index 9cc17a8..19cdddf 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -365,6 +365,7 @@ extern "C" {
+         bool no_host;         // bypass host buffer allowing extra buffers to be used
+         bool no_alloc;        // only load metadata and simulate memory allocations
+         bool load_mtp;        // whether to load MTP layers
++        bool ppr_experts;     // CPU Qwen3 MoE, immutable read-only FILE*; load_mode selects how non-expert weights are loaded
+     };
+ 
+     struct llama_sampler_seq_config {
+@@ -372,8 +373,33 @@ extern "C" {
+         struct llama_sampler * sampler;
+     };
+ 
++    typedef void (*llama_ppr_route_observer_t)(
++        uint64_t       first_pos,
++        size_t         n_tokens,
++        size_t         layer,
++        size_t         top_k,
++        const int32_t * ids,
++        const float   * weights,
++        void          * user_data);
++
+     // NOTE: changing the default values of parameters marked as [EXPERIMENTAL] may cause crashes or incorrect results in certain configurations
+     //       https://github.com/ggml-org/llama.cpp/pull/7544
++    #define LLAMA_PPR_PARAMS_ABI 3
++
++    struct llama_ppr_capacity_params {
++        int32_t profile;          // 0 explicit sizing, 1 conservative, 2 balanced, 3 aggressive
++        size_t host_limit_bytes;  // zero uses observed host and cgroup limits
++        size_t calibrated_bytes;  // same-profile estimate before optional pools and startup margin
++        size_t reserve_bytes;
++        size_t hs_budget_bytes;
++        bool hs_budget_explicit;
++        bool expert_budget_explicit;
++        bool cs_policy_explicit;
++        bool cs_budget_explicit;
++        bool prefetch_slots_explicit;
++        bool prefetch_enabled;
++    };
++
+     struct llama_context_params {
+         uint32_t n_ctx;                 // text context, 0 = from model
+         uint32_t n_batch;               // logical maximum batch size that can be submitted to llama_decode
+@@ -415,6 +441,19 @@ extern "C" {
+         ggml_abort_callback abort_callback;
+         void *              abort_callback_data;
+ 
++        size_t ppr_expert_budget; // total of synchronous Bank/workspace, HS and retained CS payloads
++        size_t ppr_expert_slots;  // maximum number of simultaneous experts
++        size_t ppr_prefetch_slots; // optional asynchronous HS staging
++        int32_t ppr_cs_policy;    // 0 single Bank, 1 shared CS pool, 2 fixed layer quotas
++        size_t ppr_cs_budget;     // retained CS byte limit, required for shared
++        size_t ppr_cs_layer_slots; // fixed per-layer quota; zero uses profile or model Top-K
++        const struct llama_ppr_capacity_params * ppr_capacity; // copied during context initialization
++        void (*ppr_report_capacity)(void *, const char *);
++        void * ppr_report_capacity_data;
++        llama_ppr_route_observer_t ppr_route_observer;
++        void * ppr_route_observer_data;
++        const char * ppr_dump_router_signals; // opt-in binary path ("PPRRSIG1") for offline router signal capture
++
+         // Keep the booleans together and at the end of the struct to avoid misalignment during copy-by-value.
+         bool embeddings;  // if true, extract embeddings (together with logits, except for a pooling type other than NONE)
+         bool offload_kqv; // offload the KQV ops (including the KV cache) to GPU
+@@ -426,6 +465,7 @@ extern "C" {
+         bool kv_unified;  // use a unified buffer across the input sequences when computing the attention
+                           // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
+                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
++        bool ppr_route_observer_weights; // pass router weights to ppr_route_observer
+ 
+         // [EXPERIMENTAL]
+         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
+@@ -1137,6 +1177,112 @@ extern "C" {
+     // Set abort callback
+     LLAMA_API void llama_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);
+ 
++    struct llama_ppr_expert_stats {
++        uint64_t budget, allocated, peak, bank_bytes, peak_used_bytes, slots;
++        uint64_t groups_ready, groups_failed, groups_released, blocks_read, bytes_read;
++        uint64_t cs_slots, cs_bytes, cs_requests, cs_hits, cs_hit_bytes, cs_evictions;
++        uint64_t hs_slots;
++        int32_t cs_policy;
++        uint64_t prepare_prefill_ns, prepare_prefill_groups;
++        uint64_t prepare_decode_ns, prepare_decode_groups;
++        uint64_t fadv_random_applied, fadv_dontneed_calls, fadv_dontneed_bytes;
++        uint64_t fadv_dontneed_failed, fadv_dontneed_skipped;
++    };
++
++    LLAMA_API bool llama_ppr_get_expert_stats(const struct llama_context * ctx, struct llama_ppr_expert_stats * stats);
++    LLAMA_API const char * llama_ppr_expert_error(const struct llama_context * ctx);
++
++    enum llama_ppr_forward_failure {
++        LLAMA_PPR_FAILURE_OTHER,
++        LLAMA_PPR_FAILURE_RETRYABLE_IO,
++        LLAMA_PPR_FAILURE_SOURCE,
++        LLAMA_PPR_FAILURE_CAPACITY,
++    };
++
++    // Query after a failed call. The failed context is retired and can be freed.
++    LLAMA_API enum llama_ppr_forward_failure llama_ppr_get_forward_failure(const struct llama_context * ctx);
++
++    // Map virtual layer index [0, llama_model_n_layer) to physical layer index [0, phys_layers) for looped models.
++    LLAMA_API int32_t llama_ppr_layer_phys(const struct llama_model * model, int32_t virt_layer);
++
++    struct llama_ppr_prediction {
++        uint64_t target;
++        uint32_t layer;
++        int32_t expert;
++    };
++
++    struct llama_ppr_prefetch_stats {
++        uint64_t admitted, ready, failed, expired, hit_blocks, bytes_read, bytes_copied;
++    };
++
++    LLAMA_API bool llama_ppr_replace_predictions(struct llama_context * ctx, uint64_t revision,
++            const struct llama_ppr_prediction * requests, size_t count);
++    LLAMA_API bool llama_ppr_get_prefetch_stats(const struct llama_context * ctx,
++            struct llama_ppr_prefetch_stats * stats);
++
++    struct llama_ppr_sched_stats {
++        uint64_t p0_demand_pause_events, p2_yielded_for_p0;
++        uint64_t p2_cancelled_roles, p2_cancelled_bytes_saved, p0_role_ready_hits;
++        uint64_t p0_io_threads, p0_parallel_groups, p0_parallel_blocks, p0_parallel_disk_blocks;
++        uint64_t p0_max_rounds, p0_coalesce_us, p0_coalesce_min;
++        uint64_t p0_rounds_1, p0_rounds_2, p0_rounds_gt2;
++        uint64_t p0_coalesce_waits, p0_coalesce_hit_all;
++        uint64_t p0_pass1_experts, p0_pass2_experts;
++        uint64_t p0_pass1_comp_ns, p0_pass1_overlap_comp_ns, p0_pass2_comp_ns;
++        uint64_t p0_pass2_wait_ns, p0_io_wait_ns, p0_coalesce_idle_ns, p0_tail_idle_ns;
++    };
++
++    LLAMA_API bool llama_ppr_get_sched_stats(const struct llama_context * ctx,
++            struct llama_ppr_sched_stats * stats);
++
++    enum llama_ppr_batch_phase {
++        LLAMA_PPR_PHASE_UNKNOWN       = 0,
++        LLAMA_PPR_PHASE_PREFILL       = 1,
++        LLAMA_PPR_PHASE_PREFILL_FINAL = 2,
++        LLAMA_PPR_PHASE_DECODE        = 3,
++    };
++
++    LLAMA_API void llama_ppr_set_batch_phase(struct llama_context * ctx, enum llama_ppr_batch_phase phase);
++
++    struct llama_ppr_prefill_stats {
++        uint64_t cs_retain_policy;
++        uint64_t double_buffer_enabled;
++        uint64_t prefill_cs_retained;
++        uint64_t prefill_cs_skipped;
++        uint64_t prefill_cs_retain_bytes;
++        uint64_t prefill_db_groups;
++        uint64_t prefill_db_overlap_launches;
++        uint64_t prefill_db_exposed_wait_ns;
++        uint64_t prefill_db_compute_ns;
++        uint64_t prefill_compute_ns;
++    };
++
++    LLAMA_API bool llama_ppr_get_prefill_stats(const struct llama_context * ctx,
++            struct llama_ppr_prefill_stats * stats);
++
++    struct llama_ppr_io_stats {
++        uint64_t coalesce_read;
++        uint64_t group_identity_check;
++        uint64_t pread_calls;
++        uint64_t fstat_calls;
++        uint64_t merged_reads;
++        uint64_t merged_blocks;
++        uint64_t io_uring_enabled;
++        uint64_t io_uring_direct;
++        uint64_t io_uring_qd;
++        uint64_t io_uring_submits;
++        uint64_t io_uring_reqs;
++        uint64_t io_uring_cqe_retries;
++        uint64_t io_uring_fixed_buf_reqs;
++        uint64_t cs_pretouch;
++    };
++
++    LLAMA_API bool llama_ppr_get_io_stats(const struct llama_context * ctx,
++            struct llama_ppr_io_stats * stats);
++
++    LLAMA_API size_t llama_ppr_get_hetero_summary_json(const struct llama_context * ctx,
++            char * buf, size_t buf_size);
++
+     // Wait until all computations are finished
+     // This is automatically done when using one of the functions below to obtain the computation results
+     // and is not necessary to call it explicitly in most cases
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index a5559e4..6c436b9 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -15,15 +15,19 @@
+ #include "llama.h"
+ 
+ #include "ppr-trace.h"
++#include "ppr/llama_hetero.hpp"
++#include "ppr/llama_ondemand.hpp"
+ 
+ #include <algorithm>
+ #include <cinttypes>
++#include <cerrno>
+ #include <cmath>
+ #include <cstring>
+ #include <limits>
+ #include <stdexcept>
+ #include <string>
+ #include <unordered_map>
++#include <unordered_set>
+ 
+ //
+ // llama_context
+@@ -503,6 +507,95 @@ llama_context::llama_context(
+             }
+         }
+ 
++        if (model.ppr_source) {
++            // Dispatch CpuExperts vs HeteroExperts from actual MoE layer backend placement
++            // rather than backends.size() == 1 so GPU-enabled builds (--ngl 0 --backend cpu
++            // or PPR_EXPERTS=1 llama-cli -ngl 0) cleanly route to CPU fallback.
++            bool ppr_cpu_only = (backends.size() == 1);
++            if (!ppr_cpu_only) {
++                bool any_moe_on_gpu = false;
++                const size_t n_phys = static_cast<size_t>(model.ppr_phys_layers());
++                for (size_t il = 0; il < n_phys; ++il) {
++                    if (!model.ppr_source->is_moe_layer(il)) {
++                        continue;
++                    }
++                    ggml_backend_dev_t ldev = model.dev_layer(static_cast<int>(il));
++                    if (ldev) {
++                        const auto dtype = ggml_backend_dev_type(ldev);
++                        if (dtype == GGML_BACKEND_DEVICE_TYPE_GPU || dtype == GGML_BACKEND_DEVICE_TYPE_IGPU) {
++                            any_moe_on_gpu = true;
++                            break;
++                        }
++                    }
++                }
++                if (!any_moe_on_gpu) {
++                    ppr_cpu_only = true;
++                }
++            }
++            if (params.moe_cache_size != 0 ||
++                    params.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT ||
++                    cparams.ctx_other || cparams.ctx_state_src || cparams.moe_random_routing) {
++                throw std::runtime_error("PPR requires a default context with native expert cache and random routing disabled");
++            }
++            if (ppr_cpu_only) {
++                if (params.ppr_cs_policy < 0 || params.ppr_cs_policy > 2) {
++                    throw std::runtime_error("invalid PPR CS policy");
++                }
++                size_t kv_row_bytes = 0;
++                for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
++                    kv_row_bytes = ppr::capacity_add(kv_row_bytes, ggml_row_size(params.type_k, hparams.n_embd_k_gqa(il)));
++                    kv_row_bytes = ppr::capacity_add(kv_row_bytes, ggml_row_size(params.type_v, hparams.n_embd_v_gqa_max()));
++                }
++                ppr::CapacityOptions capacity;
++                if (const auto * options = params.ppr_capacity) {
++                    if (options->profile < 0 || options->profile > 3) {
++                        throw std::runtime_error("invalid PPR memory profile");
++                    }
++                    capacity.profile = static_cast<ppr::MemoryProfile>(options->profile);
++                    if (options->host_limit_bytes) {
++                        capacity.host_limit = options->host_limit_bytes;
++                    }
++                    if (options->hs_budget_explicit) {
++                        capacity.hs_budget = options->hs_budget_bytes;
++                    }
++                    capacity.calibrated = options->calibrated_bytes;
++                    capacity.reserve = options->reserve_bytes;
++                    capacity.expert_budget_explicit = options->expert_budget_explicit;
++                    capacity.cs_policy_explicit = options->cs_policy_explicit;
++                    capacity.cs_budget_explicit = options->cs_budget_explicit;
++                    capacity.prefetch_slots_explicit = options->prefetch_slots_explicit;
++                    capacity.prefetch_enabled = options->prefetch_enabled;
++                } else if (params.ppr_expert_budget == 0 && params.ppr_expert_slots == 0) {
++                    // Standard callers (llama-cli / llama-server with PPR_EXPERTS=1 -ngl 0)
++                    // leave ppr_capacity/budget unset: default to automatic balanced profile.
++                    capacity.profile = ppr::MemoryProfile::balanced;
++                }
++                const auto output_rows = std::min(cparams.n_batch, cparams.n_outputs_max);
++                const size_t eff_slots = params.ppr_expert_slots > 0
++                    ? params.ppr_expert_slots
++                    : std::min<size_t>(
++                        std::max<size_t>(model.ppr_source->top_k(), 16),
++                        model.ppr_source->experts() > 1 ? (model.ppr_source->experts() - 1) : model.ppr_source->top_k());
++                const ppr::CpuExpertConfig config{
++                    params.ppr_expert_budget, eff_slots, params.ppr_prefetch_slots,
++                    {static_cast<ppr::CsPolicy>(params.ppr_cs_policy), params.ppr_cs_budget, params.ppr_cs_layer_slots},
++                    ppr::capacity_mul(cparams.n_ctx, kv_row_bytes),
++                    ppr::capacity_mul(sizeof(float), ppr::capacity_mul(model.vocab.n_tokens(), output_rows)),
++                    params.ppr_report_capacity, params.ppr_report_capacity_data,
++                    model.ppr_weights_mapped(), capacity, true,
++                    params.ppr_route_observer, params.ppr_route_observer_data,
++                    params.ppr_route_observer_weights,
++                };
++                const size_t cpu_max_tokens = std::max<size_t>(cparams.n_ubatch, cparams.n_seq_max);
++                ppr_experts = std::make_unique<ppr::CpuExperts>(
++                        model.ppr_source, config, cpu_max_tokens, cparams.n_threads, cparams.n_threads_batch);
++            } else if (backends.size() < 2) {
++                throw std::runtime_error(
++                    "PPR heterogeneous mode requires at least 1 GPU backend + 1 CPU backend "
++                    "(got " + std::to_string(backends.size()) + " backends)");
++            }
++        }
++
+         llama_set_abort_callback(this, params.abort_callback, params.abort_callback_data);
+ 
+         // graph outputs buffer
+@@ -567,7 +660,7 @@ llama_context::llama_context(
+             model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
+             cparams.offload_kqv &&
+             !model.has_tensor_overrides() &&
+-            cparams.moe_cache_size == 0; // not supported by the MoE cache
++            cparams.moe_cache_size == 0 && !model.ppr_source; // not supported by MoE cache / PPR
+ 
+         // pipeline parallelism requires support for async compute and events in all devices
+         if (pipeline_parallel) {
+@@ -599,6 +692,113 @@ llama_context::llama_context(
+             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+         }
+ 
++        if (model.ppr_source && !ppr_experts) {
++            std::vector<ppr::HeteroDeviceSpec> gpu_specs;
++            std::vector<ggml_backend_dev_t> gpu_devs;
++            ppr_gpu_backend_indices.clear();
++            for (size_t i = 0; i < backend_ptrs.size(); ++i) {
++                ggml_backend_dev_t dev = ggml_backend_get_device(backend_ptrs[i]);
++                const auto dtype = ggml_backend_dev_type(dev);
++                if (dtype == GGML_BACKEND_DEVICE_TYPE_GPU || dtype == GGML_BACKEND_DEVICE_TYPE_IGPU) {
++                    gpu_specs.push_back(ppr::HeteroDeviceSpec{
++                        backend_ptrs[i], backend_buft[i], static_cast<int32_t>(gpu_specs.size())});
++                    gpu_devs.push_back(dev);
++                    ppr_gpu_backend_indices.push_back(i);
++                }
++            }
++            if (gpu_specs.empty()) {
++                throw std::runtime_error("PPR heterogeneous mode requires at least 1 GPU backend");
++            }
++            const size_t n_phys = static_cast<size_t>(model.ppr_phys_layers());
++            const size_t n_virt = static_cast<size_t>(hparams.n_layer());
++            std::vector<size_t> layer_owner(n_phys, SIZE_MAX);
++            for (size_t il = 0; il < n_phys; ++il) {
++                if (!model.ppr_source->is_moe_layer(il)) {
++                    continue;
++                }
++                ggml_backend_dev_t ldev = model.dev_layer(static_cast<int>(il));
++                for (size_t d = 0; d < gpu_devs.size(); ++d) {
++                    if (gpu_devs[d] == ldev) {
++                        layer_owner[il] = d;
++                        break;
++                    }
++                }
++                if (layer_owner[il] == SIZE_MAX) {
++                    const char * lname = (ldev && ggml_backend_dev_name(ldev)) ? ggml_backend_dev_name(ldev) : "CPU";
++                    throw std::runtime_error(
++                        "PPR heterogeneous mode requires all MoE layers on GPU backends (layer " +
++                        std::to_string(il) + " assigned to '" + lname +
++                        "'; pass --ngl >= " + std::to_string(n_virt) + ")");
++                }
++            }
++            std::vector<size_t> virt_to_phys(n_virt);
++            for (size_t v = 0; v < n_virt; ++v) {
++                virt_to_phys[v] = static_cast<size_t>(model.ppr_layer_phys(static_cast<int>(v)));
++            }
++            bool any_swiglu_clamp = false;
++            for (size_t v = 0; v < n_virt; ++v) {
++                if (hparams.swiglu_clamp_exp[v] != 0.0f) {
++                    any_swiglu_clamp = true;
++                    break;
++                }
++            }
++            const bool arch_standard_silu =
++                model.arch != LLM_ARCH_INKLING2 &&
++                model.arch != LLM_ARCH_INKLING2_LOOP &&
++                model.arch != LLM_ARCH_GEMMA4 &&
++                model.arch != LLM_ARCH_GROK &&
++                model.arch != LLM_ARCH_OPENAI_MOE &&
++                model.arch != LLM_ARCH_MINIMAX_M3 &&
++                model.arch != LLM_ARCH_KIMI_K3 &&
++                model.arch != LLM_ARCH_KIMI_K31 &&
++                model.arch != LLM_ARCH_RAON1_MINI &&
++                model.arch != LLM_ARCH_SMALLTHINKER &&
++                model.arch != LLM_ARCH_LLAMA4 &&
++                model.arch != LLM_ARCH_MUSE_SPARK &&
++                model.arch != LLM_ARCH_BERT &&
++                model.arch != LLM_ARCH_NOMIC_BERT_MOE &&
++                model.arch != LLM_ARCH_NEMOTRON_H &&
++                model.arch != LLM_ARCH_NEMOTRON_H_MOE;
++            bool any_ungated_layer = false;
++            for (size_t l = 0; l < n_phys; ++l) {
++                if (model.ppr_source->layer_layout(l) == ppr::ExpertLayout::ungated_2role) {
++                    any_ungated_layer = true;
++                    break;
++                }
++            }
++            ppr::HeteroExpertConfig hcfg;
++            hcfg.vram_cs_budget_bytes = params.ppr_cs_budget;
++            hcfg.vram_cs_budget_explicit = (params.ppr_cs_budget > 0);
++            if (params.ppr_capacity && params.ppr_capacity->hs_budget_explicit) {
++                hcfg.host_hs_budget_bytes = params.ppr_capacity->hs_budget_bytes;
++                hcfg.host_hs_budget_explicit = true;
++            } else if (params.ppr_capacity && params.ppr_capacity->expert_budget_explicit) {
++                hcfg.host_hs_budget_bytes = params.ppr_expert_budget;
++                hcfg.host_hs_budget_explicit = false;
++            } else {
++                hcfg.host_hs_budget_bytes = 0;
++                hcfg.host_hs_budget_explicit = false;
++                hcfg.auto_host_hs_budget = true;
++            }
++            hcfg.io_threads = static_cast<size_t>(std::clamp(std::max(cparams.n_threads, cparams.n_threads_batch), 1, 8));
++            hcfg.cold_cpu_threads = std::clamp(cparams.n_threads > 2 ? (cparams.n_threads - 2) : cparams.n_threads, 1, 8);
++            hcfg.allow_cold_cpu = arch_standard_silu &&
++                                  !any_ungated_layer &&
++                                  !model.ppr_source->has_expert_bias() &&
++                                  !llm_arch_mmid_down_bf16(model.arch) &&
++                                  !any_swiglu_clamp;
++            hcfg.defer_allocation = true;
++            hcfg.virtual_to_phys = std::move(virt_to_phys);
++            hcfg.route_observer = params.ppr_route_observer;
++            hcfg.route_observer_data = params.ppr_route_observer_data;
++            if (params.ppr_dump_router_signals && *params.ppr_dump_router_signals) {
++                hcfg.dump_router_signals_path = params.ppr_dump_router_signals;
++            }
++            hcfg.n_seq_max = std::max<size_t>(1, cparams.n_seq_max);
++            ppr_hetero_experts = std::make_unique<ppr::HeteroExperts>(
++                    model.ppr_source, std::move(gpu_specs), std::move(layer_owner), hcfg);
++        }
++
+         sched_reserve();
+ 
+         if (!cparams.flash_attn) {
+@@ -832,6 +1032,96 @@ void llama_context::sched_reserve() {
+ 
+     const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
+ 
++    if (ppr_experts && !ppr_experts->capacity_complete()) {
++        // Measure CPU workspace across all registered backends (handles GPU builds in CPU fallback).
++        std::vector<size_t> prefill_sizes(backend_ptrs.size(), 0);
++        std::vector<size_t> decode_sizes(backend_ptrs.size(), 0);
++        if (!graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), true, prefill_sizes.data()) ||
++            !graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), true, decode_sizes.data())) {
++            throw std::runtime_error("failed to measure PPR CPU context graphs");
++        }
++        size_t prefill_bytes = 0;
++        size_t decode_bytes = 0;
++        for (size_t i = 0; i < backend_ptrs.size(); ++i) {
++            prefill_bytes = ppr::capacity_add(prefill_bytes, prefill_sizes[i]);
++            decode_bytes = ppr::capacity_add(decode_bytes, decode_sizes[i]);
++        }
++        size_t kv_bytes = 0;
++        if (memory) {
++            for (const auto & [type, bytes] : memory->memory_breakdown()) {
++                kv_bytes = ppr::capacity_add(kv_bytes, bytes);
++            }
++        }
++        ppr_experts->reserve_context_workspace(std::max(prefill_bytes, decode_bytes), kv_bytes);
++    }
++
++    // Deferred exact per-device VRAM ledger inside sched_reserve() (idempotent guard).
++    // Measures exact model non-expert, KV/SSM, and split_only=true compute workspace across both
++    // full-resident and paged graphs BEFORE allocating resident native tensors or paged BankClasses.
++    if (ppr_hetero_experts && !ppr_hetero_experts->is_finalized()) {
++        const size_t n_gpus = ppr_gpu_backend_indices.size();
++        const auto model_mb = model.memory_breakdown();
++        const auto kv_mb = memory ? memory->memory_breakdown() : std::map<ggml_backend_buffer_type_t, size_t>{};
++
++        std::vector<size_t> max_compute_per_backend(backend_ptrs.size(), 0);
++        auto measure_pass = [&](ppr::HeteroProbeMode mode) {
++            ppr_hetero_experts->set_probe_mode(mode);
++            std::vector<size_t> sz(backend_ptrs.size(), 0);
++            if (!graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), true, sz.data())) {
++                throw std::runtime_error("failed to measure PPR heterogeneous pp graph workspace");
++            }
++            for (size_t i = 0; i < backend_ptrs.size(); ++i) {
++                max_compute_per_backend[i] = std::max(max_compute_per_backend[i], sz[i]);
++            }
++            if (!cparams.training) {
++                std::fill(sz.begin(), sz.end(), 0);
++                if (!graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), true, sz.data())) {
++                    throw std::runtime_error("failed to measure PPR heterogeneous tg graph workspace");
++                }
++                for (size_t i = 0; i < backend_ptrs.size(); ++i) {
++                    max_compute_per_backend[i] = std::max(max_compute_per_backend[i], sz[i]);
++                }
++            }
++            if ((model.arch == LLM_ARCH_KIMI_LINEAR || model.arch == LLM_ARCH_MINIMAX_01) && n_seqs > 1) {
++                std::fill(sz.begin(), sz.end(), 0);
++                if (!graph_reserve(n_tokens, 1, n_outputs_pp, mctx.get(), true, sz.data())) {
++                    throw std::runtime_error("failed to measure PPR heterogeneous single-seq pp graph workspace");
++                }
++                for (size_t i = 0; i < backend_ptrs.size(); ++i) {
++                    max_compute_per_backend[i] = std::max(max_compute_per_backend[i], sz[i]);
++                }
++            }
++        };
++        measure_pass(ppr::HeteroProbeMode::resident_all);
++        measure_pass(ppr::HeteroProbeMode::paged_all);
++        ppr_hetero_experts->set_probe_mode(ppr::HeteroProbeMode::none);
++
++        std::vector<ppr::HeteroDeviceLedgerInput> ledgers(n_gpus);
++        for (size_t d = 0; d < n_gpus; ++d) {
++            const size_t bi = ppr_gpu_backend_indices[d];
++            ggml_backend_dev_t gdev = ggml_backend_get_device(backend_ptrs[bi]);
++            uint64_t mod_b = 0;
++            for (const auto & [buft, bytes] : model_mb) {
++                if (buft == backend_buft[bi] || (buft && ggml_backend_buft_get_device(buft) == gdev)) {
++                    mod_b = ppr::capacity_add(mod_b, bytes);
++                }
++            }
++            uint64_t kv_b = 0;
++            for (const auto & [buft, bytes] : kv_mb) {
++                if (buft == backend_buft[bi] || (buft && ggml_backend_buft_get_device(buft) == gdev)) {
++                    kv_b = ppr::capacity_add(kv_b, bytes);
++                }
++            }
++            const uint64_t meas = max_compute_per_backend[bi];
++            const uint64_t slack = std::max<uint64_t>(64ULL << 20, meas / 7ULL); // max(64 MiB, ~15%)
++            ledgers[d].model_resident_non_expert_bytes = mod_b;
++            ledgers[d].kv_and_ssm_bytes = kv_b;
++            ledgers[d].compute_workspace_bytes = ppr::capacity_add(meas, slack);
++            ledgers[d].driver_misc_reserve_bytes = 0;
++        }
++        ppr_hetero_experts->finalize_allocation(ledgers);
++    }
++
+     // reserve pp (prompt processing) graph first so that buffers are only allocated once
+     {
+         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
+@@ -1388,6 +1678,10 @@ void llama_context::detach_threadpool() {
+ void llama_context::set_n_threads(int32_t n_threads, int32_t n_threads_batch) {
+     LLAMA_LOG_DEBUG("%s: n_threads = %d, n_threads_batch = %d\n", __func__, n_threads, n_threads_batch);
+ 
++    if (ppr_experts && (cparams.n_threads != n_threads || cparams.n_threads_batch != n_threads_batch)) {
++        LLAMA_LOG_ERROR("%s: PPR CPU thread counts are fixed at context initialization\n", __func__);
++        return;
++    }
+     cparams.n_threads       = n_threads;
+     cparams.n_threads_batch = n_threads_batch;
+ }
+@@ -1403,7 +1697,15 @@ void llama_context::set_abort_callback(bool (*abort_callback)(void * data), void
+         if (reg) {
+             auto * set_abort_callback_fn = (ggml_backend_set_abort_callback_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_abort_callback");
+             if (set_abort_callback_fn) {
+-                set_abort_callback_fn(backend.get(), this->abort_callback, this->abort_callback_data);
++                if (ppr_experts) {
++                    set_abort_callback_fn(backend.get(), [](void * data) {
++                        auto * ctx = static_cast<llama_context *>(data);
++                        return ctx->ppr_experts->failed() ||
++                               (ctx->abort_callback && ctx->abort_callback(ctx->abort_callback_data));
++                    }, this);
++                } else {
++                    set_abort_callback_fn(backend.get(), this->abort_callback, this->abort_callback_data);
++                }
+             }
+         }
+     }
+@@ -1880,12 +2182,46 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+     }
+ 
++    const bool ppr_notify_decode =
++        ppr_hetero_experts && ppr_hetero_experts->wants_decode_token_hooks() &&
++        ubatch.n_tokens >= 1 &&
++        ubatch.n_tokens <= ppr_hetero_experts->max_decode_batch_tokens() &&
++        ppr_hetero_experts->batch_phase() == ppr::HeteroBatchPhase::decode;
++    if (ppr_hetero_experts && ppr_hetero_experts->wants_router_signals()) {
++        std::vector<ppr::RouterSignalDesc> descs;
++        descs.reserve(res->ppr_router_signals.size());
++        for (const auto & s : res->ppr_router_signals) {
++            descs.push_back(ppr::RouterSignalDesc{
++                static_cast<size_t>(s.il),
++                s.n_experts,
++                static_cast<ppr::RouterSignalKind>(s.kind),
++                s.tensor,
++            });
++        }
++        ppr_hetero_experts->bind_active_router_signals(descs);
++    }
++    if (ppr_notify_decode) {
++        ppr_hetero_experts->notify_decode_token_begin();
++    }
++
+     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+     if (status != GGML_STATUS_SUCCESS) {
+         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+         ret = status;
+         return nullptr;
+     }
++    if (ppr_notify_decode) {
++        ppr_hetero_experts->notify_decode_token_end();
++    }
++
++    // PPR A.2: Lightweight post-graph route ID readback for resident layers (only when route_observer is set).
++    if (ppr_hetero_experts && ppr_hetero_experts->wants_resident_route_observation() &&
++        !res->ppr_resident_route_ids.empty()) {
++        ggml_backend_sched_synchronize(sched.get());
++        for (const auto & [virt_il, obs_ids] : res->ppr_resident_route_ids) {
++            ppr_hetero_experts->observe_resident_route(static_cast<size_t>(virt_il), obs_ids);
++        }
++    }
+ 
+     // PPR: export the real router tensors of the traced layer (CPU read-back)
+     if (ppr_trace_active()) {
+@@ -1903,6 +2239,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+ }
+ 
+ int llama_context::encode(const llama_batch_ext & batch_inp) {
++    if (!ppr_error.empty() || (ppr_experts && ppr_experts->failed()) ||
++            (ppr_hetero_experts && ppr_hetero_experts->failed())) {
++        LLAMA_LOG_ERROR("%s: PPR context stopped after a weight error\n", __func__);
++        return -3;
++    }
++
+     if (batch_inp.tokens.empty()) {
+         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
+         return -1;
+@@ -2165,6 +2507,28 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
+ }
+ 
+ int llama_context::decode(const llama_batch_ext & batch_inp) {
++    const auto ppr_call_phase = ppr_batch_phase;
++    struct ppr_phase_guard {
++        llama_ppr_batch_phase & ctx_phase;
++        ppr::CpuExperts * experts;
++        ppr::HeteroExperts * hetero;
++        ~ppr_phase_guard() noexcept {
++            ctx_phase = LLAMA_PPR_PHASE_UNKNOWN;
++            if (experts) {
++                experts->set_ubatch_phase(ppr::BatchPhase::unknown, false);
++            }
++            if (hetero) {
++                hetero->set_batch_phase(ppr::HeteroBatchPhase::unknown);
++            }
++        }
++    } ppr_phase_reset{ppr_batch_phase, ppr_experts.get(), ppr_hetero_experts.get()};
++
++    if (!ppr_error.empty() || (ppr_experts && ppr_experts->failed()) ||
++            (ppr_hetero_experts && ppr_hetero_experts->failed())) {
++        LLAMA_LOG_ERROR("%s: PPR context stopped after a weight error\n", __func__);
++        return -3;
++    }
++
+     if (!memory) {
+         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
+         return encode(batch_inp);
+@@ -2298,10 +2662,55 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     // handle any pending shifts/copies
+     memory_update(false);
+ 
++    uint32_t eff_n_ubatch = cparams.n_ubatch;
++    if (ppr_hetero_experts) {
++        const size_t safe_ub = ppr_hetero_experts->safe_ubatch_limit();
++        if (safe_ub != SIZE_MAX && safe_ub < eff_n_ubatch && ppr_hetero_experts->adaptive_ubatch_enabled()) {
++            if (embd_all && n_tokens_all > safe_ub) {
++                ppr_failure = LLAMA_PPR_FAILURE_CAPACITY;
++                ppr_error = "PPR heterogeneous non-causal batch (" + std::to_string(n_tokens_all) +
++                            " tokens) exceeds safe paged VRAM ubatch limit (" + std::to_string(safe_ub) + ")";
++                LLAMA_LOG_ERROR("%s: %s\n", __func__, ppr_error.c_str());
++                return -3;
++            }
++            eff_n_ubatch = static_cast<uint32_t>(std::max<size_t>(1, safe_ub));
++            if (!ppr_adaptive_ubatch_logged) {
++                LLAMA_LOG_INFO("%s: PPR adaptive ubatch clamped %u -> %u to stay within paged VRAM slot budget\n",
++                               __func__, cparams.n_ubatch, eff_n_ubatch);
++                ppr_adaptive_ubatch_logged = true;
++            }
++        }
++    }
++
++    // Pre-scan batch_inp per-sequence token counts & shared-prefix status for mixed prefill/decode isolation.
++    std::unordered_map<int32_t, uint32_t> ppr_batch_seq_counts;
++    std::unordered_set<int32_t> ppr_batch_prefill_seqs;
++    if (ppr_hetero_experts) {
++        for (const auto & tok : batch_inp.tokens) {
++            if (tok.seq_ids.empty()) {
++                auto & cnt = ppr_batch_seq_counts[0];
++                ++cnt;
++                if (cnt > 1 || tok.pos[0] <= 0) {
++                    ppr_batch_prefill_seqs.insert(0);
++                }
++            } else {
++                const bool shared_tok = (tok.seq_ids.size() > 1);
++                for (const auto seq_id : tok.seq_ids) {
++                    const int32_t sid = static_cast<int32_t>(seq_id);
++                    auto & cnt = ppr_batch_seq_counts[sid];
++                    ++cnt;
++                    if (cnt > 1 || tok.pos[0] <= 0 || shared_tok) {
++                        ppr_batch_prefill_seqs.insert(sid);
++                    }
++                }
++            }
++        }
++    }
++
+     llama_memory_context_ptr mctx;
+ 
+     while (true) {
+-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
++        mctx = memory->init_batch(*balloc, eff_n_ubatch, embd_all);
+         if (!mctx) {
+             return -2;
+         }
+@@ -2412,9 +2821,113 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+ 
+         ggml_status status;
+ 
++        if (ppr_experts) {
++            const bool is_last_ubatch =
++                static_cast<uint64_t>(n_tokens_prev) + static_cast<uint64_t>(ubatch.n_tokens) >=
++                static_cast<uint64_t>(n_tokens_all);
++            ppr_experts->set_ubatch_phase(static_cast<ppr::BatchPhase>(ppr_call_phase), is_last_ubatch);
++        }
++        if (ppr_hetero_experts) {
++            const uint64_t first_pos = (ubatch.n_tokens > 0 && ubatch.pos && ubatch.pos[0] >= 0)
++                ? static_cast<uint64_t>(ubatch.pos[0])
++                : 0;
++            auto eff_phase = static_cast<ppr::HeteroBatchPhase>(ppr_call_phase);
++            if (eff_phase == ppr::HeteroBatchPhase::unknown) {
++                // Standard callers (llama-cli / llama-server) do not call llama_ppr_set_batch_phase():
++                // infer decode vs prefill across both single-seq and multi-seq (-np > 1) batches.
++                // A batch is pure decode when it was not split across prompt chunks (n_tokens_all == ubatch.n_tokens),
++                // every token has pos > 0, no token is shared across multiple sequences (n_seq_id[i] == 1),
++                // and every sequence contributes at most 1 token in the ubatch.
++                bool is_pure_decode = (ubatch.n_tokens > 0 && n_tokens_all == ubatch.n_tokens && ubatch.pos != nullptr);
++                if (is_pure_decode) {
++                    if (ubatch.n_tokens == 1) {
++                        is_pure_decode = (ubatch.pos[0] > 0) &&
++                                         (!ubatch.n_seq_id || ubatch.n_seq_id[0] <= 1);
++                    } else if (ubatch.n_seq_id != nullptr && ubatch.seq_id != nullptr) {
++                        for (uint32_t i = 0; i < ubatch.n_tokens && is_pure_decode; ++i) {
++                            if (ubatch.pos[i] <= 0 || ubatch.n_seq_id[i] != 1) {
++                                is_pure_decode = false;
++                                break;
++                            }
++                            const llama_seq_id sid_i = ubatch.seq_id[i][0];
++                            for (uint32_t j = 0; j < i; ++j) {
++                                if (ubatch.seq_id[j][0] == sid_i) {
++                                    is_pure_decode = false;
++                                    break;
++                                }
++                            }
++                        }
++                    } else {
++                        is_pure_decode = false;
++                    }
++                }
++                eff_phase = is_pure_decode
++                    ? ppr::HeteroBatchPhase::decode
++                    : ppr::HeteroBatchPhase::prefill;
++            }
++            std::vector<ppr::HeteroBatchTokenInfo> btoks;
++            if (eff_phase == ppr::HeteroBatchPhase::decode &&
++                ubatch.n_tokens >= 1 &&
++                ubatch.n_tokens <= ppr_hetero_experts->max_decode_batch_tokens()) {
++                btoks.reserve(ubatch.n_tokens);
++                for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++                    ppr::HeteroBatchTokenInfo info{};
++                    info.seq_id = (ubatch.n_seq_id && ubatch.seq_id && ubatch.n_seq_id[i] > 0)
++                        ? static_cast<int32_t>(ubatch.seq_id[i][0])
++                        : static_cast<int32_t>(i);
++                    info.pos = (ubatch.pos && ubatch.pos[i] >= 0) ? static_cast<uint64_t>(ubatch.pos[i]) : 0;
++                    info.token_id = ubatch.token ? static_cast<int32_t>(ubatch.token[i]) : -1;
++                    btoks.push_back(info);
++                }
++            } else if (ubatch.n_tokens > 0 && ubatch.n_seq_id && ubatch.seq_id) {
++                // Prefill / mixed ubatch: inspect ALL seq_id[i][s] entries and pass ONLY sequences
++                // that are actually prefilling (multi-token in batch, pos <= 0, shared prefix, or
++                // explicit prefill phase) so sibling decode streams keep their predictor state intact.
++                const bool explicit_prefill =
++                    (ppr_call_phase == LLAMA_PPR_PHASE_PREFILL ||
++                     ppr_call_phase == LLAMA_PPR_PHASE_PREFILL_FINAL);
++                for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++                    const int32_t ns = ubatch.n_seq_id[i];
++                    if (ns <= 0) continue;
++                    const bool tok_shared = (ns > 1);
++                    const bool tok_pos_zero = (!ubatch.pos || ubatch.pos[i] <= 0);
++                    for (int32_t s = 0; s < ns; ++s) {
++                        const int32_t sid = static_cast<int32_t>(ubatch.seq_id[i][s]);
++                        if (!explicit_prefill && !tok_shared && !tok_pos_zero &&
++                            ppr_batch_prefill_seqs.find(sid) == ppr_batch_prefill_seqs.end()) {
++                            continue;
++                        }
++                        bool seen = false;
++                        for (const auto & prev : btoks) {
++                            if (prev.seq_id == sid) {
++                                seen = true;
++                                break;
++                            }
++                        }
++                        if (!seen) {
++                            btoks.push_back(ppr::HeteroBatchTokenInfo{
++                                sid,
++                                (ubatch.pos && ubatch.pos[i] >= 0) ? static_cast<uint64_t>(ubatch.pos[i]) : 0,
++                                -1,
++                            });
++                        }
++                    }
++                }
++            }
++            ppr_hetero_experts->set_batch_tokens(btoks.data(), btoks.size());
++            ppr_hetero_experts->set_batch_phase(eff_phase);
++            ppr_hetero_experts->set_batch_first_pos(first_pos);
++            const int32_t first_tok = (ubatch.n_tokens == 1 && ubatch.token)
++                ? static_cast<int32_t>(ubatch.token[0])
++                : -1;
++            ppr_hetero_experts->set_batch_first_token(first_tok);
++        }
+         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+ 
+         if (!res) {
++            if (ppr_hetero_experts) {
++                ppr_hetero_experts->abort_pending_waves();
++            }
+             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
+             llama_pos pos_min[LLAMA_MAX_SEQ];
+             for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+@@ -2960,6 +3473,11 @@ uint32_t llama_context::graph_max_nodes() const {
+     if (cparams.moe_cache_size > 0) {
+         res += 32u*model.hparams.n_layer_all;
+     }
++    if (model.ppr_source) {
++        // PPR heterogeneous / Cold-CPU path adds slot-map lookup, router taps, and
++        // an optional Cold-CPU expert branch (~20 tensors per MoE layer).
++        res += 48u*model.hparams.n_layer_all;
++    }
+ 
+     // a quantized KV cache may rotate Q and K (K cache) and V and the attention output (V cache) of each layer,
+     // 3 nodes per rotation plus the rotation matrices, which the per-tensor estimate above does not cover for
+@@ -3122,6 +3640,25 @@ llm_graph_params llama_context::graph_params(
+                       const llama_ubatch & ubatch,
+             const llama_memory_context_i * mctx,
+                           llm_graph_type   gtype) const {
++    bool ppr_cold_cpu_graph = false;
++    bool ppr_router_signals_graph = false;
++    if (ppr_hetero_experts && ubatch.n_tokens >= 1) {
++        const auto ppr_phase = ppr_hetero_experts->batch_phase();
++        // Match active decode batches AND sched_reserve()'s tg graph measurement (unknown phase
++        // with n_tokens == n_seqs), while strictly excluding multi-token prefill graphs.
++        const bool is_decode_or_tg_reserve =
++            (ppr_phase == ppr::HeteroBatchPhase::decode) ||
++            (ppr_phase == ppr::HeteroBatchPhase::unknown &&
++             (ubatch.n_tokens == 1 || ubatch.n_tokens == ubatch.n_seqs));
++        if (ppr_hetero_experts->cold_cpu_enabled() &&
++            ubatch.n_tokens <= ppr_hetero_experts->max_cold_cpu_batch_tokens()) {
++            ppr_cold_cpu_graph = is_decode_or_tg_reserve;
++        }
++        if (ppr_hetero_experts->wants_router_signals() &&
++            ubatch.n_tokens <= ppr_hetero_experts->max_decode_batch_tokens()) {
++            ppr_router_signals_graph = is_decode_or_tg_reserve;
++        }
++    }
+     return {
+         /*.model       =*/ &model,
+         /*.cparams     =*/ cparams,
+@@ -3134,6 +3671,10 @@ llm_graph_params llama_context::graph_params(
+         /*.mctx        =*/ mctx,
+         /*.cross       =*/ &cross,
+         /*.moe_cache   =*/ moe_cache.get(),
++        /*.ppr_experts =*/ ppr_experts.get(),
++        /*.ppr_hetero_experts =*/ ppr_hetero_experts.get(),
++        /*.ppr_cold_cpu_graph =*/ ppr_cold_cpu_graph,
++        /*.ppr_router_signals_graph =*/ ppr_router_signals_graph,
+         /*.layer_inp_dev =*/ layer_inp_dev,
+         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
+         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
+@@ -3168,6 +3709,17 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph
+ ggml_status llama_context::graph_compute(
+             ggml_cgraph * gf,
+                    bool   batched) {
++    if (model.ppr_weights_mapped()) {
++        try {
++            model.ppr_source->verify_identity();
++        } catch (const ppr::Error & error) {
++            ppr_failure = LLAMA_PPR_FAILURE_SOURCE;
++            ppr_error = std::string(ppr::failure_name(error.failure)) + ": " + error.what();
++            LLAMA_LOG_ERROR("%s: PPR mapped weights are unavailable: %s\n", __func__, ppr_error.c_str());
++            return GGML_STATUS_FAILED;
++        }
++    }
++
+     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
+     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
+ 
+@@ -3195,7 +3747,72 @@ ggml_status llama_context::graph_compute(
+         ggml_backend_sched_set_eval_callback(sched.get(), ppr_trace_eval_callback, nullptr);
+     }
+ 
+-    auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
++    auto classify_ppr_failure = [](ppr::Failure failure, int sys_err) -> llama_ppr_forward_failure {
++        if (failure == ppr::Failure::io && (sys_err == EAGAIN || sys_err == ETIMEDOUT)) {
++            return LLAMA_PPR_FAILURE_RETRYABLE_IO;
++        }
++        if (failure == ppr::Failure::source_changed || failure == ppr::Failure::short_read ||
++            failure == ppr::Failure::invalid_payload) {
++            return LLAMA_PPR_FAILURE_SOURCE;
++        }
++        if (failure == ppr::Failure::insufficient_budget || failure == ppr::Failure::allocation ||
++            failure == ppr::Failure::busy) {
++            return LLAMA_PPR_FAILURE_CAPACITY;
++        }
++        return LLAMA_PPR_FAILURE_OTHER;
++    };
++
++    ggml_status status = GGML_STATUS_FAILED;
++    bool hetero_caught = false;
++    try {
++        status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
++    } catch (const ppr::Error & error) {
++        hetero_caught = true;
++        ppr_failure = classify_ppr_failure(error.failure, error.system_error);
++        ppr_error = std::string(ppr::failure_name(error.failure)) + ": " + error.what();
++        LLAMA_LOG_ERROR("%s: PPR heterogeneous forward failed: %s\n", __func__, ppr_error.c_str());
++        synchronize();
++        status = GGML_STATUS_FAILED;
++    } catch (const std::exception & error) {
++        hetero_caught = true;
++        ppr_failure = ppr_hetero_experts
++            ? classify_ppr_failure(ppr_hetero_experts->last_failure(), 0)
++            : LLAMA_PPR_FAILURE_OTHER;
++        ppr_error = error.what();
++        LLAMA_LOG_ERROR("%s: PPR heterogeneous forward failed: %s\n", __func__, ppr_error.c_str());
++        synchronize();
++        status = GGML_STATUS_FAILED;
++    } catch (...) {
++        hetero_caught = true;
++        ppr_failure = LLAMA_PPR_FAILURE_OTHER;
++        ppr_error = "unknown heterogeneous expert failure";
++        LLAMA_LOG_ERROR("%s: PPR heterogeneous forward failed: %s\n", __func__, ppr_error.c_str());
++        synchronize();
++        status = GGML_STATUS_FAILED;
++    }
++    if (!hetero_caught && ppr_experts && ppr_experts->failed()) {
++        try {
++            ppr_experts->check_failure();
++        } catch (const ppr::Error & error) {
++            ppr_failure = classify_ppr_failure(error.failure, error.system_error);
++            const auto group = ppr_experts->group_status();
++            ppr_error = std::string(ppr::failure_name(error.failure)) + ": " + error.what() +
++                        " (layer " + std::to_string(group.layer) + ", group " +
++                        std::to_string(group.generation) + ", offset " + std::to_string(error.offset) +
++                        ", bytes read " + std::to_string(error.bytes_read) + ")";
++        } catch (const std::exception & error) {
++            ppr_error = error.what();
++        } catch (...) {
++            ppr_error = "unknown CPU expert failure";
++        }
++        LLAMA_LOG_ERROR("%s: PPR forward stopped after partial computation: %s\n", __func__, ppr_error.c_str());
++        status = GGML_STATUS_FAILED;
++    } else if (!hetero_caught && ppr_hetero_experts && ppr_hetero_experts->failed()) {
++        ppr_failure = classify_ppr_failure(ppr_hetero_experts->last_failure(), 0);
++        ppr_error = ppr_hetero_experts->last_error();
++        LLAMA_LOG_ERROR("%s: PPR heterogeneous forward stopped after partial computation: %s\n", __func__, ppr_error.c_str());
++        status = GGML_STATUS_FAILED;
++    }
+     if (status != GGML_STATUS_SUCCESS) {
+         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+     }
+@@ -3213,10 +3830,13 @@ ggml_status llama_context::graph_compute(
+ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
+     auto * lctx = static_cast<llama_context *>(user_data);
+ 
+-    // the slot maps of the MoE cache
++    // the slot maps of the MoE cache / PPR Type C heterogeneous VRAM pool
+     if (lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph)) {
+         return true;
+     }
++    if (lctx->ppr_hetero_experts && lctx->ppr_hetero_experts->on_copy_slot_map(backend, src, dst, graph)) {
++        return true;
++    }
+ 
+     auto & st = lctx->copy_experts;
+ 
+@@ -4505,12 +5125,25 @@ llama_context_params llama_context_default_params() {
+         /*.moe_cache_cpu_share         =*/ 0.0f,
+         /*.abort_callback              =*/ nullptr,
+         /*.abort_callback_data         =*/ nullptr,
++        /*.ppr_expert_budget           =*/ 0,
++        /*.ppr_expert_slots            =*/ 0,
++        /*.ppr_prefetch_slots          =*/ 0,
++        /*.ppr_cs_policy               =*/ 0,
++        /*.ppr_cs_budget               =*/ 0,
++        /*.ppr_cs_layer_slots          =*/ 0,
++        /*.ppr_capacity                =*/ nullptr,
++        /*.ppr_report_capacity        =*/ nullptr,
++        /*.ppr_report_capacity_data   =*/ nullptr,
++        /*.ppr_route_observer         =*/ nullptr,
++        /*.ppr_route_observer_data    =*/ nullptr,
++        /*.ppr_dump_router_signals    =*/ nullptr,
+         /*.embeddings                  =*/ false,
+         /*.offload_kqv                 =*/ true,
+         /*.no_perf                     =*/ true,
+         /*.op_offload                  =*/ true,
+         /*.swa_full                    =*/ true,
+         /*.kv_unified                  =*/ false,
++        /*.ppr_route_observer_weights  =*/ false,
+         /*.sampler                     =*/ nullptr,
+         /*.n_sampler                   =*/ 0,
+         /*.ctx_other                   =*/ nullptr,
+@@ -4909,6 +5542,267 @@ struct ggml_cgraph * llama_graph_reserve(
+     return ctx->graph_reserve(n_tokens, n_seqs, n_outputs, mctx.get());
+ }
+ 
++bool llama_context::ppr_get_expert_stats(llama_ppr_expert_stats * stats) const {
++    if (!stats) {
++        return false;
++    }
++    *stats = {};
++    if (ppr_hetero_experts) {
++        const auto hs = ppr_hetero_experts->stats();
++        stats->budget                 = hs.vram_budget_bytes;
++        stats->allocated              = hs.vram_allocated_bytes;
++        stats->peak                   = hs.vram_allocated_bytes;
++        stats->bank_bytes             = hs.staging_bytes;
++        stats->peak_used_bytes        = hs.vram_allocated_bytes;
++        stats->slots                  = hs.staging_slots;
++        stats->groups_ready           = hs.copy_callbacks;
++        stats->groups_failed          = hs.groups_failed;
++        stats->blocks_read            = hs.nvme_blocks_read;
++        stats->bytes_read             = hs.nvme_bytes;
++        stats->cs_slots               = hs.vram_slots;
++        stats->cs_bytes               = hs.vram_allocated_bytes;
++        stats->cs_requests            = hs.requests;
++        stats->cs_hits                = hs.vram_hits;
++        stats->cs_hit_bytes           = hs.vram_hit_bytes;
++        stats->cs_evictions           = hs.vram_evictions;
++        stats->hs_slots               = hs.host_hs_slots;
++        stats->cs_policy              = 1;
++        stats->prepare_prefill_ns     = hs.prepare_prefill_ns;
++        stats->prepare_prefill_groups = hs.prepare_prefill_groups;
++        stats->prepare_decode_ns      = hs.prepare_decode_ns;
++        stats->prepare_decode_groups  = hs.prepare_decode_groups;
++        return true;
++    }
++    if (!ppr_experts) {
++        return false;
++    }
++    const auto memory = ppr_experts->allocations();
++    const auto reads = ppr_experts->reads();
++    const auto cs = ppr_experts->residency_stats();
++    const auto timing = ppr_experts->prepare_timing_stats();
++    const auto fadv = ppr_experts->fadv_stats();
++    stats->budget                 = memory.budget;
++    stats->allocated              = memory.allocated;
++    stats->peak                   = memory.peak;
++    stats->bank_bytes             = reads.bank_bytes;
++    stats->peak_used_bytes        = reads.peak_used_bytes;
++    stats->slots                  = reads.slots;
++    stats->groups_ready           = reads.groups_ready;
++    stats->groups_failed          = reads.groups_failed;
++    stats->groups_released        = reads.groups_released;
++    stats->blocks_read            = reads.blocks_read;
++    stats->bytes_read             = reads.bytes_read;
++    stats->cs_slots               = cs.slots;
++    stats->cs_bytes               = cs.bytes;
++    stats->cs_requests            = cs.requests;
++    stats->cs_hits                = cs.hits;
++    stats->cs_hit_bytes           = cs.hit_bytes;
++    stats->cs_evictions           = cs.evictions;
++    stats->hs_slots               = ppr_experts->prefetch_slots();
++    stats->cs_policy              = static_cast<int32_t>(ppr_experts->residency_policy());
++    stats->prepare_prefill_ns     = timing.prepare_prefill_ns;
++    stats->prepare_prefill_groups = timing.prepare_prefill_groups;
++    stats->prepare_decode_ns      = timing.prepare_decode_ns;
++    stats->prepare_decode_groups  = timing.prepare_decode_groups;
++    stats->fadv_random_applied    = fadv.fadv_random_applied;
++    stats->fadv_dontneed_calls    = fadv.fadv_dontneed_calls;
++    stats->fadv_dontneed_bytes    = fadv.fadv_dontneed_bytes;
++    stats->fadv_dontneed_failed   = fadv.fadv_dontneed_failed;
++    stats->fadv_dontneed_skipped  = fadv.fadv_dontneed_skipped;
++    return true;
++}
++
++bool llama_ppr_get_expert_stats(const llama_context * ctx, llama_ppr_expert_stats * stats) {
++    return ctx && ctx->ppr_get_expert_stats(stats);
++}
++
++const char * llama_ppr_expert_error(const llama_context * ctx) {
++    return ctx ? ctx->ppr_expert_error() : nullptr;
++}
++
++llama_ppr_forward_failure llama_ppr_get_forward_failure(const llama_context * ctx) {
++    return ctx ? ctx->ppr_get_forward_failure() : LLAMA_PPR_FAILURE_OTHER;
++}
++
++bool llama_context::ppr_replace_predictions(uint64_t revision, const llama_ppr_prediction * requests, size_t count) {
++    if (!ppr_experts || count > 64 || (!requests && count)) {
++        return false;
++    }
++    try {
++        std::vector<ppr::ExpertRequest> batch;
++        batch.reserve(count);
++        for (size_t i = 0; i < count; ++i) {
++            batch.push_back({requests[i].layer, requests[i].expert, requests[i].target});
++        }
++        return ppr_experts->replace_predictions(revision, std::move(batch));
++    } catch (const std::exception &) {
++        return false;
++    }
++}
++
++bool llama_context::ppr_get_prefetch_stats(llama_ppr_prefetch_stats * stats) const {
++    if (!ppr_experts || !stats) {
++        return false;
++    }
++    static_assert(sizeof(llama_ppr_prefetch_stats) == 7 * sizeof(uint64_t), "llama_ppr_prefetch_stats layout changed");
++    *stats = {};
++    const auto result = ppr_experts->prefetch_stats();
++    stats->admitted     = result.admitted;
++    stats->ready        = result.ready;
++    stats->failed       = result.failed;
++    stats->expired      = result.expired;
++    stats->hit_blocks   = result.hit_blocks;
++    stats->bytes_read   = result.bytes_read;
++    stats->bytes_copied = result.bytes_copied;
++    return true;
++}
++
++bool llama_ppr_replace_predictions(llama_context * ctx, uint64_t revision, const llama_ppr_prediction * requests, size_t count) {
++    return ctx && ctx->ppr_replace_predictions(revision, requests, count);
++}
++
++bool llama_ppr_get_prefetch_stats(const llama_context * ctx, llama_ppr_prefetch_stats * stats) {
++    return ctx && ctx->ppr_get_prefetch_stats(stats);
++}
++
++bool llama_context::ppr_get_sched_stats(llama_ppr_sched_stats * stats) const {
++    if (!stats) {
++        return false;
++    }
++    *stats = {};
++    if (!ppr_experts) {
++        return false;
++    }
++    static_assert(sizeof(llama_ppr_sched_stats) == 26 * sizeof(uint64_t), "llama_ppr_sched_stats layout changed");
++    const auto s = ppr_experts->sched_stats();
++    stats->p0_demand_pause_events   = s.p0_demand_pause_events;
++    stats->p2_yielded_for_p0        = s.p2_yielded_for_p0;
++    stats->p2_cancelled_roles       = s.p2_cancelled_roles;
++    stats->p2_cancelled_bytes_saved = s.p2_cancelled_bytes_saved;
++    stats->p0_role_ready_hits       = s.p0_role_ready_hits;
++    stats->p0_io_threads            = s.p0_io_threads;
++    stats->p0_parallel_groups       = s.p0_parallel_groups;
++    stats->p0_parallel_blocks       = s.p0_parallel_blocks;
++    stats->p0_parallel_disk_blocks  = s.p0_parallel_disk_blocks;
++    stats->p0_max_rounds            = s.p0_max_rounds;
++    stats->p0_coalesce_us           = s.p0_coalesce_us;
++    stats->p0_coalesce_min          = s.p0_coalesce_min;
++    stats->p0_rounds_1              = s.p0_rounds_1;
++    stats->p0_rounds_2              = s.p0_rounds_2;
++    stats->p0_rounds_gt2            = s.p0_rounds_gt2;
++    stats->p0_coalesce_waits        = s.p0_coalesce_waits;
++    stats->p0_coalesce_hit_all      = s.p0_coalesce_hit_all;
++    stats->p0_pass1_experts         = s.p0_pass1_experts;
++    stats->p0_pass2_experts         = s.p0_pass2_experts;
++    stats->p0_pass1_comp_ns         = s.p0_pass1_comp_ns;
++    stats->p0_pass1_overlap_comp_ns = s.p0_pass1_overlap_comp_ns;
++    stats->p0_pass2_comp_ns         = s.p0_pass2_comp_ns;
++    stats->p0_pass2_wait_ns         = s.p0_pass2_wait_ns;
++    stats->p0_io_wait_ns            = s.p0_io_wait_ns;
++    stats->p0_coalesce_idle_ns      = s.p0_coalesce_idle_ns;
++    stats->p0_tail_idle_ns          = s.p0_tail_idle_ns;
++    return true;
++}
++
++bool llama_ppr_get_sched_stats(const llama_context * ctx, llama_ppr_sched_stats * stats) {
++    return ctx && ctx->ppr_get_sched_stats(stats);
++}
++
++void llama_context::ppr_set_batch_phase(llama_ppr_batch_phase phase) {
++    switch (phase) {
++        case LLAMA_PPR_PHASE_UNKNOWN:
++        case LLAMA_PPR_PHASE_PREFILL:
++        case LLAMA_PPR_PHASE_PREFILL_FINAL:
++        case LLAMA_PPR_PHASE_DECODE:
++            ppr_batch_phase = phase;
++            break;
++        default:
++            ppr_batch_phase = LLAMA_PPR_PHASE_UNKNOWN;
++            break;
++    }
++}
++
++void llama_ppr_set_batch_phase(llama_context * ctx, llama_ppr_batch_phase phase) {
++    if (ctx) {
++        ctx->ppr_set_batch_phase(phase);
++    }
++}
++
++bool llama_context::ppr_get_prefill_stats(llama_ppr_prefill_stats * stats) const {
++    if (!stats) {
++        return false;
++    }
++    *stats = {};
++    if (!ppr_experts) {
++        return false;
++    }
++    static_assert(sizeof(llama_ppr_prefill_stats) == 10 * sizeof(uint64_t), "llama_ppr_prefill_stats layout changed");
++    const auto p = ppr_experts->prefill_stats();
++    stats->cs_retain_policy            = p.cs_retain_policy;
++    stats->double_buffer_enabled       = p.double_buffer_enabled;
++    stats->prefill_cs_retained         = p.prefill_cs_retained;
++    stats->prefill_cs_skipped          = p.prefill_cs_skipped;
++    stats->prefill_cs_retain_bytes     = p.prefill_cs_retain_bytes;
++    stats->prefill_db_groups           = p.prefill_db_groups;
++    stats->prefill_db_overlap_launches = p.prefill_db_overlap_launches;
++    stats->prefill_db_exposed_wait_ns  = p.prefill_db_exposed_wait_ns;
++    stats->prefill_db_compute_ns       = p.prefill_db_compute_ns;
++    stats->prefill_compute_ns          = p.prefill_compute_ns;
++    return true;
++}
++
++bool llama_ppr_get_prefill_stats(const llama_context * ctx, llama_ppr_prefill_stats * stats) {
++    return ctx && ctx->ppr_get_prefill_stats(stats);
++}
++
++bool llama_context::ppr_get_io_stats(llama_ppr_io_stats * stats) const {
++    if (!stats) {
++        return false;
++    }
++    *stats = {};
++    if (!ppr_experts) {
++        return false;
++    }
++    static_assert(sizeof(llama_ppr_io_stats) == 14 * sizeof(uint64_t), "llama_ppr_io_stats layout changed");
++    const auto s = ppr_experts->io_stats();
++    stats->coalesce_read           = s.coalesce_read;
++    stats->group_identity_check    = s.group_identity_check;
++    stats->pread_calls             = s.pread_calls;
++    stats->fstat_calls             = s.fstat_calls;
++    stats->merged_reads            = s.merged_reads;
++    stats->merged_blocks           = s.merged_blocks;
++    stats->io_uring_enabled        = s.io_uring_enabled;
++    stats->io_uring_direct         = s.io_uring_direct;
++    stats->io_uring_qd             = s.io_uring_qd;
++    stats->io_uring_submits        = s.io_uring_submits;
++    stats->io_uring_reqs           = s.io_uring_reqs;
++    stats->io_uring_cqe_retries    = s.io_uring_cqe_retries;
++    stats->io_uring_fixed_buf_reqs = s.io_uring_fixed_buf_reqs;
++    stats->cs_pretouch             = s.cs_pretouch;
++    return true;
++}
++
++bool llama_ppr_get_io_stats(const llama_context * ctx, llama_ppr_io_stats * stats) {
++    return ctx && ctx->ppr_get_io_stats(stats);
++}
++
++size_t llama_context::ppr_get_hetero_summary_json(char * buf, size_t buf_size) const {
++    if (!ppr_hetero_experts) {
++        return 0;
++    }
++    const std::string json = ppr_hetero_experts->summary_json();
++    if (buf && buf_size > 0) {
++        const size_t n = std::min(json.size(), buf_size - 1);
++        std::memcpy(buf, json.data(), n);
++        buf[n] = '\0';
++    }
++    return json.size();
++}
++
++size_t llama_ppr_get_hetero_summary_json(const llama_context * ctx, char * buf, size_t buf_size) {
++    return ctx ? ctx->ppr_get_hetero_summary_json(buf, buf_size) : 0;
++}
++
+ // llama adapter API
+ 
+ int32_t llama_set_adapters_lora(
+@@ -4920,6 +5814,9 @@ int32_t llama_set_adapters_lora(
+         GGML_ASSERT(n_adapters == 0 && "invalid llama_set_adapters_lora call");
+     }
+ 
++    if (ctx->ppr_active() && n_adapters != 0) {
++        return -1;
++    }
+     ctx->set_adapters_lora(adapters, n_adapters, scales);
+ 
+     return 0;
+diff --git a/src/llama-context.h b/src/llama-context.h
+index e7ababe..ba6bb93 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -289,6 +289,18 @@ public:
+ 
+     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
+ 
++    bool ppr_get_expert_stats(llama_ppr_expert_stats * stats) const;
++    bool ppr_replace_predictions(uint64_t revision, const llama_ppr_prediction * requests, size_t count);
++    bool ppr_get_prefetch_stats(llama_ppr_prefetch_stats * stats) const;
++    bool ppr_get_sched_stats(llama_ppr_sched_stats * stats) const;
++    void ppr_set_batch_phase(llama_ppr_batch_phase phase);
++    bool ppr_get_prefill_stats(llama_ppr_prefill_stats * stats) const;
++    bool ppr_get_io_stats(llama_ppr_io_stats * stats) const;
++    size_t ppr_get_hetero_summary_json(char * buf, size_t buf_size) const;
++    bool ppr_active() const { return static_cast<bool>(ppr_experts) || static_cast<bool>(ppr_hetero_experts); }
++    llama_ppr_forward_failure ppr_get_forward_failure() const { return ppr_failure; }
++    const char * ppr_expert_error() const { return ppr_error.empty() ? nullptr : ppr_error.c_str(); }
++
+ private:
+     llm_graph_result * get_gf_res_prev();
+ 
+@@ -349,6 +361,13 @@ private:
+ 
+     llama_memory_ptr memory;
+     llama_moe_cache_ptr moe_cache;
++    std::unique_ptr<ppr::CpuExperts> ppr_experts;
++    std::unique_ptr<ppr::HeteroExperts> ppr_hetero_experts;
++    std::vector<size_t> ppr_gpu_backend_indices;
++    bool ppr_adaptive_ubatch_logged = false;
++    std::string ppr_error;
++    llama_ppr_forward_failure ppr_failure = LLAMA_PPR_FAILURE_OTHER;
++    llama_ppr_batch_phase ppr_batch_phase = LLAMA_PPR_PHASE_UNKNOWN;
+ 
+     // decode output (2-dimensional array: [n_outputs][n_vocab])
+     buffer_view<float> logits = {nullptr, 0};
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index f7d1149..b3c8496 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -18,6 +18,8 @@
+ #include "llama-memory-recurrent.h"
+ 
+ #include "ppr-trace.h"
++#include "ppr/llama_hetero.hpp"
++#include "ppr/llama_ondemand.hpp"
+ 
+ #include <cassert>
+ #include <cmath>
+@@ -1638,6 +1640,8 @@ void llm_graph_result::reset() {
+     t_candidates.clear();
+     t_sampling_all.clear();
+     t_moe_ids.clear();
++    ppr_resident_route_ids.clear();
++    ppr_router_signals.clear();
+ 
+     params = {};
+ 
+@@ -1799,6 +1803,10 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+     mctx             (params.mctx),
+     cross            (params.cross),
+     moe_cache        (params.moe_cache),
++    ppr_experts      (params.ppr_experts),
++    ppr_hetero_experts(params.ppr_hetero_experts),
++    ppr_cold_cpu_graph(params.ppr_cold_cpu_graph),
++    ppr_router_signals_graph(params.ppr_router_signals_graph),
+     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
+     layer_inp_dev    (params.layer_inp_dev),
+     layer_inp_src    (params.layer_inp_src),
+@@ -2451,6 +2459,23 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         cb(logits, "ffn_moe_logits_biased", il);
+     }
+ 
++    // PPR RouterSignalTap: register canonical router signal (input to topk_moe fusion) and pin
++    // as graph output ONLY when an observer is subscribed, preventing gallocr buffer reuse
++    // without disturbing HIP/CUDA topk_moe kernel fusion (0 ggml/ diff).
++    if (ppr_hetero_experts && ppr_router_signals_graph && logits != nullptr) {
++        const auto kind = (probs_in != nullptr)
++            ? ppr::RouterSignalKind::probs_only
++            : (gate_inp_b != nullptr ? ppr::RouterSignalKind::biased_logits
++                                     : ppr::RouterSignalKind::raw_logits);
++        ggml_set_output(logits);
++        res->ppr_router_signals.push_back(llm_graph_result::ppr_graph_router_signal{
++            il,
++            static_cast<size_t>(n_expert),
++            static_cast<uint8_t>(kind),
++            logits,
++        });
++    }
++
+     ggml_tensor * probs = nullptr;
+     switch (gating_op) {
+         case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX:
+@@ -2595,7 +2620,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         selected_experts = build_inp_moe_ids(n_expert_used, n_tokens);
+ 
+         // host experts: compute the ids on the device, as the router ids are, because the MoE cache and the expert copy read them there
+-        if (down_exps->buffer && ggml_backend_buffer_is_host(down_exps->buffer)) {
++        if (down_exps && down_exps->buffer && ggml_backend_buffer_is_host(down_exps->buffer)) {
+             selected_experts = ggml_cont(ctx0, selected_experts);
+         }
+     }
+@@ -2616,6 +2641,42 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         cb(cur, "ffn_moe_weighted", il);
+     }
+ 
++    const int ppr_phys_il = ppr_hetero_experts ? model.ppr_layer_phys(il) : -1;
++    auto ppr_role_tensor_name = [&](ppr::Role role, bool fused_gate_up) -> std::string {
++        const char * role_tag = "down";
++        if (fused_gate_up && role == ppr::Role::gate) {
++            role_tag = "gate_up";
++        } else if (role == ppr::Role::gate) {
++            role_tag = "gate";
++        } else if (role == ppr::Role::up) {
++            role_tag = "up";
++        }
++        return "blk." + std::to_string(ppr_phys_il) + ".ffn_" + role_tag + "_exps.weight";
++    };
++    auto build_mm_id_for_role = [&](ggml_tensor * w, ppr::Role role, ggml_tensor * cur_in,
++                                    ggml_tensor * ids, ggml_tensor * mm_ids, bool cached) -> ggml_tensor * {
++        if (!ppr_hetero_experts) {
++            return build_lora_mm_id(w, cur_in, ids, mm_ids, cached);
++        }
++        const bool is_res = ppr_hetero_experts->is_layer_resident(il);
++        ggml_tensor * w_s = is_res
++            ? ppr_hetero_experts->resident_scale(il, role, ppr::ScaleKind::weight)
++            : ppr_hetero_experts->bank_scale(il, role, ppr::ScaleKind::weight);
++        ggml_tensor * x_s = is_res
++            ? ppr_hetero_experts->resident_scale(il, role, ppr::ScaleKind::input)
++            : ppr_hetero_experts->bank_scale(il, role, ppr::ScaleKind::input);
++        ggml_tensor * cur_mm = build_hadamard_input(w, cur_in);
++        ggml_tensor * res = ggml_mul_mat_id_ext(ctx0, w, cur_mm, mm_ids ? mm_ids : ids, w_s, x_s);
++        if (w->type == GGML_TYPE_NVFP4) {
++            ggml_prec_set_acc(res, GGML_PREC_BF16);
++        }
++        prec_policy.apply(res, w);
++        if (ppr_phys_il >= 0) {
++            prec_policy.apply_by_name(res, ppr_role_tensor_name(role, gate_up_exps != nullptr));
++        }
++        return res;
++    };
++
+     // the experts selected by mm_ids, up to the down projection, from the MoE cache if cached
+     // ids are the selected experts, for the biases and scales
+     auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached) {
+@@ -2623,7 +2684,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+ 
+         if (gate_up_exps) {
+             // merged gate_up path: one mul_mat_id, then split into gate and up views
+-            ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, ids, mm_ids, cached); // [n_ff*2, n_expert_used, n_tokens]
++            ggml_tensor * gate_up = build_mm_id_for_role(gate_up_exps, ppr::Role::gate, cur, ids, mm_ids, cached); // [n_ff*2, n_expert_used, n_tokens]
+             cb(gate_up, "ffn_moe_gate_up", il);
+ 
+             if (gate_up_exps_b) {
+@@ -2638,7 +2699,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+             cb(up, "ffn_moe_up", il);
+         } else {
+             // separate gate and up path
+-            up = build_lora_mm_id(up_exps, cur, ids, mm_ids, cached); // [n_ff, n_expert_used, n_tokens]
++            up = build_mm_id_for_role(up_exps, ppr::Role::up, cur, ids, mm_ids, cached); // [n_ff, n_expert_used, n_tokens]
+             cb(up, "ffn_moe_up", il);
+ 
+             if (up_exps_b) {
+@@ -2647,7 +2708,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+             }
+ 
+             if (gate_exps) {
+-                cur = build_lora_mm_id(gate_exps, cur, ids, mm_ids, cached); // [n_ff, n_expert_used, n_tokens]
++                cur = build_mm_id_for_role(gate_exps, ppr::Role::gate, cur, ids, mm_ids, cached); // [n_ff, n_expert_used, n_tokens]
+                 cb(cur, "ffn_moe_gate", il);
+             } else {
+                 cur = up;
+@@ -2748,7 +2809,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         //       ggml_prec_set_src(experts, GGML_PREC_BF16, 1);
+         //       the amax op cannot be split across devices, so these architectures are denied -sm tensor [TAG_MOE_AMAX_SCALE]
+         //       ref: https://github.com/ggml-org/llama.cpp/pull/30656#issuecomment-6269597922
+-        const bool use_amax = llm_arch_mmid_down_bf16(arch) && prec_policy.get_src1(down_exps) != GGML_PREC_BF16;
++        const bool ppr_down_bf16 = ppr_hetero_experts && ppr_phys_il >= 0 &&
++            prec_policy.get_src1_by_name(ppr_role_tensor_name(ppr::Role::down, false)) == GGML_PREC_BF16;
++        const bool use_amax = llm_arch_mmid_down_bf16(arch) && prec_policy.get_src1(down_exps) != GGML_PREC_BF16 && !ppr_down_bf16;
+ 
+         llm_graph_amax_src1 amax_src1 = { nullptr, nullptr };
+ 
+@@ -2757,7 +2820,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+             cur = amax_src1.res;
+         }
+ 
+-        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
++        ggml_tensor * experts = build_mm_id_for_role(down_exps, ppr::Role::down, cur, ids, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
+         cb(experts, "ffn_moe_down", il);
+ 
+         if (amax_src1.scale_s) {
+@@ -2767,12 +2830,84 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         return experts;
+     };
+ 
+-    ggml_tensor * experts = cache.slots == nullptr ?
+-        build_experts(cur, selected_experts, nullptr, true) :
+-        moe_cache->build_experts(*this, cache, cur, selected_experts,
+-                [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
+-                    return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
+-                }, &build_experts);
++    ggml_tensor * experts;
++    if (ppr_experts) {
++        const bool ppr_ungated = (model.ppr_source->layer_layout(static_cast<size_t>(il)) == ppr::ExpertLayout::ungated_2role);
++        GGML_ASSERT((type_op == LLM_FFN_SILU || type_op == LLM_FFN_RELU_SQR) &&
++                    ((type_op == LLM_FFN_RELU_SQR) == ppr_ungated) &&
++                    loras->empty() &&
++                    !up_exps && !gate_exps && !down_exps && !gate_up_exps && !up_exps_b &&
++                    !gate_exps_b && !down_exps_b && !gate_up_exps_b &&
++                    !post_exp_norm && hparams.swiglu_clamp_exp[il] == 0 && !weight_before_ffn);
++        experts = ppr_experts->build(ctx0, ggml_reshape_2d(ctx0, cur, n_embd, n_tokens),
++                                     selected_experts, ppr_positions, il,
++                                     ppr_experts->wants_route_weights() ? weights : nullptr);
++    } else if (ppr_hetero_experts) {
++        GGML_ASSERT(loras->empty() &&
++                    !up_exps && !gate_exps && !down_exps && !gate_up_exps);
++        if (ppr_hetero_experts->is_layer_resident(il)) {
++            // Native direct GPU resident layer (0 slot_map, 0 GET_ROWS, 0 graph split).
++            gate_up_exps = ppr_hetero_experts->resident_gate_up(il);
++            if (!gate_up_exps) {
++                up_exps   = ppr_hetero_experts->resident_tensor(il, ppr::Role::up);
++                gate_exps = ppr_hetero_experts->resident_tensor(il, ppr::Role::gate);
++            }
++            down_exps = ppr_hetero_experts->resident_tensor(il, ppr::Role::down);
++
++            if (ppr_hetero_experts->wants_resident_route_observation()) {
++                ggml_tensor * obs_ids = ggml_dup(ctx0, selected_experts);
++                ggml_set_output(obs_ids);
++                ggml_build_forward_expand(gf, obs_ids);
++                res->ppr_resident_route_ids.emplace_back(il, obs_ids);
++            }
++
++            experts = build_experts(cur, selected_experts, /*mm_ids=*/nullptr, /*cached=*/false);
++        } else {
++            ggml_tensor * ids = selected_experts;
++            if (!ggml_is_contiguous(ids)) {
++                ids = ggml_cont(ctx0, ids);
++            }
++            ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
++
++            // Host weight slot_map triggers ggml_backend_sched split + on_copy_slot_map callback.
++            ggml_tensor * slots = ggml_get_rows(ctx0, ppr_hetero_experts->slot_map(il), ids);
++            ggml_backend_sched_set_tensor_backend(sched, slots, ppr_hetero_experts->gpu_backend_for_layer(il));
++            cb(slots, "ffn_moe_slots", il);
++            ggml_build_forward_expand(gf, slots);
++            slots = ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]);
++
++            gate_up_exps = ppr_hetero_experts->bank_gate_up(il);
++            if (!gate_up_exps) {
++                up_exps   = ppr_hetero_experts->bank_tensor(il, ppr::Role::up);
++                gate_exps = ppr_hetero_experts->bank_tensor(il, ppr::Role::gate);
++            }
++            down_exps = ppr_hetero_experts->bank_tensor(il, ppr::Role::down);
++
++            experts = build_experts(cur, selected_experts, slots, /*cached=*/false);
++
++            if (ppr_hetero_experts->cold_cpu_enabled_for_layer(il) && ppr_cold_cpu_graph) {
++                GGML_ASSERT(type_op == LLM_FFN_SILU &&
++                            model.ppr_source->layer_layout(static_cast<size_t>(ppr_phys_il)) != ppr::ExpertLayout::ungated_2role &&
++                            !up_exps_b && !gate_exps_b && !gate_up_exps_b &&
++                            !weight_before_ffn && hparams.swiglu_clamp_exp[il] == 0.0f);
++                // Submit GPU VRAM-hit branch first; CPU cold branch depends on `slots` so
++                // ggml_backend_sched strictly orders on_copy_slot_map(il) before cold evaluation.
++                ggml_build_forward_expand(gf, experts);
++                ggml_tensor * cold_out = ppr_hetero_experts->build_cold_branch(
++                    ctx0, ggml_reshape_2d(ctx0, cur, n_embd, n_tokens), slots, il);
++                ggml_backend_sched_set_tensor_backend(sched, cold_out, backend_cpu);
++                experts = ggml_add(ctx0, experts, cold_out);
++                cb(experts, "ffn_moe_down_merged", il);
++            }
++        }
++    } else {
++        experts = cache.slots == nullptr ?
++            build_experts(cur, selected_experts, nullptr, true) :
++            moe_cache->build_experts(*this, cache, cur, selected_experts,
++                    [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
++                        return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
++                    }, &build_experts);
++    }
+ 
+     if (down_exps_b) {
+         experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);
+@@ -3037,6 +3172,7 @@ ggml_tensor * llm_graph_context::build_inp_pos() const {
+ 
+     res->add_input(std::move(inp));
+ 
++    ppr_positions = cur;
+     return cur;
+ }
+ 
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 4406399..907173b 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -874,6 +874,8 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
+ 
+ class llm_graph_result;
+ 
++namespace ppr { class CpuExperts; class HeteroExperts; }
++
+ struct llm_graph_params {
+     const llama_model * model = nullptr;
+ 
+@@ -891,6 +893,10 @@ struct llm_graph_params {
+     const llama_memory_context_i * mctx;
+     const llama_cross            * cross;
+     const llama_moe_cache        * moe_cache;
++    ppr::CpuExperts * ppr_experts = nullptr;
++    ppr::HeteroExperts * ppr_hetero_experts = nullptr;
++    bool ppr_cold_cpu_graph = false;
++    bool ppr_router_signals_graph = false;
+ 
+     ggml_tensor * layer_inp_dev = nullptr; // own layer input device buffer (write)
+     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
+@@ -990,6 +996,8 @@ struct llm_graph_params {
+             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
+             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
+             cparams.causal_attn             == other.cparams.causal_attn             &&
++            ppr_cold_cpu_graph       == other.ppr_cold_cpu_graph &&
++            ppr_router_signals_graph == other.ppr_router_signals_graph &&
+             layer_inp_dev == other.layer_inp_dev &&
+             layer_inp_src == other.layer_inp_src &&
+             h_nextn_dev   == other.h_nextn_dev   &&
+@@ -1075,6 +1083,18 @@ public:
+     // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
+     std::vector<ggml_tensor *> t_moe_ids;
+ 
++    // PPR A.2: resident-layer router ID tensors marked as graph outputs when route observation is enabled
++    std::vector<std::pair<int, ggml_tensor *>> ppr_resident_route_ids;
++
++    // PPR RouterSignalTap: per-layer canonical router signal tensors marked as graph outputs when subscribed
++    struct ppr_graph_router_signal {
++        int il = 0;
++        size_t n_experts = 0;
++        uint8_t kind = 0;
++        ggml_tensor * tensor = nullptr;
++    };
++    std::vector<ppr_graph_router_signal> ppr_router_signals;
++
+     std::vector<llm_graph_input_ptr> inputs;
+     std::vector<llm_graph_fused_node> fused_nodes;
+ 
+@@ -1168,6 +1188,10 @@ struct llm_graph_context {
+     const llama_memory_context_i * mctx;
+     const llama_cross            * cross;
+     const llama_moe_cache        * moe_cache;
++    ppr::CpuExperts * ppr_experts = nullptr;
++    ppr::HeteroExperts * ppr_hetero_experts = nullptr;
++    bool ppr_cold_cpu_graph = false;
++    bool ppr_router_signals_graph = false;
+ 
+     const llama_hadamard * hdmd;
+ 
+@@ -1185,6 +1209,7 @@ struct llm_graph_context {
+ 
+     ggml_context * ctx0 = nullptr;
+     ggml_cgraph  * gf   = nullptr;
++    mutable ggml_tensor * ppr_positions = nullptr;
+ 
+     llm_graph_context(const llm_graph_params & params);
+     virtual ~llm_graph_context() = default;
+diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
+index 02e4ede..17a9ef9 100644
+--- a/src/llama-mmap.cpp
++++ b/src/llama-mmap.cpp
+@@ -705,18 +705,20 @@ struct llama_mmap::impl {
+ #ifdef _POSIX_MAPPED_FILES
+     std::vector<std::pair<size_t, size_t>> mapped_fragments;
+ 
+-    impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
++    impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges, bool sequential) {
+         size = file->size();
+         int fd = file->file_id();
+         int flags = MAP_SHARED;
+         if (numa) { prefetch = 0; }
+ #ifdef __linux__
+-        if (posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)) {
++        if (sequential && posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)) {
+             LLAMA_LOG_WARN("warning: posix_fadvise(.., POSIX_FADV_SEQUENTIAL) failed: %s\n",
+                     strerror(errno));
+         }
+         // MAP_POPULATE would fault in the lazy ranges too
+         if (prefetch && lazy_ranges.empty()) { flags |= MAP_POPULATE; }
++#else
++        GGML_UNUSED(sequential);
+ #endif
+         addr = mmap(NULL, file->size(), PROT_READ, flags, fd, 0);
+         if (addr == MAP_FAILED) {
+@@ -779,22 +781,36 @@ struct llama_mmap::impl {
+         GGML_ASSERT(last % page_size == 0);
+         GGML_ASSERT(last > first);
+ 
+-        void * next_page_start = (uint8_t *) addr + first;
+-
+-        if (munmap(next_page_start, len)) {
+-            LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
+-        }
+-
++        // Only munmap sub-ranges still tracked in mapped_fragments so overlapping
++        // unmap_fragment() calls never unmap unrelated VA allocations (e.g. thread
++        // stacks or GPU buffers) placed by the OS into previously punched holes.
++        // Pre-reserve before the first munmap() so fragment bookkeeping cannot throw
++        // std::bad_alloc after a range is already unmapped; on munmap() failure
++        // (e.g. ENOMEM), keep the original fragment so it is not leaked.
+         std::vector<std::pair<size_t, size_t>> new_mapped_fragments;
++        new_mapped_fragments.reserve(mapped_fragments.size() * 2);
+         for (const auto & frag : mapped_fragments) {
+-            if (frag.first < first && frag.second > last) {
+-                new_mapped_fragments.emplace_back(frag.first, first);
+-                new_mapped_fragments.emplace_back(last, frag.second);
+-            } else if (frag.first < first && frag.second > first) {
+-                new_mapped_fragments.emplace_back(frag.first, first);
+-            } else if (frag.first < last && frag.second > last) {
+-                new_mapped_fragments.emplace_back(last, frag.second);
+-            } else if (frag.first >= first && frag.second <= last) {
++            const size_t ov_beg = std::max(frag.first, first);
++            const size_t ov_end = std::min(frag.second, last);
++            if (ov_beg < ov_end) {
++                size_t u_beg = ov_beg;
++                size_t u_end = ov_end;
++                align_range(&u_beg, &u_end, page_size);
++                if (u_end > u_beg) {
++                    if (munmap((uint8_t *) addr + u_beg, u_end - u_beg)) {
++                        LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
++                        new_mapped_fragments.push_back(frag);
++                    } else {
++                        if (frag.first < u_beg) {
++                            new_mapped_fragments.emplace_back(frag.first, u_beg);
++                        }
++                        if (u_end < frag.second) {
++                            new_mapped_fragments.emplace_back(u_end, frag.second);
++                        }
++                    }
++                } else {
++                    new_mapped_fragments.push_back(frag);
++                }
+             } else {
+                 new_mapped_fragments.push_back(frag);
+             }
+@@ -812,8 +828,9 @@ struct llama_mmap::impl {
+ #elif defined(_WIN32)
+     HANDLE hMapping = nullptr;
+ 
+-    impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
++    impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges, bool sequential) {
+         GGML_UNUSED(numa);
++        GGML_UNUSED(sequential);
+ 
+         size = file->size();
+ 
+@@ -881,11 +898,12 @@ struct llama_mmap::impl {
+         }
+     }
+ #else
+-    impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
++    impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges, bool sequential) {
+         GGML_UNUSED(file);
+         GGML_UNUSED(prefetch);
+         GGML_UNUSED(numa);
+         GGML_UNUSED(lazy_ranges);
++        GGML_UNUSED(sequential);
+ 
+         throw std::runtime_error("mmap not supported");
+     }
+@@ -903,7 +921,7 @@ struct llama_mmap::impl {
+ };
+ 
+ llama_mmap::llama_mmap(struct llama_file * file, size_t prefetch, bool numa,
+-        const ranges & lazy_ranges) : pimpl(std::make_unique<impl>(file, prefetch, numa, lazy_ranges)) {}
++        const ranges & lazy_ranges, bool sequential) : pimpl(std::make_unique<impl>(file, prefetch, numa, lazy_ranges, sequential)) {}
+ llama_mmap::~llama_mmap() = default;
+ 
+ size_t llama_mmap::size() const { return pimpl->size; }
+diff --git a/src/llama-mmap.h b/src/llama-mmap.h
+index 39715bf..95b061a 100644
+--- a/src/llama-mmap.h
++++ b/src/llama-mmap.h
+@@ -50,7 +50,7 @@ struct llama_mmap {
+ 
+     llama_mmap(const llama_mmap &) = delete;
+     llama_mmap(struct llama_file * file, size_t prefetch = (size_t) -1, bool numa = false,
+-               const ranges & lazy_ranges = {});
++               const ranges & lazy_ranges = {}, bool sequential = true);
+     ~llama_mmap();
+ 
+     size_t size() const;
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index ca75d58..5973392 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1588,7 +1588,7 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
+     }
+ }
+ 
+-void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
++void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps, bool sequential) {
+     // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
+     if (use_mmap || lazy.any()) {
+         mappings.reserve(files.size());
+@@ -1610,7 +1610,7 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
+             const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
+ 
+             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
+-                    lazy.for_file(idx));
++                    lazy.for_file(idx), sequential);
+             mmaps_used.emplace_back(mapping->size(), 0);
+             if (mlock_mmaps) {
+                 std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());
+@@ -1668,6 +1668,28 @@ static mapping_ranges sub_ranges(const mapping_ranges & a, const mapping_ranges
+     return res;
+ }
+ 
++void llama_model_loader::unmap_unused_weight_gaps() {
++    for (uint32_t idx = 0; idx < mappings.size(); idx++) {
++        mapping_ranges used;
++        for (const auto & entry : ctx_map) {
++            const auto * ctx = entry.second.get();
++            for (auto * tensor = ggml_get_first_tensor(ctx); tensor; tensor = ggml_get_next_tensor(ctx, tensor)) {
++                const auto * weight = get_weight(ggml_get_name(tensor));
++                if (weight && weight->idx == idx) {
++                    used.push_back({weight->offs, weight->offs + ggml_nbytes(tensor)});
++                }
++            }
++        }
++
++        used = merge_ranges(std::move(used));
++        // The loader trims the ends after binding weights. Only unmap whole pages
++        // between used ranges here, preserving pages shared by adjacent tensors.
++        for (size_t i = 1; i < used.size(); i++) {
++            mappings[idx]->unmap_fragment(used[i - 1].last, used[i].first);
++        }
++    }
++}
++
+ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_ranges(uint32_t idx, ggml_context * ctx) const {
+     GGML_ASSERT(idx < mappings.size());
+ 
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+index e2db739..aa740fc 100644
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -242,7 +242,8 @@ struct llama_model_loader {
+ 
+     void done_getting_tensors(bool partial = false) const;
+ 
+-    void init_mappings(bool prefetch = true, llama_mlocks * mlock_mmaps = nullptr);
++    void init_mappings(bool prefetch = true, llama_mlocks * mlock_mmaps = nullptr, bool sequential = true);
++    void unmap_unused_weight_gaps();
+ 
+     // byte range within a mapped file
+     struct mapping_range {
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 4de6e71..e314854 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -21,12 +21,15 @@
+ 
+ #include "llama.h"
+ #include "models/models.h"
++#include "ppr/expert_source.hpp"
+ 
+ #include "ggml.h"
+ #include "ggml-cpp.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <cassert>
++#include <cerrno>
+ #include <cfloat>
+ #include <cstdint>
+ #include <cstdlib>
+@@ -39,7 +42,292 @@
+ #include <sstream>
+ #include <stdexcept>
+ #include <string>
++#include <unordered_map>
++#include <unordered_set>
+ #include <vector>
++#if defined(__linux__) || defined(_POSIX_MAPPED_FILES)
++#include <sys/mman.h>
++#endif
++
++namespace {
++
++std::array<uint8_t, 32> ppr_sha256(const uint8_t * data, size_t len) {
++    static constexpr uint32_t k[64] = {
++        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
++        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
++        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
++        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
++        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
++        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
++        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
++        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
++    };
++    auto rotr = [](uint32_t x, uint32_t n) -> uint32_t { return (x >> n) | (x << (32u - n)); };
++    uint32_t h[8] = {
++        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
++        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
++    };
++    auto process_block = [&](const uint8_t * blk) {
++        uint32_t w[64];
++        for (int i = 0; i < 16; ++i) {
++            w[i] = (uint32_t(blk[i * 4]) << 24) | (uint32_t(blk[i * 4 + 1]) << 16) |
++                   (uint32_t(blk[i * 4 + 2]) << 8) | uint32_t(blk[i * 4 + 3]);
++        }
++        for (int i = 16; i < 64; ++i) {
++            const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
++            const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
++            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
++        }
++        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
++        for (int i = 0; i < 64; ++i) {
++            const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
++            const uint32_t ch = (e & f) ^ ((~e) & g);
++            const uint32_t temp1 = hh + S1 + ch + k[i] + w[i];
++            const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
++            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
++            const uint32_t temp2 = S0 + maj;
++            hh = g; g = f; f = e; e = d + temp1;
++            d = c; c = b; b = a; a = temp1 + temp2;
++        }
++        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
++        h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
++    };
++
++    size_t offset = 0;
++    while (offset + 64 <= len) {
++        process_block(data + offset);
++        offset += 64;
++    }
++    uint8_t tail[128] = {};
++    const size_t rem = len - offset;
++    if (rem > 0) {
++        std::memcpy(tail, data + offset, rem);
++    }
++    tail[rem] = 0x80u;
++    const size_t total_tail = (rem + 9 <= 64) ? 64 : 128;
++    const uint64_t bit_len = static_cast<uint64_t>(len) * 8ULL;
++    for (int i = 0; i < 8; ++i) {
++        tail[total_tail - 1 - i] = static_cast<uint8_t>((bit_len >> (i * 8)) & 0xffu);
++    }
++    process_block(tail);
++    if (total_tail == 128) {
++        process_block(tail + 64);
++    }
++
++    std::array<uint8_t, 32> digest{};
++    for (int i = 0; i < 8; ++i) {
++        digest[i * 4 + 0] = static_cast<uint8_t>((h[i] >> 24) & 0xffu);
++        digest[i * 4 + 1] = static_cast<uint8_t>((h[i] >> 16) & 0xffu);
++        digest[i * 4 + 2] = static_cast<uint8_t>((h[i] >> 8) & 0xffu);
++        digest[i * 4 + 3] = static_cast<uint8_t>(h[i] & 0xffu);
++    }
++    return digest;
++}
++
++uint32_t ppr_read_u32_le(const uint8_t * p) {
++    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
++}
++
++uint64_t ppr_read_u64_le(const uint8_t * p) {
++    return uint64_t(p[0]) | (uint64_t(p[1]) << 8) | (uint64_t(p[2]) << 16) | (uint64_t(p[3]) << 24) |
++           (uint64_t(p[4]) << 32) | (uint64_t(p[5]) << 40) | (uint64_t(p[6]) << 48) | (uint64_t(p[7]) << 56);
++}
++
++struct ppr_nonexpert_pack_entry {
++    uint64_t pack_offset = 0;
++    uint64_t n_bytes = 0;
++    uint64_t src_offset = 0;
++    uint32_t ggml_type = 0;
++};
++
++struct ppr_nonexpert_pack {
++    uint64_t data_offset = 0;
++    uint64_t total_file_size = 0;
++    std::unordered_map<std::string, ppr_nonexpert_pack_entry> entries;
++    std::unique_ptr<llama_mmap> mapping;
++    bool madv_seq = false;
++};
++
++ppr_nonexpert_pack load_ppr_nonexpert_pack(
++        const char * pack_path,
++        uint64_t expected_source_size,
++        const llama_model_loader & ml) {
++    constexpr uint64_t kHeaderSize = 4096;
++    constexpr uint64_t kEntrySize = 128;
++    constexpr uint32_t kMaxNameLen = 95;
++
++    llama_file pack_file(pack_path, "rb", false);
++    const uint64_t actual_size = pack_file.size();
++    if (actual_size < kHeaderSize || (actual_size % kHeaderSize) != 0) {
++        throw std::runtime_error(format("PPR non-expert pack '%s' has invalid file size %llu",
++            pack_path, static_cast<unsigned long long>(actual_size)));
++    }
++
++    std::array<uint8_t, kHeaderSize> header{};
++    pack_file.seek(0, SEEK_SET);
++    pack_file.read_raw(header.data(), header.size());
++
++    if (std::memcmp(header.data(), "PPRNEPK1", 8) != 0) {
++        throw std::runtime_error(format("PPR non-expert pack '%s' has invalid magic", pack_path));
++    }
++    const uint32_t version = ppr_read_u32_le(header.data() + 8);
++    const uint32_t alignment = ppr_read_u32_le(header.data() + 12);
++    const uint64_t source_file_size = ppr_read_u64_le(header.data() + 16);
++    const uint64_t tensor_count = ppr_read_u64_le(header.data() + 24);
++    const uint64_t directory_offset = ppr_read_u64_le(header.data() + 32);
++    const uint64_t directory_bytes = ppr_read_u64_le(header.data() + 40);
++    const uint64_t data_offset = ppr_read_u64_le(header.data() + 48);
++    const uint64_t total_file_size = ppr_read_u64_le(header.data() + 56);
++
++    if (version != 1 || alignment != kHeaderSize) {
++        throw std::runtime_error(format("PPR non-expert pack '%s' unsupported version=%u alignment=%u",
++            pack_path, version, alignment));
++    }
++    if (source_file_size != expected_source_size) {
++        throw std::runtime_error(format("PPR non-expert pack '%s' source_file_size mismatch: pack=%llu model=%llu",
++            pack_path,
++            static_cast<unsigned long long>(source_file_size),
++            static_cast<unsigned long long>(expected_source_size)));
++    }
++    if (total_file_size != actual_size || directory_offset != kHeaderSize ||
++        tensor_count == 0 || tensor_count > (UINT64_MAX / kEntrySize) ||
++        directory_bytes != tensor_count * kEntrySize) {
++        throw std::runtime_error(format("PPR non-expert pack '%s' header geometry is invalid", pack_path));
++    }
++    if (directory_bytes > actual_size - directory_offset) {
++        throw std::runtime_error(format("PPR non-expert pack '%s' directory extends past EOF", pack_path));
++    }
++    const uint64_t expected_data_offset = ((directory_offset + directory_bytes + kHeaderSize - 1) / kHeaderSize) * kHeaderSize;
++    if (data_offset != expected_data_offset || data_offset > actual_size) {
++        throw std::runtime_error(format("PPR non-expert pack '%s' data_offset mismatch", pack_path));
++    }
++
++    const auto computed_header_sha = ppr_sha256(header.data(), 96);
++    if (std::memcmp(computed_header_sha.data(), header.data() + 96, 32) != 0) {
++        throw std::runtime_error(format("PPR non-expert pack '%s' header SHA-256 verification failed", pack_path));
++    }
++    for (size_t i = 128; i < header.size(); ++i) {
++        if (header[i] != 0) {
++            throw std::runtime_error(format("PPR non-expert pack '%s' has non-zero header padding", pack_path));
++        }
++    }
++
++    std::vector<uint8_t> dir_buf(directory_bytes);
++    pack_file.seek(directory_offset, SEEK_SET);
++    pack_file.read_raw(dir_buf.data(), dir_buf.size());
++
++    const auto computed_dir_sha = ppr_sha256(dir_buf.data(), dir_buf.size());
++    if (std::memcmp(computed_dir_sha.data(), header.data() + 64, 32) != 0) {
++        throw std::runtime_error(format("PPR non-expert pack '%s' directory SHA-256 verification failed", pack_path));
++    }
++
++    ppr_nonexpert_pack pack;
++    pack.data_offset = data_offset;
++    pack.total_file_size = total_file_size;
++    pack.entries.reserve(static_cast<size_t>(tensor_count));
++
++    std::vector<std::pair<uint64_t, uint64_t>> ranges;
++    ranges.reserve(static_cast<size_t>(tensor_count));
++
++    for (uint64_t i = 0; i < tensor_count; ++i) {
++        const uint8_t * row = dir_buf.data() + i * kEntrySize;
++        const uint32_t name_len = ppr_read_u32_le(row + 0);
++        const uint32_t gtype = ppr_read_u32_le(row + 4);
++        const uint64_t pack_offset = ppr_read_u64_le(row + 8);
++        const uint64_t n_bytes = ppr_read_u64_le(row + 16);
++        const uint64_t src_offset = ppr_read_u64_le(row + 24);
++
++        if (name_len == 0 || name_len > kMaxNameLen) {
++            throw std::runtime_error(format("PPR non-expert pack '%s' invalid tensor name length at entry %llu",
++                pack_path, static_cast<unsigned long long>(i)));
++        }
++        const char * name_ptr = reinterpret_cast<const char *>(row + 32);
++        for (uint32_t j = 0; j < name_len; ++j) {
++            if (name_ptr[j] == '\0') {
++                throw std::runtime_error(format("PPR non-expert pack '%s' embedded NUL in tensor name", pack_path));
++            }
++        }
++        for (uint32_t j = name_len; j < 96; ++j) {
++            if (name_ptr[j] != '\0') {
++                throw std::runtime_error(format("PPR non-expert pack '%s' non-zero padding in tensor name", pack_path));
++            }
++        }
++        if (pack_offset < data_offset || pack_offset >= total_file_size ||
++            (pack_offset % kHeaderSize) != 0 ||
++            n_bytes == 0 || n_bytes > total_file_size - pack_offset) {
++            throw std::runtime_error(format("PPR non-expert pack '%s' invalid extent for tensor '%.*s'",
++                pack_path, static_cast<int>(name_len), name_ptr));
++        }
++
++        std::string name(name_ptr, name_len);
++        if (!pack.entries.emplace(name, ppr_nonexpert_pack_entry{pack_offset, n_bytes, src_offset, gtype}).second) {
++            throw std::runtime_error(format("PPR non-expert pack '%s' duplicate tensor '%s'", pack_path, name.c_str()));
++        }
++        ranges.emplace_back(pack_offset, pack_offset + n_bytes);
++    }
++
++    std::sort(ranges.begin(), ranges.end());
++    for (size_t i = 1; i < ranges.size(); ++i) {
++        if (ranges[i].first < ranges[i - 1].second) {
++            throw std::runtime_error(format("PPR non-expert pack '%s' has overlapping tensor payloads", pack_path));
++        }
++    }
++
++    std::unordered_set<std::string> expected_names;
++    for (const auto & [_, ctx_ptr] : ml.ctx_map) {
++        for (ggml_tensor * cur = ggml_get_first_tensor(ctx_ptr.get()); cur != nullptr; cur = ggml_get_next_tensor(ctx_ptr.get(), cur)) {
++            const std::string name(ggml_get_name(cur));
++            const auto it = pack.entries.find(name);
++            if (it == pack.entries.end()) {
++                throw std::runtime_error(format("PPR non-expert pack '%s' missing required non-expert tensor '%s'",
++                    pack_path, name.c_str()));
++            }
++            if (static_cast<uint32_t>(cur->type) != it->second.ggml_type) {
++                throw std::runtime_error(format("PPR non-expert pack '%s' type mismatch for tensor '%s': pack=%u model=%u",
++                    pack_path, name.c_str(), it->second.ggml_type, static_cast<uint32_t>(cur->type)));
++            }
++            if (ggml_nbytes(cur) != it->second.n_bytes) {
++                throw std::runtime_error(format("PPR non-expert pack '%s' byte size mismatch for tensor '%s': pack=%llu model=%zu",
++                    pack_path, name.c_str(), static_cast<unsigned long long>(it->second.n_bytes), ggml_nbytes(cur)));
++            }
++            const auto * weight = ml.get_weight(name.c_str());
++            if (!weight) {
++                throw std::runtime_error(format("PPR non-expert pack '%s' tensor '%s' missing in model loader weights_map",
++                    pack_path, name.c_str()));
++            }
++            if (weight->offs != it->second.src_offset) {
++                throw std::runtime_error(format("PPR non-expert pack '%s' src_offset mismatch for tensor '%s': pack=%llu model=%zu",
++                    pack_path, name.c_str(), static_cast<unsigned long long>(it->second.src_offset), weight->offs));
++            }
++            expected_names.insert(name);
++        }
++    }
++    if (expected_names.size() != pack.entries.size()) {
++        throw std::runtime_error(format("PPR non-expert pack '%s' tensor count mismatch: pack=%zu model=%zu",
++            pack_path, pack.entries.size(), expected_names.size()));
++    }
++
++    // Map ONLY the compact non-expert pack (PROT_READ | MAP_SHARED, no MAP_POPULATE, preserve kernel readahead).
++    pack.mapping = std::make_unique<llama_mmap>(&pack_file, /*prefetch=*/0, /*numa=*/false, llama_mmap::ranges{}, /*sequential=*/false);
++    const char * seq_env = std::getenv("PPR_NONEXPERT_PACK_MADV_SEQ");
++    if (seq_env != nullptr && seq_env[0] != '\0' && std::strcmp(seq_env, "0") != 0 && std::strcmp(seq_env, "1") != 0) {
++        throw std::runtime_error("invalid boolean env flag PPR_NONEXPERT_PACK_MADV_SEQ (expected 0 or 1)");
++    }
++    if (seq_env != nullptr && std::strcmp(seq_env, "1") == 0) {
++#if defined(__linux__) || defined(_POSIX_MAPPED_FILES)
++        if (::madvise(pack.mapping->addr(), pack.mapping->size(), MADV_SEQUENTIAL) != 0) {
++            throw std::runtime_error(format("PPR non-expert pack madvise(MADV_SEQUENTIAL) failed: %s", strerror(errno)));
++        }
++        pack.madv_seq = true;
++#else
++        throw std::runtime_error("PPR_NONEXPERT_PACK_MADV_SEQ requires POSIX madvise");
++#endif
++    }
++    pack.mapping->unmap_fragment(0, data_offset);
++    return pack;
++}
++
++} // namespace
+ 
+ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
+     switch (arch) {
+@@ -1508,6 +1796,17 @@ bool llama_prec_policy::apply(ggml_tensor * res, const ggml_tensor * w) const {
+     return applied;
+ }
+ 
++bool llama_prec_policy::apply_by_name(ggml_tensor * res, const std::string & name) const {
++    if (!res || name.empty()) {
++        return false;
++    }
++    const auto it_src1 = prec_src1_by_name.find(name);
++    if (it_src1 != prec_src1_by_name.end()) {
++        return ggml_prec_set_src(res, it_src1->second, 1);
++    }
++    return false;
++}
++
+ void llama_prec_policy::load(llama_model_loader & ml, const llama_model & model) {
+     std::vector<std::string> tensor_names;
+     if (!ml.get_arr(LLM_KV_GENERAL_TENSOR_EXTRA_NAME, tensor_names, false)) {
+@@ -1537,6 +1836,11 @@ void llama_prec_policy::load(llama_model_loader & ml, const llama_model & model)
+         }
+     }
+ 
++    // preserve name-keyed policies for external executors (e.g. PPR skipped expert tensors)
++    for (const auto & name : want) {
++        prec_src1_by_name.emplace(name, GGML_PREC_Q8);
++    }
++
+     // resolve names to tensor pointers
+     for (const auto & [name, w] : model.tensors_by_name) {
+         if (want.count(name)) {
+@@ -1824,10 +2128,16 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
+         LLAMA_LOG_WARN("LLAMA_MOE_AMAX_SKIP is set - the MoE amax rescaling is disabled\n");
+ 
+         if (llm_arch_mmid_down_bf16(arch)) {
+-            for (const auto & layer : layers) {
++            for (size_t il = 0; il < layers.size(); ++il) {
++                const auto & layer = layers[il];
+                 if (layer.ffn_down_exps) {
+                     prec_policy.set_src1(layer.ffn_down_exps, GGML_PREC_BF16);
+                 }
++                if (ppr_source) {
++                    prec_policy.set_src1_by_name(
++                        format("blk.%d.ffn_down_exps.weight", ppr_layer_phys(static_cast<int>(il))),
++                        GGML_PREC_BF16);
++                }
+             }
+         }
+     }
+@@ -1845,6 +2155,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+     const int n_gpu_layers = this->n_gpu_layers();
+ 
+     const bool use_mmap_buffer = true;
++    const bool ppr_mmap = ppr_weights_mapped();
++    if (ppr_mmap && !ml.use_mmap) {
++        throw std::runtime_error("PPR could not map non-expert weights");
++    }
+ 
+     this->ml = &ml; // to be used by create_tensor() and load_arch_tensors()
+ 
+@@ -2003,7 +2317,95 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+ 
+     load_prec_policy(ml);
+ 
+-    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
++    const char * pack_env = std::getenv("PPR_NONEXPERT_PACK");
++    if (pack_env != nullptr && pack_env[0] != '\0') {
++        if (!ppr_mmap) {
++            throw std::runtime_error("PPR_NONEXPERT_PACK requires PPR on-demand mmap mode (--load-mode mmap)");
++        }
++        if (ml.files.size() != 1 || ml.lazy.any() || use_mlock || ml.no_alloc) {
++            throw std::runtime_error("PPR non-expert pack requires single-file mmap without mlock, lazy or no_alloc");
++        }
++        auto pack = load_ppr_nonexpert_pack(pack_env, ml.files.at(0)->size(), ml);
++        void * pack_addr = pack.mapping->addr();
++        static_assert(sizeof(size_t) >= 8, "64-bit size_t required");
++        const size_t payload_bytes = static_cast<size_t>(pack.total_file_size - pack.data_offset);
++
++        pimpl->mappings.reserve(1);
++        pimpl->ctxs_bufs.reserve(ml.ctx_map.size());
++
++        for (auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
++            ggml_backend_buffer_type_t buft = ctx_key.buft;
++            ggml_context * ctx = ctx_ptr.get();
++
++            if (ggml_get_first_tensor(ctx) == nullptr) {
++                continue;
++            }
++
++            ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
++            if (!dev) {
++                dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++                if (!dev) {
++                    throw std::runtime_error(format("%s: no CPU backend found", __func__));
++                }
++            }
++            ggml_backend_dev_props props;
++            ggml_backend_dev_get_props(dev, &props);
++            const bool buffer_from_host_ptr_supported = props.caps.buffer_from_host_ptr;
++            const bool is_default_buft = buft == ggml_backend_dev_buffer_type(dev);
++            if (dev != cpu_dev || !buffer_from_host_ptr_supported || !is_default_buft) {
++                throw std::runtime_error("PPR non-expert pack requires CPU buffers backed by the pack mapping");
++            }
++
++            const size_t max_size = ggml_get_max_tensor_size(ctx);
++            ggml_backend_buffer_t raw_buf = ggml_backend_dev_buffer_from_host_ptr(
++                dev, static_cast<char *>(pack_addr) + pack.data_offset, payload_bytes, max_size);
++            if (raw_buf == nullptr) {
++                throw std::runtime_error(format("unable to allocate %s buffer for PPR non-expert pack", ggml_backend_buft_name(buft)));
++            }
++            ggml_backend_buffer_ptr buf_ptr(raw_buf);
++            ggml_backend_buffer_set_usage(buf_ptr.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++
++            for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur != nullptr; cur = ggml_get_next_tensor(ctx, cur)) {
++                const auto & entry = pack.entries.at(ggml_get_name(cur));
++                uint8_t * data = static_cast<uint8_t *>(pack_addr) + entry.pack_offset;
++                if (cur->data != nullptr) {
++                    throw std::runtime_error(format("PPR non-expert pack tensor '%s' already has data pointer", ggml_get_name(cur)));
++                }
++                ggml_backend_tensor_alloc(buf_ptr.get(), cur, data);
++                if (ml.check_tensors && !ggml_validate_row_data(cur->type, data, entry.n_bytes)) {
++                    throw std::runtime_error(format("PPR non-expert pack tensor '%s' has invalid data", ggml_get_name(cur)));
++                }
++            }
++
++            std::vector<ggml_backend_buffer_ptr> bufs;
++            bufs.emplace_back(std::move(buf_ptr));
++            pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::move(bufs));
++        }
++
++        for (auto & [_, bufs] : pimpl->ctxs_bufs) {
++            for (auto & buf : bufs) {
++                LLAMA_LOG_INFO("%s: %12s model buffer size = %8.2f MiB (PPR non-expert pack)\n",
++                    __func__, ggml_backend_buffer_name(buf.get()), ggml_backend_buffer_get_size(buf.get()) / 1024.0 / 1024.0);
++            }
++        }
++        LLAMA_LOG_INFO("%s: PPR non-expert pack mapped '%s' (%zu tensors, %.2f MiB, madv_seq=%d)\n",
++            __func__, pack_env, pack.entries.size(), pack.total_file_size / 1024.0 / 1024.0, pack.madv_seq ? 1 : 0);
++
++        pimpl->mappings.emplace_back(std::move(pack.mapping));
++        if (params.progress_callback && !params.progress_callback(1.0f, params.progress_callback_user_data)) {
++            return false;
++        }
++        load_tensors_hadamard();
++        return true;
++    }
++
++    // PPR shares the file description with its positional expert reads.
++    // Keep the normal kernel readahead policy and skip eager mmap population.
++    const bool ppr_skip_expert_gaps = ppr_mmap || (ppr_source && ml.use_mmap);
++    ml.init_mappings(!ppr_skip_expert_gaps, use_mlock ? &pimpl->mlock_mmaps : nullptr, !ppr_skip_expert_gaps);
++    if (ppr_skip_expert_gaps) {
++        ml.unmap_unused_weight_gaps();
++    }
+     pimpl->mappings.reserve(ml.mappings.size());
+ 
+     // create the backend buffers
+@@ -2037,6 +2439,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         ggml_backend_dev_get_props(dev, &props);
+         bool buffer_from_host_ptr_supported = props.caps.buffer_from_host_ptr;
+         bool is_default_buft = buft == ggml_backend_dev_buffer_type(dev);
++        if (ppr_mmap && (dev != cpu_dev || !buffer_from_host_ptr_supported || !is_default_buft)) {
++            throw std::runtime_error("PPR non-expert weights require CPU buffers backed by the file mapping");
++        }
+ 
+         std::vector<ggml_backend_buffer_ptr> bufs;
+ 
+@@ -2509,6 +2914,15 @@ void llama_model_base::load_tensors_hadamard() {
+ }
+ 
+ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
++    if (ppr_source && tn.bid >= 0 &&
++        (static_cast<size_t>(tn.bid) < ppr_source->layers() || !ml.load_mtp) &&
++        tn.suffix != nullptr && strcmp(tn.suffix, "weight") == 0 &&
++        (tn.tensor == LLM_TENSOR_FFN_GATE_EXPS || tn.tensor == LLM_TENSOR_FFN_UP_EXPS ||
++         tn.tensor == LLM_TENSOR_FFN_DOWN_EXPS || tn.tensor == LLM_TENSOR_FFN_GATE_UP_EXPS)) {
++        flags = (flags & ~llama_model_loader::TENSOR_READ_LAZY) |
++                llama_model_loader::TENSOR_SKIP | llama_model_loader::TENSOR_NOT_REQUIRED;
++    }
++
+     const buft_list_t * buft_list_layer = nullptr;
+     if (tn.bid != -1) {
+         // blocks that are not model layers (e.g. the blocks of a head) go with the output
+@@ -2548,6 +2962,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+             }
+             ne = gguf_get_tensor_ne(ml.metadata, tid);
+         }
++        // PPR skips both expert weights and their .scale/.input_scale tensors (ExpertSource owns them).
+         ggml_tensor * s = ml.create_tensor(
+             hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+             tn_s, {ne[0], ne[1], ne[2], ne[3]}, scale_flags);
+@@ -3684,6 +4099,7 @@ llama_model_params llama_model_default_params() {
+         /*.no_host                     =*/ false,
+         /*.no_alloc                    =*/ false,
+         /*.load_mtp                    =*/ false,
++        /*.ppr_experts                 =*/ false,
+     };
+ 
+     return result;
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 768e513..612431c 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -711,7 +711,11 @@ struct llama_prec_policy {
+     // the key is the weight tensor `res->src[0]`, stores the recommended activation precision type
+     std::unordered_map<const ggml_tensor *, ggml_prec> prec_src1;
+ 
++    // fallback keyed by GGUF tensor name for tensors owned by external executors (e.g. PPR experts)
++    std::unordered_map<std::string, ggml_prec> prec_src1_by_name;
++
+     bool apply(ggml_tensor * res, const ggml_tensor * w = nullptr) const;
++    bool apply_by_name(ggml_tensor * res, const std::string & name) const;
+ 
+     void set_acc(const ggml_tensor * w, ggml_prec prec) {
+         if (w) {
+@@ -725,11 +729,22 @@ struct llama_prec_policy {
+         }
+     }
+ 
++    void set_src1_by_name(const std::string & name, ggml_prec prec) {
++        if (!name.empty()) {
++            prec_src1_by_name[name] = prec;
++        }
++    }
++
+     ggml_prec get_src1(const ggml_tensor * w) const {
+         const auto it = prec_src1.find(w);
+         return it != prec_src1.end() ? it->second : GGML_PREC_UNDEFINED;
+     }
+ 
++    ggml_prec get_src1_by_name(const std::string & name) const {
++        const auto it = prec_src1_by_name.find(name);
++        return it != prec_src1_by_name.end() ? it->second : GGML_PREC_UNDEFINED;
++    }
++
+     void load(llama_model_loader & ml, const llama_model & model);
+ };
+ 
+@@ -814,7 +829,16 @@ struct llama_rope_params {
+     ggml_tensor * k_norm  = nullptr; // K norm weight applied after RoPE, a K-shift has to undo it
+ };
+ 
++namespace ppr { class ExpertSource; }
++
+ struct llama_model {
++    std::shared_ptr<const ppr::ExpertSource> ppr_source;
++    bool ppr_weights_mapped() const {
++        return ppr_source && params.n_gpu_layers == 0 && params.load_mode == LLAMA_LOAD_MODE_MMAP;
++    }
++    virtual int ppr_phys_layers() const { return static_cast<int>(hparams.n_layer()); }
++    virtual int ppr_layer_phys(int il) const { return il; }
++
+     llm_type type = LLM_TYPE_UNKNOWN;
+     llm_arch arch = LLM_ARCH_UNKNOWN;
+ 
+diff --git a/src/llama.cpp b/src/llama.cpp
+index cee6a7d..efe6010 100644
+--- a/src/llama.cpp
++++ b/src/llama.cpp
+@@ -10,6 +10,7 @@
+ #include "llama-model-loader.h"
+ #include "llama-model-saver.h"
+ #include "llama-model.h"
++#include "ppr/expert_source.hpp"
+ 
+ #include "ggml.h"
+ #include "ggml-cpp.h"
+@@ -316,6 +317,70 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
+ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * metadata, llama_model_set_tensor_data_t set_tensor_data, void * set_tensor_data_ud,
+         const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model_params & params) {
+     try {
++        std::shared_ptr<const ppr::ExpertSource> source;
++        if (!params.ppr_experts && !params.no_alloc && !params.vocab_only) {
++            if (const char * ppr_env = std::getenv("PPR_EXPERTS"); ppr_env && *ppr_env) {
++                if (std::strcmp(ppr_env, "1") == 0 || std::strcmp(ppr_env, "true") == 0 ||
++                    std::strcmp(ppr_env, "on") == 0 || std::strcmp(ppr_env, "yes") == 0) {
++                    params.ppr_experts = true;
++                }
++            }
++        }
++        const bool has_tensor_overrides =
++            params.tensor_buft_overrides != nullptr && params.tensor_buft_overrides[0].pattern != nullptr;
++        const bool has_kv_overrides =
++            params.kv_overrides != nullptr && params.kv_overrides[0].key[0] != '\0';
++        if (params.ppr_experts) {
++            if (params.n_gpu_layers == 0) {
++                if (params.load_mode != LLAMA_LOAD_MODE_MMAP && params.load_mode != LLAMA_LOAD_MODE_NONE) {
++                    params.load_mode = LLAMA_LOAD_MODE_NONE;
++                }
++                // Standard callers (llama-cli / llama-server) default use_extra_bufts=true;
++                // disable extra CPU repack bufts cleanly for PPR CPU-only mode.
++                params.use_extra_bufts = false;
++                bool has_non_cpu_device = false;
++                if (params.devices) {
++                    for (ggml_backend_dev_t * d = params.devices; *d != nullptr; ++d) {
++                        if (ggml_backend_dev_type(*d) != GGML_BACKEND_DEVICE_TYPE_CPU) {
++                            has_non_cpu_device = true;
++                            break;
++                        }
++                    }
++                }
++                if ((!file && splits.empty() && fname.empty()) ||
++                        params.no_alloc || params.vocab_only || params.load_mtp ||
++                        has_non_cpu_device || has_tensor_overrides || has_kv_overrides ||
++                        params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
++                    throw std::runtime_error("PPR CPU mode requires a read-only MoE GGUF and CPU load mode mmap or none without tensor overrides or GPU devices");
++                }
++                if (file) {
++                    source = ppr::ExpertSource::open(file);
++                } else if (!splits.empty()) {
++                    source = ppr::ExpertSource::open(splits);
++                } else {
++                    source = ppr::ExpertSource::open(fname.c_str());
++                }
++            } else {
++                if (params.load_mode != LLAMA_LOAD_MODE_MMAP && params.load_mode != LLAMA_LOAD_MODE_NONE) {
++                    params.load_mode = LLAMA_LOAD_MODE_NONE;
++                }
++                if (params.no_alloc || params.vocab_only || params.load_mtp ||
++                        has_tensor_overrides || has_kv_overrides ||
++                        params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
++                    throw std::runtime_error("PPR heterogeneous mode requires load_mode mmap or none without tensor overrides or split_mode tensor");
++                }
++                if (file) {
++                    source = ppr::ExpertSource::open(file);
++                } else if (!splits.empty()) {
++                    source = ppr::ExpertSource::open(splits);
++                } else if (!fname.empty()) {
++                    source = ppr::ExpertSource::open(fname.c_str());
++                } else {
++                    throw std::runtime_error("PPR heterogeneous mode requires a GGUF file path or FILE*");
++                }
++            }
++        }
++
+         llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.load_mode,
+             params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides);
+ 
+@@ -328,6 +393,11 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
+         if (!ok) {
+             return {-1, nullptr};
+         }
++        if (source && params.n_gpu_layers == 0) {
++            // Pure CPU fallback on GPU-enabled builds: clear GPU devices so llama_context
++            // initializes only CPU (zero GPU VRAM touch, byte-exact with CPU-only builds).
++            model_ptr->devices.clear();
++        }
+ 
+         auto * model = dynamic_cast<llama_model_base *>(model_ptr.get());
+         if (model == nullptr) {
+@@ -365,10 +435,80 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
+             return {0, model_ptr.release()};
+         }
+ 
++        if (source) {
++            if (model->arch == LLM_ARCH_ARCTIC || model->arch == LLM_ARCH_METIS16 ||
++                    model->arch == LLM_ARCH_GROVEMOE) {
++                throw std::runtime_error(
++                    std::string("PPR does not yet support architecture '") +
++                    llm_arch_name(model->arch) + "'");
++            }
++            if (params.n_gpu_layers == 0) {
++                const bool cpu_arch_supported =
++                    model->arch != LLM_ARCH_INKLING2 &&
++                    model->arch != LLM_ARCH_INKLING2_LOOP &&
++                    model->arch != LLM_ARCH_GEMMA4 &&
++                    model->arch != LLM_ARCH_GROK &&
++                    model->arch != LLM_ARCH_OPENAI_MOE &&
++                    model->arch != LLM_ARCH_MINIMAX_M3 &&
++                    model->arch != LLM_ARCH_KIMI_K3 &&
++                    model->arch != LLM_ARCH_KIMI_K31 &&
++                    model->arch != LLM_ARCH_RAON1_MINI &&
++                    model->arch != LLM_ARCH_SMALLTHINKER &&
++                    model->arch != LLM_ARCH_LLAMA4 &&
++                    model->arch != LLM_ARCH_MUSE_SPARK &&
++                    model->arch != LLM_ARCH_BERT &&
++                    model->arch != LLM_ARCH_NOMIC_BERT_MOE;
++                bool any_swiglu_clamp = false;
++                for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
++                    if (model->hparams.swiglu_clamp_exp[il] != 0.0f) {
++                        any_swiglu_clamp = true;
++                        break;
++                    }
++                }
++                bool unsupported_ungated = false;
++                const bool is_nemotron_relu_sqr =
++                    (model->arch == LLM_ARCH_NEMOTRON_H || model->arch == LLM_ARCH_NEMOTRON_H_MOE);
++                if (!is_nemotron_relu_sqr) {
++                    for (size_t l = 0; l < source->layers(); ++l) {
++                        if (source->layer_layout(l) == ppr::ExpertLayout::ungated_2role) {
++                            unsupported_ungated = true;
++                            break;
++                        }
++                    }
++                }
++                if (!cpu_arch_supported ||
++                    model->ppr_phys_layers() != static_cast<int>(model->hparams.n_layer()) ||
++                    source->has_expert_bias() ||
++                    llm_arch_mmid_down_bf16(model->arch) ||
++                    any_swiglu_clamp || unsupported_ungated) {
++                    throw std::runtime_error(
++                        std::string("PPR CPU-only mode does not support architecture/features for '") +
++                        llm_arch_name(model->arch) + "'; run in heterogeneous GPU mode (--ngl >= layers)");
++                }
++            }
++            if (model->ppr_phys_layers() != static_cast<int>(source->layers()) ||
++                    model->hparams.n_expert != source->experts() ||
++                    model->hparams.n_expert_used_max() != source->top_k()) {
++                throw std::runtime_error(
++                    "PPR source and model metadata disagree (phys_layers=" +
++                    std::to_string(model->ppr_phys_layers()) + "/" + std::to_string(source->layers()) +
++                    ", experts=" + std::to_string(model->hparams.n_expert) + "/" + std::to_string(source->experts()) +
++                    ", top_k=" + std::to_string(model->hparams.n_expert_used_max()) + "/" + std::to_string(source->top_k()) + ")");
++            }
++            if (params.n_gpu_layers != 0 && model->devices.empty()) {
++                throw std::runtime_error(
++                    "PPR heterogeneous mode requires at least 1 GPU device "
++                    "(set CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES or pass --device)");
++            }
++            model->ppr_source = source;
++        }
+         if (!model->load_tensors(ml)) {
+             return {-2, nullptr};
+         }
+ 
++        if (source) {
++            source->verify_identity();
++        }
+         return {0, model_ptr.release()};
+     } catch (const std::exception & err) {
+         LLAMA_LOG_ERROR("%s: error loading model: %s\n", __func__, err.what());
+@@ -612,3 +752,10 @@ const char * llama_print_system_info(void) {
+     return s.c_str();
+ }
+ 
++int32_t llama_ppr_layer_phys(const struct llama_model * model, int32_t virt_layer) {
++    if (!model || virt_layer < 0) {
++        return -1;
++    }
++    return model->ppr_layer_phys(virt_layer);
++}
++
+diff --git a/src/models/deepseek2.cpp b/src/models/deepseek2.cpp
+index dff61a9..1c0a53f 100644
+--- a/src/models/deepseek2.cpp
++++ b/src/models/deepseek2.cpp
+@@ -210,10 +210,10 @@ llama_model_deepseek2::graph_mtp::graph_mtp(const llm_graph_params & params) :
+ 
+     const bool has_fused_exps = layer.ffn_gate_up_exps != nullptr;
+ 
+-    GGML_ASSERT(has_split_exps || has_fused_exps);
++    GGML_ASSERT(model.ppr_source || has_split_exps || has_fused_exps);
+     GGML_ASSERT(layer.ffn_norm);
+     GGML_ASSERT(layer.ffn_gate_inp);
+-    GGML_ASSERT(layer.ffn_down_exps);
++    GGML_ASSERT(model.ppr_source || layer.ffn_down_exps);
+     GGML_ASSERT(layer.ffn_gate_shexp);
+     GGML_ASSERT(layer.ffn_down_shexp);
+     GGML_ASSERT(layer.ffn_up_shexp);
+diff --git a/src/models/models.h b/src/models/models.h
+index ebb1f21..3b5b0c3 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -2734,6 +2734,8 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
+ 
+     int n_layer_phys() const override { return n_phys; }
+     int layer_phys(int il) const;
++    int ppr_phys_layers() const override { return n_phys; }
++    int ppr_layer_phys(int il) const override { return layer_phys(il); }
+ 
+     int      n_phys     = 0;
+     uint32_t core_start = 0;
+diff --git a/src/models/nemotron-h.cpp b/src/models/nemotron-h.cpp
+index 3b87603..36855a0 100644
+--- a/src/models/nemotron-h.cpp
++++ b/src/models/nemotron-h.cpp
+@@ -308,7 +308,8 @@ ggml_tensor * llama_model_nemotron_h::graph::build_ffn_layer(ggml_tensor * cur,
+                     nullptr, // no gate
+                     model.layers[il].ffn_down_exps,
+                     model.layers[il].ffn_exp_probs_b,
+-                    model.layers[il].ffn_up_exps->ne[2], (int64_t)hparams.n_expert_used(il),
++                    model.layers[il].ffn_up_exps ? model.layers[il].ffn_up_exps->ne[2] : model.layers[il].ffn_gate_inp->ne[1],
++                    (int64_t)hparams.n_expert_used(il),
+                     LLM_FFN_RELU_SQR, hparams.expert_weights_norm,
+                     hparams.expert_weights_scale,
+                     LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID,

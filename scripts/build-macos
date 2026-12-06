@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# -lt 2 || $# -gt 4 || ( $1 != reference && $1 != ondemand ) || ( $2 != metal && $2 != cpu ) ]]; then
+    echo "Usage: $0 reference|ondemand metal|cpu [build-root] [llama.cpp checkout or URL]" >&2
+    exit 2
+fi
+
+if [[ $(uname -s) != Darwin ]]; then
+    echo "scripts/build-macos requires macOS (Darwin)" >&2
+    exit 2
+fi
+
+abs_path() {
+    python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$1"
+}
+
+sha256_file() {
+    shasum -a 256 "$1" | awk '{print $1}'
+}
+
+project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+mode=$1
+backend=$2
+build_root=$(abs_path "${3:-$project/build/macos-$backend}")
+repository=${4:-https://github.com/ggml-org/llama.cpp.git}
+if [[ -d $repository ]]; then
+    repository=$(abs_path "$repository")
+fi
+
+# Locate cmake & ninja (PATH, Homebrew, or ~/tools portable installs)
+cmake_bin=${CMAKE_EXECUTABLE:-}
+if [[ -z $cmake_bin ]]; then
+    for cand in "$(command -v cmake 2>/dev/null || true)" \
+                /opt/homebrew/bin/cmake /usr/local/bin/cmake \
+                "$HOME/tools/cmake/CMake.app/Contents/bin/cmake" \
+                /Applications/CMake.app/Contents/bin/cmake; do
+        if [[ -n $cand && -x $cand ]]; then
+            cmake_bin=$cand
+            break
+        fi
+    done
+fi
+if [[ -z $cmake_bin ]]; then
+    echo "cmake not found; install CMake or set CMAKE_EXECUTABLE" >&2
+    exit 2
+fi
+
+gen_args=(-G "Unix Makefiles")
+ninja_bin=${NINJA_EXECUTABLE:-}
+if [[ -z $ninja_bin ]]; then
+    for cand in "$(command -v ninja 2>/dev/null || true)" \
+                /opt/homebrew/bin/ninja /usr/local/bin/ninja \
+                "$HOME/tools/ninja"; do
+        if [[ -n $cand && -x $cand ]]; then
+            ninja_bin=$cand
+            break
+        fi
+    done
+fi
+if [[ -n $ninja_bin ]]; then
+    gen_args=(-G Ninja -DCMAKE_MAKE_PROGRAM="$ninja_bin")
+fi
+
+# shellcheck source=llama-pin.env
+source "$project/scripts/llama-pin.env"
+trace_patch="$project/engine/router-trace.patch"
+source_dir="$build_root/$mode/source"
+binary_dir="$build_root/$mode/cmake"
+mkdir -p -- "$build_root/$mode"
+
+# Kernel advisory lock on macOS/BSD via Python fcntl.flock() on inherited FD 9
+# (flock binds to the open file description, held until this script exits or is killed).
+exec 9>"$build_root/$mode/build.lock"
+python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
+
+actual_trace_sha=$(sha256_file "$trace_patch")
+if [[ $actual_trace_sha != "$trace_patch_sha256" ]]; then
+    echo "router-trace.patch SHA-256 mismatch: got $actual_trace_sha expected $trace_patch_sha256" >&2
+    exit 1
+fi
+
+if [[ ! -d $source_dir ]]; then
+    staging=$(mktemp -d "$build_root/$mode/source.XXXXXXXX")
+    trap 'rm -rf -- "$staging"' EXIT
+    git -C "$staging" init --quiet
+    git -C "$staging" fetch --no-tags --depth=1 "$repository" "$commit"
+    git -C "$staging" switch --detach FETCH_HEAD
+    test "$(git -C "$staging" rev-parse 'HEAD^{tree}')" = "$base_tree"
+    git -C "$staging" apply --index "$trace_patch"
+    test "$(git -C "$staging" write-tree)" = "$reference_tree"
+    if [[ $mode == ondemand ]]; then
+        git -C "$staging" apply --index "$project/engine/llama-cpu-ondemand.patch"
+    fi
+    mv -- "$staging" "$source_dir"
+    trap - EXIT
+fi
+
+test "$(git -C "$source_dir" rev-parse HEAD)" = "$commit"
+test -z "$(git -C "$source_dir" status --porcelain --untracked-files=all | awk 'substr($0,2,1)!=" "')"
+tree=$(git -C "$source_dir" write-tree)
+ondemand=OFF
+adapter_patch_sha256=none
+if [[ $mode == reference ]]; then
+    test "$tree" = "$reference_tree"
+else
+    ondemand=ON
+    adapter_patch_sha256=$(sha256_file "$project/engine/llama-cpu-ondemand.patch")
+    staged_index=$(mktemp "$build_root/$mode/index.XXXXXXXX")
+    trap 'rm -f -- "$staged_index" "$staged_index.lock"' EXIT
+    GIT_INDEX_FILE="$staged_index" git -C "$source_dir" read-tree "$reference_tree"
+    GIT_INDEX_FILE="$staged_index" git -C "$source_dir" apply --cached "$project/engine/llama-cpu-ondemand.patch"
+    if [[ $tree != "$(GIT_INDEX_FILE="$staged_index" git -C "$source_dir" write-tree)" ]]; then
+        echo "Engine patch changed. Choose a new build root or remove the generated $source_dir checkout." >&2
+        exit 1
+    fi
+    if [[ "$(git -C "$source_dir" rev-parse "$reference_tree:ggml")" != "$(git -C "$source_dir" rev-parse "$tree:ggml")" ]]; then
+        echo "Forbidden ggml/ modification detected in engine tree (0 ggml/ diff invariant violated)." >&2
+        exit 1
+    fi
+fi
+
+metal_flag=OFF
+metal_embed_flag=OFF
+if [[ $backend == metal ]]; then
+    metal_flag=ON
+    metal_embed_flag=ON
+fi
+
+cli_server_flag=OFF
+extra_targets=()
+if [[ ${PPR_BUILD_CLI_SERVER:-0} == 1 ]]; then
+    cli_server_flag=ON
+    extra_targets=(llama-cli llama-server)
+fi
+
+ncpu=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
+
+"$cmake_bin" -S "$project" -B "$binary_dir" "${gen_args[@]}" \
+    -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+    -DPPR_LLAMA_SOURCE="$source_dir" -DPPR_ENGINE_COMMIT="$commit" -DPPR_ENGINE_TREE="$tree" \
+    -DPPR_ADAPTER_PATCH_SHA256="$adapter_patch_sha256" -DPPR_ON_DEMAND="$ondemand" \
+    -DPPR_HIP=OFF -DPPR_VULKAN=OFF -DPPR_CUDA=OFF \
+    -DBUILD_SHARED_LIBS=ON -DLLAMA_USE_SYSTEM_GGML=OFF -DGGML_CPU=ON -DGGML_NATIVE=ON \
+    -DGGML_METAL="$metal_flag" -DGGML_METAL_EMBED_LIBRARY="$metal_embed_flag" \
+    -DGGML_VULKAN=OFF -DGGML_HIP=OFF -DGGML_CUDA=OFF \
+    -DGGML_OPENMP=OFF -DGGML_BLAS=OFF -DGGML_BACKEND_DL=OFF -DGGML_CCACHE=OFF \
+    -DGGML_CPU_REPACK=ON \
+    -DLLAMA_BUILD_COMMON="$cli_server_flag" -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_TESTS=OFF \
+    -DLLAMA_BUILD_TOOLS="$cli_server_flag" -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER="$cli_server_flag" \
+    -DLLAMA_BUILD_UI=OFF -DLLAMA_BUILD_MTMD=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_LLGUIDANCE=OFF
+
+"$cmake_bin" --build "$binary_dir" --target ppr-replay ppr-inspect ppr-train ppr-typec-probe ${extra_targets[@]+"${extra_targets[@]}"} --parallel "$ncpu"

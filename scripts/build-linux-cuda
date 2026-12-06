@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# -lt 1 || $# -gt 4 || ( $1 != reference && $1 != ondemand ) ]]; then
+    echo "Usage: $0 reference|ondemand [build-root] [llama.cpp checkout or URL] [CUDA_ARCHITECTURES]" >&2
+    exit 2
+fi
+
+project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+mode=$1
+build_root=$(realpath -m -- "${2:-$project/build/cuda}")
+repository=${3:-https://github.com/ggml-org/llama.cpp.git}
+cuda_archs=${4:-75}
+if [[ -d $repository ]]; then
+    repository=$(realpath -- "$repository")
+fi
+# shellcheck source=llama-pin.env
+source "$project/scripts/llama-pin.env"
+trace_patch="$project/engine/router-trace.patch"
+source_dir="$build_root/$mode/source"
+binary_dir="$build_root/$mode/cmake"
+mkdir -p -- "$build_root/$mode"
+exec 9>"$build_root/$mode/build.lock"
+flock 9
+
+printf '%s  %s\n' "$trace_patch_sha256" "$trace_patch" | sha256sum --check
+if [[ ! -d $source_dir ]]; then
+    staging=$(mktemp -d "$build_root/$mode/source.XXXXXXXX")
+    trap 'rm -rf -- "$staging"' EXIT
+    git -C "$staging" init --quiet
+    git -C "$staging" fetch --no-tags --depth=1 "$repository" "$commit"
+    git -C "$staging" switch --detach FETCH_HEAD
+    test "$(git -C "$staging" rev-parse 'HEAD^{tree}')" = "$base_tree"
+    git -C "$staging" apply --index "$trace_patch"
+    test "$(git -C "$staging" write-tree)" = "$reference_tree"
+    if [[ $mode == ondemand ]]; then
+        git -C "$staging" apply --index "$project/engine/llama-cpu-ondemand.patch"
+    fi
+    mv -- "$staging" "$source_dir"
+    trap - EXIT
+fi
+
+test "$(git -C "$source_dir" rev-parse HEAD)" = "$commit"
+test -z "$(git -C "$source_dir" status --porcelain --untracked-files=all | awk 'substr($0,2,1)!=" "')"
+tree=$(git -C "$source_dir" write-tree)
+ondemand=OFF
+adapter_patch_sha256=none
+if [[ $mode == reference ]]; then
+    test "$tree" = "$reference_tree"
+else
+    ondemand=ON
+    adapter_patch_sha256=$(sha256sum "$project/engine/llama-cpu-ondemand.patch" | cut -d ' ' -f1)
+    staged_index=$(mktemp "$build_root/$mode/index.XXXXXXXX")
+    trap 'rm -f -- "$staged_index" "$staged_index.lock"' EXIT
+    GIT_INDEX_FILE="$staged_index" git -C "$source_dir" read-tree "$reference_tree"
+    GIT_INDEX_FILE="$staged_index" git -C "$source_dir" apply --cached "$project/engine/llama-cpu-ondemand.patch"
+    if [[ $tree != "$(GIT_INDEX_FILE="$staged_index" git -C "$source_dir" write-tree)" ]]; then
+        echo "Engine patch changed. Choose a new build root or remove the generated $source_dir checkout." >&2
+        exit 1
+    fi
+    if [[ "$(git -C "$source_dir" rev-parse "$reference_tree:ggml")" != "$(git -C "$source_dir" rev-parse "$tree:ggml")" ]]; then
+        echo "Forbidden ggml/ modification detected in engine tree (0 ggml/ diff invariant violated)." >&2
+        exit 1
+    fi
+fi
+
+cli_server_flag=OFF
+extra_targets=()
+if [[ ${PPR_BUILD_CLI_SERVER:-0} == 1 ]]; then
+    cli_server_flag=ON
+    extra_targets=(llama-cli llama-server)
+fi
+
+cmake -S "$project" -B "$binary_dir" -G Ninja \
+    -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+    -DCMAKE_CUDA_ARCHITECTURES="$cuda_archs" \
+    -DPPR_LLAMA_SOURCE="$source_dir" -DPPR_ENGINE_COMMIT="$commit" -DPPR_ENGINE_TREE="$tree" \
+    -DPPR_ADAPTER_PATCH_SHA256="$adapter_patch_sha256" -DPPR_ON_DEMAND="$ondemand" \
+    -DPPR_CUDA=ON \
+    -DBUILD_SHARED_LIBS=ON -DLLAMA_USE_SYSTEM_GGML=OFF -DGGML_CPU=ON -DGGML_NATIVE=ON \
+    -DGGML_CUDA=ON -DGGML_CUDA_GRAPHS=ON -DGGML_CUDA_NO_VMM=ON -DGGML_CUDA_NCCL=OFF \
+    -DGGML_OPENMP=OFF -DGGML_BLAS=OFF -DGGML_BACKEND_DL=OFF -DGGML_CCACHE=OFF \
+    -DGGML_CPU_REPACK=ON -DGGML_HIP=OFF -DGGML_VULKAN=OFF \
+    -DLLAMA_BUILD_COMMON="$cli_server_flag" -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_TESTS=OFF \
+    -DLLAMA_BUILD_TOOLS="$cli_server_flag" -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER="$cli_server_flag" \
+    -DLLAMA_BUILD_UI=OFF -DLLAMA_BUILD_MTMD=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_LLGUIDANCE=OFF
+cmake --build "$binary_dir" --target ppr-replay ppr-inspect ppr-train ppr-typec-probe "${extra_targets[@]}" --parallel "$(nproc)"
