@@ -22,7 +22,7 @@
    - 默认构建在全部平台均通过 `reference_tree:ggml == tree:ggml` 校验（严格 **`0 ggml/` diff**）；全部可选 `ggml-ext` 扩展均通过 **`0 ggml/include/ggml.h` diff** 校验。
    - 核心单元、并发、满盘/慢盘换页与弹性 KV 压测在 `Ubuntu 26.04.1 LTS`（4 KiB 页）与 `macOS 15.8`（16 KiB 页）通过 **Normal**、**ASan + UBSan (+ LSan)** 与 **TSan** 三档检查（全套三模回归 + 521/521 编解码几何黄金单测全绿），零数据竞争、零越界访问、零内存泄漏。
 2. **可审计数值合同（`[ppr-numeric]`）**：
-   - **同后端精确档**（`--ppr-preset exact` / CPU / Type A / Type B UMA / Type C 关闭 Cold-CPU）：在相同有效 `n_ubatch` 下，全词表原始 logits 与原生 `llama.cpp` 参考基线达成 **100% 原始 SHA-256 逐字节一致**（`bit_diffs = 0`, `max_abs_diff = 0.0`, `cos = 1.0`）。
+   - **同后端精确档**（`--ppr-preset exact` / `PPR_PRESET=exact`，`kv_exact=1`、`cold_cpu=0`）：在**同后端、相同有效 KV 类型、微批、线程及 token 轨迹**的已验证配置下（纯 CPU 需同时加 `--no-repack`），全词表原始 logits 与原生 `llama.cpp` 参考基线达成 **100% 原始 SHA-256 逐字节一致**（`bit_diffs = 0`, `max_abs_diff = 0.0`, `cos = 1.0`）。
    - **Type C 低覆盖 Cold-CPU 协作档**：不做舍入后“达标”表述，直接如实报告未舍入 `min_cosine`、argmax 一致数与非有限值计数（`0 non-finite`）。
 3. **系统与桌面安全护航**：
    - 全部桌面端测试均在 `PPR_DESKTOP_VRAM_GUARD=auto` 下完成（Env-2 20 GiB 独显全程 100ms DRM 采样严格 `< 94%` / `< 19,200 MiB`），进程退出后 100% 归还系统资源。

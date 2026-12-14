@@ -7,6 +7,8 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <stdexcept>
+#include <string>
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 #define PPR_B3_X86_RUNTIME_DISPATCH 1
@@ -1346,6 +1348,16 @@ void b3_fwht_block_inplace(float * x, std::size_t n) noexcept {
     }
 }
 
+bool kv_b3_row_width_supported(std::uint32_t row_elems) noexcept {
+    return row_elems > 0u && (row_elems % 32u) == 0u;
+}
+
+bool kv_b3_layer_geometry_supported(std::uint32_t n_embd_k_gqa,
+                                    std::uint32_t n_embd_v_gqa) noexcept {
+    return kv_b3_row_width_supported(n_embd_k_gqa) &&
+           (n_embd_v_gqa == 0u || kv_b3_row_width_supported(n_embd_v_gqa));
+}
+
 KvB3QuantSpec kv_b3_default_spec(std::uint8_t bits, std::uint32_t row_elems) noexcept {
     KvB3QuantSpec s;
     s.bits = (bits == 2) ? 2 : 3;
@@ -1357,13 +1369,13 @@ std::uint64_t kv_b3_layer_page_encoded_bytes(KvB3ColdDtype cold,
                                              std::uint32_t page_tokens,
                                              std::uint32_t n_embd_k_gqa,
                                              std::uint32_t n_embd_v_gqa) noexcept {
-    if (page_tokens == 0u || (cold != KvB3ColdDtype::q3_ppr && cold != KvB3ColdDtype::q2_ppr)) {
+    if (page_tokens == 0u || (cold != KvB3ColdDtype::q3_ppr && cold != KvB3ColdDtype::q2_ppr) ||
+        !kv_b3_layer_geometry_supported(n_embd_k_gqa, n_embd_v_gqa)) {
         return 0ULL;
     }
     const std::uint8_t bits = (cold == KvB3ColdDtype::q2_ppr) ? 2u : 3u;
-    const std::uint64_t k_row = (n_embd_k_gqa > 0u)
-        ? static_cast<std::uint64_t>(kv_b3_row_encoded_bytes(n_embd_k_gqa, kv_b3_default_spec(bits, n_embd_k_gqa)))
-        : 0ULL;
+    const std::uint64_t k_row = static_cast<std::uint64_t>(
+        kv_b3_row_encoded_bytes(n_embd_k_gqa, kv_b3_default_spec(bits, n_embd_k_gqa)));
     const std::uint64_t v_row = (n_embd_v_gqa > 0u)
         ? static_cast<std::uint64_t>(kv_b3_row_encoded_bytes(n_embd_v_gqa, kv_b3_default_spec(bits, n_embd_v_gqa)))
         : 0ULL;
@@ -1371,7 +1383,7 @@ std::uint64_t kv_b3_layer_page_encoded_bytes(KvB3ColdDtype cold,
 }
 
 std::size_t kv_b3_row_encoded_bytes(std::uint32_t row_elems, KvB3QuantSpec spec) noexcept {
-    if (row_elems == 0 || spec.group_size == 0) {
+    if (row_elems == 0 || spec.group_size == 0 || (row_elems % spec.group_size) != 0u) {
         return 0;
     }
     const std::uint32_t n_groups = row_elems / spec.group_size;
@@ -1608,6 +1620,13 @@ KvB3ColdPageStore::KvB3ColdPageStore(KvB3ColdDtype cold_dtype,
 void KvB3ColdPageStore::register_layer(std::int32_t il,
                                        std::uint32_t n_embd_k_gqa,
                                        std::uint32_t n_embd_v_gqa) {
+    if (!kv_b3_layer_geometry_supported(n_embd_k_gqa, n_embd_v_gqa)) {
+        throw std::invalid_argument(
+            "PPR M3-2 cold KV fail-closed: layer " + std::to_string(il) +
+            " has unsupported row width (n_embd_k_gqa=" + std::to_string(n_embd_k_gqa) +
+            ", n_embd_v_gqa=" + std::to_string(n_embd_v_gqa) +
+            "); q3_ppr/q2_ppr require K > 0 and K/V divisible by 32");
+    }
     std::lock_guard<std::mutex> lock(mu_);
     auto ls = std::make_unique<LayerStore>();
     ls->il = il;
@@ -1721,6 +1740,7 @@ bool KvB3ColdPageStore::decode_page_kv_f16(std::int32_t il,
             }
         }
         decoded_rows_total_.fetch_add(page_tokens_, std::memory_order_relaxed);
+        release_over_cap_reload_locked(ls, cold_slot);
         return true;
     }
     std::vector<std::uint8_t> k_copy;
@@ -2195,12 +2215,36 @@ bool KvB3ColdPageStore::ensure_slot_in_ram_locked(LayerStore & ls, std::uint32_t
         return false;
     }
     ls.in_ram[slot] = 1u;
-    resident_ram_bytes_ += ls.k_pages[slot].size() + ls.v_pages[slot].size();
+    const std::uint64_t page_bytes = ls.k_pages[slot].size() + ls.v_pages[slot].size();
+    resident_ram_bytes_ += page_bytes;
+    if (page_bytes > peak_reload_workspace_bytes_) {
+        peak_reload_workspace_bytes_ = page_bytes;
+    }
     enqueue_fifo_if_spilling_locked(ls, slot);
     disk_reloads_total_.fetch_add(1u, std::memory_order_relaxed);
     // P1-6: Enforce cold-page RAM budget on disk reload while protecting the currently decoded page.
     evict_to_disk_if_needed_locked(ls.il, slot);
     return true;
+}
+
+void KvB3ColdPageStore::release_over_cap_reload_locked(LayerStore & ls, std::uint32_t slot) const {
+    if (!spill_arena_ || !spill_arena_->enabled() || ram_cap_bytes_ == 0ULL) {
+        return;
+    }
+    if (resident_ram_bytes_ <= ram_cap_bytes_) {
+        return;
+    }
+    if (slot >= total_pages_ || !ls.in_ram[slot] || ls.disk_handle[slot] == 0ULL) {
+        return;
+    }
+    // A2: Authoritative copy already resides on disk; drop the transient reloaded RAM buffer
+    // immediately after decode/read completes so resident_ram_bytes_ <= ram_cap_bytes_ holds on return.
+    const std::uint64_t sz = ls.k_pages[slot].size() + ls.v_pages[slot].size();
+    resident_ram_bytes_ = (resident_ram_bytes_ > sz) ? (resident_ram_bytes_ - sz) : 0ULL;
+    std::vector<std::uint8_t>().swap(ls.k_pages[slot]);
+    std::vector<std::uint8_t>().swap(ls.v_pages[slot]);
+    ls.in_ram[slot] = 0u;
+    reload_transient_drops_.fetch_add(1u, std::memory_order_relaxed);
 }
 
 bool KvB3ColdPageStore::store_page(std::int32_t il,
@@ -2620,6 +2664,7 @@ void KvB3ColdPageStore::decode_rows_planar_f16(const LayerGatherCtx & ctx,
             } else if (embd_v > 0) {
                 std::memset(out_v, 0, embd_v * sizeof(std::uint16_t));
             }
+            release_over_cap_reload_locked(ls, slot);
             continue;
         }
         // Fast lock-free path (default RAM-only M3-2)
@@ -2690,6 +2735,7 @@ void KvB3ColdPageStore::decode_rows_interleaved_f16(std::int32_t il,
             } else if (ls.n_embd_v_gqa > 0) {
                 std::memset(out_v, 0, ls.n_embd_v_gqa * sizeof(std::uint16_t));
             }
+            release_over_cap_reload_locked(ls, slot);
             continue;
         }
         kv_b3_decode_row_to_f16(
@@ -2725,6 +2771,7 @@ bool KvB3ColdPageStore::decode_page_k_f32(std::int32_t il,
             ls.n_embd_k_gqa, ls.k_spec,
             k_f32_out.data() + static_cast<std::size_t>(t) * ls.n_embd_k_gqa);
     }
+    release_over_cap_reload_locked(ls, cold_slot);
     return true;
 }
 
@@ -2740,7 +2787,9 @@ bool KvB3ColdPageStore::serialize_page_blob(std::int32_t il,
     if (!ensure_slot_in_ram_locked(ls, cold_slot)) {
         return false;
     }
-    return serialize_slot_blob_impl(ls, k_bits_, v_bits_, page_tokens_, cold_slot, blob_out);
+    const bool ok = serialize_slot_blob_impl(ls, k_bits_, v_bits_, page_tokens_, cold_slot, blob_out);
+    release_over_cap_reload_locked(ls, cold_slot);
+    return ok;
 }
 
 bool KvB3ColdPageStore::load_page_blob(std::int32_t il,
@@ -2922,6 +2971,8 @@ KvB3CodecStats KvB3ColdPageStore::stats() const noexcept {
     st.sync_evict_flushes = sync_evict_flushes_.load(std::memory_order_relaxed);
     st.evict_sync_wait_ms = evict_sync_wait_ms_;
     st.async_inflight_bytes = async_inflight_bytes_;
+    st.reload_transient_drops = reload_transient_drops_.load(std::memory_order_relaxed);
+    st.peak_reload_workspace_bytes = peak_reload_workspace_bytes_;
     st.warm_hits_total = warm_hits_total_.load(std::memory_order_relaxed);
     st.warm_misses_total = warm_misses_total_.load(std::memory_order_relaxed);
     for (const auto & kv : layers_) {

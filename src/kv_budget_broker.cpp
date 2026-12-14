@@ -1001,6 +1001,23 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
         constexpr std::uint64_t kSlotBytes = kKvB3ColdDiskSlotBytes;
         constexpr std::uint64_t kOverhead = kKvB3ColdDiskRecordOverheadBytes;
 
+        // A1: Reject q3_ppr/q2_ppr if ANY KV layer has K or non-empty V not divisible by 32
+        // (avoids silent tail truncation in G=64/G=32 codec loops).
+        for (std::size_t gi = 0; gi < geoms.size(); ++gi) {
+            const auto & g = geoms[gi];
+            if (g.n_embd_k_gqa == 0u && g.n_embd_v_gqa == 0u) {
+                continue;
+            }
+            if (!kv_b3_layer_geometry_supported(g.n_embd_k_gqa, g.n_embd_v_gqa)) {
+                out.feasible = false;
+                out.error = "Cold KV codec (q3_ppr/q2_ppr) incompatible with layer " +
+                            std::to_string(gi) + " geometry (n_embd_k_gqa=" +
+                            std::to_string(g.n_embd_k_gqa) + ", n_embd_v_gqa=" +
+                            std::to_string(g.n_embd_v_gqa) + "; requires K > 0 and K/V divisible by 32)";
+                return out;
+            }
+        }
+
         const auto layer_lp = build_layer_page_bytes(cold, geoms, fallback_layers, fallback_f16_kv);
         std::uint64_t sum_lp_bytes = 0ULL;
         std::uint64_t max_lp_bytes = 1ULL;

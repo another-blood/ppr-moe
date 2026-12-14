@@ -692,6 +692,116 @@ void HeteroExperts::free_probe_tensors() noexcept {
     }
 }
 
+void AdrenoQuantRiskSummary::record_tensor(int ggml_type_id, bool is_expert) noexcept {
+    switch (ggml_type_id) {
+        case GGML_TYPE_Q4_K:
+            if (is_expert) ++q4_k_expert; else ++q4_k_non_expert;
+            break;
+        case GGML_TYPE_Q6_K:
+            if (is_expert) ++q6_k_expert; else ++q6_k_non_expert;
+            break;
+        case GGML_TYPE_Q8_0:
+            if (is_expert) ++q8_0_expert; else ++q8_0_non_expert;
+            break;
+        case GGML_TYPE_Q2_K:
+            if (is_expert) ++q2_k_expert; else ++q2_k_non_expert;
+            break;
+        case GGML_TYPE_Q3_K:
+            if (is_expert) ++q3_k_expert; else ++q3_k_non_expert;
+            break;
+        case GGML_TYPE_Q5_K:
+            if (is_expert) ++q5_k_expert; else ++q5_k_non_expert;
+            break;
+        case GGML_TYPE_IQ4_XS:
+            if (is_expert) ++iq4_xs_expert; else ++iq4_xs_non_expert;
+            break;
+        default:
+            break;
+    }
+}
+
+std::vector<std::string> format_adreno_quant_risk_warnings(const AdrenoQuantRiskSummary & summary,
+                                                           bool has_adreno_q4k_ext) {
+    std::vector<std::string> warnings;
+    auto append_part = [](std::string & dst, const char * name, std::size_t non_exp, std::size_t exp) {
+        const std::size_t tot = non_exp + exp;
+        if (tot == 0) {
+            return;
+        }
+        if (!dst.empty()) {
+            dst += ", ";
+        }
+        dst += name;
+        dst += "=" + std::to_string(tot);
+        if (non_exp > 0 && exp > 0) {
+            dst += "(non_expert=" + std::to_string(non_exp) + ",expert=" + std::to_string(exp) + ")";
+        } else if (non_exp > 0) {
+            dst += "(non_expert)";
+        } else {
+            dst += "(expert)";
+        }
+    };
+
+    if (!has_adreno_q4k_ext && summary.total_q4k_q6k() > 0) {
+        std::string detail;
+        append_part(detail, "Q4_K", summary.q4_k_non_expert, summary.q4_k_expert);
+        append_part(detail, "Q6_K", summary.q6_k_non_expert, summary.q6_k_expert);
+        warnings.push_back(
+            "[ppr-adreno] WARNING: " + std::to_string(summary.total_q4k_q6k()) +
+            " tensor(s) placed on Adreno Vulkan use Q4_K/Q6_K [" + detail +
+            "] without PPR_GGML_EXT=vulkan:adreno_q4k; Q4_K may fail pipeline creation (ErrorUnknown) and "
+            "Q6_K may exhibit silent unpack8 numerical drift. Rebuild with PPR_GGML_EXT=vulkan:adreno_q4k "
+            "or run with -ngl 0 (ARM64 CPU).");
+    }
+
+    if (summary.total_unpatched_unpack8() > 0) {
+        std::string detail;
+        append_part(detail, "Q8_0", summary.q8_0_non_expert, summary.q8_0_expert);
+        append_part(detail, "Q2_K", summary.q2_k_non_expert, summary.q2_k_expert);
+        append_part(detail, "Q3_K", summary.q3_k_non_expert, summary.q3_k_expert);
+        append_part(detail, "Q5_K", summary.q5_k_non_expert, summary.q5_k_expert);
+        append_part(detail, "IQ4_XS", summary.iq4_xs_non_expert, summary.iq4_xs_expert);
+        warnings.push_back(
+            "[ppr-adreno] WARNING: " + std::to_string(summary.total_unpatched_unpack8()) +
+            " tensor(s) placed on Adreno Vulkan use unpatched GLSL unpack8 quant types [" + detail +
+            "] and exhibit silent numerical corruption on Adreno (not covered by vulkan:adreno_q4k). "
+            "Use -ngl 0 (ARM64 CPU) or Q4_K/Q6_K/Q4_0/IQ4_NL weights.");
+    }
+    return warnings;
+}
+
+bool has_vulkan_adreno_q4k_ext() noexcept {
+    return ggml_ext::kCaps.vulkan_adreno_q4k;
+}
+
+void HeteroExperts::collect_adreno_expert_quant_risks(AdrenoQuantRiskSummary & out) const noexcept {
+    if (!has_adreno_vulkan_ || !source_) {
+        return;
+    }
+    const std::size_t n_layers = source_->layers();
+    const std::array<Role, 3> check_roles = {Role::gate, Role::up, Role::down};
+    for (std::size_t il = 0; il < n_layers; ++il) {
+        if (!source_->is_moe_layer(il) || il >= layer_owner_.size()) {
+            continue;
+        }
+        const std::size_t dev_idx = layer_owner_[il];
+        if (dev_idx >= devices_.size()) {
+            continue;
+        }
+        const auto & di = devices_[dev_idx].device_info;
+        if (!ascii_contains_icase(di.backend_name, "vulkan") ||
+            !ascii_contains_icase(di.device_name, "adreno")) {
+            continue;
+        }
+        for (const auto r : check_roles) {
+            if (!source_->has_role(il, r)) {
+                continue;
+            }
+            out.record_tensor(source_->block(il, 0, r).type, /*is_expert=*/true);
+        }
+    }
+}
+
 void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInput> & ledger_inputs) {
     if (finalized_) {
         return;
@@ -2139,52 +2249,15 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                      stats_.async_h2d_active ? 1 : 0,
                      async_overlap_level_name(async_overlap_level_));
 
-        // v0.6.4/v0.6.6 Adreno 735 Layer 1 (core-0diff): Warn explicitly if Q4_K / Q6_K expert
-        // weights are loaded on Adreno Vulkan without vulkan:adreno_q4k, or if any unpatched
-        // unpack8-dependent quant types (Q8_0 / Q2_K / Q3_K / Q5_K / IQ4_XS) are loaded on Adreno
-        // Vulkan (which exhibit silent unpack8 numerical corruption on Adreno compiler E031.45.02.25).
-        if (has_adreno_vulkan_) {
-            bool has_q4k_or_q6k = false;
-            bool has_unpatched_unpack8 = false;
-            const std::array<Role, 3> check_roles = {Role::gate, Role::up, Role::down};
-            for (std::size_t il = 0; il < n_layers && !(has_q4k_or_q6k && has_unpatched_unpack8); ++il) {
-                if (!source_->is_moe_layer(il)) {
-                    continue;
-                }
-                for (const auto r : check_roles) {
-                    if (!source_->has_role(il, r)) {
-                        continue;
-                    }
-                    const int t = source_->block(il, 0, r).type;
-                    if (t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q6_K) {
-                        has_q4k_or_q6k = true;
-                    } else if (t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q2_K ||
-                               t == GGML_TYPE_Q3_K || t == GGML_TYPE_Q5_K ||
-                               t == GGML_TYPE_IQ4_XS) {
-                        has_unpatched_unpack8 = true;
-                    }
-                }
-            }
-            if (adreno_max_ubatch_limit_ > 0U) {
-                std::fprintf(stderr,
-                             "[ppr-adreno] Adreno Vulkan ubatch guard active: max_ubatch=%zu "
-                             "(adreno_q4k_ext=%d; set PPR_ADRENO_MAX_UBATCH=0 to disable)\n",
-                             adreno_max_ubatch_limit_,
-                             ggml_ext::kCaps.vulkan_adreno_q4k ? 1 : 0);
-            }
-            if (has_q4k_or_q6k && !ggml_ext::kCaps.vulkan_adreno_q4k) {
-                std::fprintf(stderr,
-                             "[ppr-adreno] WARNING: model contains Q4_K/Q6_K weights on Adreno Vulkan without "
-                             "PPR_GGML_EXT=vulkan:adreno_q4k; Q4_K may fail pipeline creation (ErrorUnknown) and "
-                             "Q6_K may exhibit silent unpack8 numerical drift. Rebuild with "
-                             "PPR_GGML_EXT=vulkan:adreno_q4k or run with -ngl 0 (ARM64 CPU).\n");
-            }
-            if (has_unpatched_unpack8) {
-                std::fprintf(stderr,
-                             "[ppr-adreno] WARNING: model contains Q8_0/Q2_K/Q3_K/Q5_K/IQ4_XS weights on Adreno Vulkan; "
-                             "these shaders currently use GLSL unpack8 and exhibit silent numerical corruption on Adreno "
-                             "(not covered by vulkan:adreno_q4k). Use -ngl 0 (ARM64 CPU) or Q4_K/Q6_K/Q4_0/IQ4_NL weights.\n");
-            }
+        // v0.6.4/v0.6.6 Adreno 735 Layer 1 (core-0diff): Log ubatch guard status here;
+        // full-model (non-expert + expert) Adreno quant risk warnings are emitted in llama_context
+        // after final device placement via collect_adreno_expert_quant_risks() + format_adreno_quant_risk_warnings().
+        if (has_adreno_vulkan_ && adreno_max_ubatch_limit_ > 0U) {
+            std::fprintf(stderr,
+                         "[ppr-adreno] Adreno Vulkan ubatch guard active: max_ubatch=%zu "
+                         "(adreno_q4k_ext=%d; set PPR_ADRENO_MAX_UBATCH=0 to disable)\n",
+                         adreno_max_ubatch_limit_,
+                         ggml_ext::kCaps.vulkan_adreno_q4k ? 1 : 0);
         }
 
         for (std::size_t d = 0; d < n_devices; ++d) {

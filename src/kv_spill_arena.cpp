@@ -1347,6 +1347,13 @@ std::uint64_t KvSpillArena::submit(KvSegmentedRecord && record) {
 
     // 3. Enforce max_staged_bytes budget (staged + in_flight) by dropping oldest staged ephemeral_cache.
     // NEVER drop pinned_live or in_flight entries!
+    // A3: When background writer is halted due to a persistent write fault (e.g. ENOSPC / repeated EIO),
+    // reject new pinned_live submissions cleanly so callers keep old RAM pages readable and fail closed
+    // on new admissions instead of accumulating unbounded staged buffers.
+    if (is_pinned && write_fault_halted_) {
+        ++stats_.entries_dropped_pressure;
+        return 0;
+    }
     if (!is_pinned) {
         while (!staged_queue_.empty() &&
                stats_.live_staged_bytes + stats_.live_in_flight_bytes + ram_b > cfg_.max_staged_bytes) {
@@ -1483,7 +1490,7 @@ std::string KvSpillArena::summary_line() const {
         "[ppr-kv] arena summary enabled=%d submitted=%llu dedup=%llu absorbed=%llu drop_small=%llu "
         "staged_ram_hits=%llu in_flight_ram_hits=%llu disk_hits=%llu batches=%llu entries_written=%llu "
         "write_syscalls=%llu written_mib=%.2f read_mib=%.2f p0_yields=%llu read_yields=%llu "
-        "evicted=%llu corrupt_pruned=%llu checksum_err=%llu io_err=%llu slots=%u/%u",
+        "evicted=%llu corrupt_pruned=%llu checksum_err=%llu io_err=%llu last_errno=%d halted=%d slots=%u/%u",
         s.enabled ? 1 : 0,
         static_cast<unsigned long long>(s.entries_submitted),
         static_cast<unsigned long long>(s.entries_deduplicated),
@@ -1503,6 +1510,8 @@ std::string KvSpillArena::summary_line() const {
         static_cast<unsigned long long>(s.corrupt_entries_pruned),
         static_cast<unsigned long long>(s.checksum_errors),
         static_cast<unsigned long long>(s.io_errors),
+        s.last_write_errno,
+        s.write_fault_halted ? 1 : 0,
         s.used_slots, s.total_slots);
     return std::string(buf);
 }
@@ -1691,7 +1700,15 @@ bool KvSpillArena::unpin_and_erase(std::uint64_t entry_id) {
     if (!in_flight && e.in_flight_refs == 0) {
         entries_.erase(it);
     }
-    if (!pinned_disk_full_ && !staged_queue_.empty()) {
+    // A3: If disk slots were freed and no stalled entries remain queued, clear write_fault_halted_
+    // so recovery after space reclamation can proceed on the next write.
+    if (staged_queue_.empty() && write_fault_halted_) {
+        write_fault_halted_ = false;
+        stats_.write_fault_halted = false;
+        consecutive_write_failures_ = 0;
+        next_write_retry_at_ = {};
+    }
+    if (!pinned_disk_full_ && !write_fault_halted_ && !staged_queue_.empty()) {
         cv_.notify_one();
     }
     return true;
@@ -1781,13 +1798,32 @@ void KvSpillArena::writer_loop() {
                 return false;
             };
 
-            cv_.wait(lk, [&]() {
-                return stop_ || flush_requested_ ||
-                       (!pinned_disk_full_ && !staged_queue_.empty() &&
-                        (stats_.live_staged_bytes >= cfg_.coalesce_bytes || has_pinned_staged()));
-            });
+            auto has_auto_work = [&]() -> bool {
+                return !pinned_disk_full_ && !write_fault_halted_ && !staged_queue_.empty() &&
+                       (stats_.live_staged_bytes >= cfg_.coalesce_bytes || has_pinned_staged());
+            };
 
-            if (stop_ && (!cfg_.flush_on_exit || staged_queue_.empty())) {
+            // A3: Wait without busy-looping; if backing off after a transient write error, use wait_until.
+            while (!stop_ && !flush_requested_) {
+                if (!has_auto_work()) {
+                    cv_.wait(lk, [&]() {
+                        return stop_ || flush_requested_ || has_auto_work();
+                    });
+                    break;
+                }
+                const auto now_tp = std::chrono::steady_clock::now();
+                if (next_write_retry_at_ > now_tp) {
+                    cv_.wait_until(lk, next_write_retry_at_, [&]() {
+                        return stop_ || flush_requested_ ||
+                               std::chrono::steady_clock::now() >= next_write_retry_at_;
+                    });
+                    continue;
+                }
+                break;
+            }
+
+            if (stop_ && (!cfg_.flush_on_exit || staged_queue_.empty() ||
+                          write_fault_halted_ || pinned_disk_full_ || consecutive_write_failures_ > 0)) {
                 writer_busy_ = false;
                 flush_done_cv_.notify_all();
                 break;
@@ -1993,6 +2029,7 @@ void KvSpillArena::writer_loop() {
         }
 
         bool batch_ok = true;
+        int batch_err_no = 0;
         std::size_t batch_syscalls = 0;
         std::uint64_t batch_bytes_written = 0;
         for (const auto & mr : merged_runs) {
@@ -2000,6 +2037,7 @@ void KvSpillArena::writer_loop() {
             if (!pwritev_all_contiguous(fd_, mr.offset, mr.spans, kMaxArenaPwritevBytes,
                                         batch_syscalls, batch_bytes_written, &err_no)) {
                 batch_ok = false;
+                batch_err_no = err_no;
                 break;
             }
             drop_file_page_cache(fd_, mr.offset, mr.length);
@@ -2015,8 +2053,33 @@ void KvSpillArena::writer_loop() {
                 ++stats_.batches_flushed;
                 stats_.write_syscalls += batch_syscalls;
                 stats_.bytes_written += batch_bytes_written;
+                consecutive_write_failures_ = 0;
+                write_fault_halted_ = false;
+                pinned_disk_full_ = false;
+                next_write_retry_at_ = {};
+                stats_.last_write_errno = 0;
+                stats_.write_fault_halted = false;
             } else {
                 ++stats_.io_errors;
+                stats_.last_write_errno = batch_err_no;
+                ++consecutive_write_failures_;
+                const bool fatal_space_or_ro =
+                    (batch_err_no == ENOSPC || batch_err_no == EDQUOT ||
+                     batch_err_no == EROFS  || batch_err_no == EFBIG  ||
+                     batch_err_no == EBADF);
+                constexpr std::uint32_t kMaxConsecutiveWriteRetries = 3u;
+                if (fatal_space_or_ro || consecutive_write_failures_ >= kMaxConsecutiveWriteRetries) {
+                    write_fault_halted_ = true;
+                    stats_.write_fault_halted = true;
+                    if (fatal_space_or_ro) {
+                        pinned_disk_full_ = true;
+                    }
+                    next_write_retry_at_ = {};
+                } else {
+                    const std::uint64_t delay_ms = (consecutive_write_failures_ == 1u) ? 10ULL : 40ULL;
+                    next_write_retry_at_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms);
+                    ++stats_.write_retry_backoffs;
+                }
             }
 
             for (auto & job : jobs) {
@@ -2062,7 +2125,7 @@ void KvSpillArena::writer_loop() {
                 }
             }
 
-            if (staged_queue_.empty() || !batch_ok || pinned_disk_full_) {
+            if (staged_queue_.empty() || !batch_ok || pinned_disk_full_ || write_fault_halted_) {
                 flush_requested_ = false;
             }
             writer_busy_ = false;

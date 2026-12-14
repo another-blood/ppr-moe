@@ -492,6 +492,42 @@ std::uint64_t compute_auto_host_hs_budget_bytes(std::uint64_t mem_avail_bytes,
                                                 std::uint64_t staging_bytes,
                                                 bool desktop_active) noexcept;
 
+// A4: Full-model device-placement Adreno Vulkan quantized tensor risk audit summary
+// (covers both non-expert tensors placed on Adreno Vulkan and MoE expert tensors assigned to Adreno Vulkan).
+struct AdrenoQuantRiskSummary {
+    std::size_t q4_k_expert = 0;
+    std::size_t q4_k_non_expert = 0;
+    std::size_t q6_k_expert = 0;
+    std::size_t q6_k_non_expert = 0;
+    std::size_t q8_0_expert = 0;
+    std::size_t q8_0_non_expert = 0;
+    std::size_t q2_k_expert = 0;
+    std::size_t q2_k_non_expert = 0;
+    std::size_t q3_k_expert = 0;
+    std::size_t q3_k_non_expert = 0;
+    std::size_t q5_k_expert = 0;
+    std::size_t q5_k_non_expert = 0;
+    std::size_t iq4_xs_expert = 0;
+    std::size_t iq4_xs_non_expert = 0;
+
+    void record_tensor(int ggml_type_id, bool is_expert) noexcept;
+
+    std::size_t total_q4k_q6k() const noexcept {
+        return q4_k_expert + q4_k_non_expert + q6_k_expert + q6_k_non_expert;
+    }
+    std::size_t total_unpatched_unpack8() const noexcept {
+        return q8_0_expert + q8_0_non_expert +
+               q2_k_expert + q2_k_non_expert +
+               q3_k_expert + q3_k_non_expert +
+               q5_k_expert + q5_k_non_expert +
+               iq4_xs_expert + iq4_xs_non_expert;
+    }
+};
+
+std::vector<std::string> format_adreno_quant_risk_warnings(const AdrenoQuantRiskSummary & summary,
+                                                           bool has_adreno_q4k_ext);
+bool has_vulkan_adreno_q4k_ext() noexcept;
+
 class HeteroExperts {
 public:
     // Single-GPU constructor (delegates to multi-GPU constructor with all layers on device 0).
@@ -723,6 +759,7 @@ public:
     std::size_t safe_ubatch_limit() const noexcept { return safe_ubatch_limit_; }
     std::size_t adreno_max_ubatch_limit() const noexcept { return adreno_max_ubatch_limit_; }
     bool has_adreno_vulkan() const noexcept { return has_adreno_vulkan_; }
+    void collect_adreno_expert_quant_risks(AdrenoQuantRiskSummary & out) const noexcept;
     bool adaptive_ubatch_enabled() const noexcept { return config_.adaptive_ubatch; }
     std::uint64_t host_hs_allocated_bytes() const noexcept { return stats_.host_hs_bytes; }
     bool p0_io_active() const noexcept { return p0_active_io_.load(std::memory_order_acquire) > 0; }

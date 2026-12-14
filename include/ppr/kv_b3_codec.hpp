@@ -78,6 +78,9 @@ void kv_b3_decode_row_to_f16_tier(KvB3SimdTier tier,
 inline constexpr std::uint64_t kKvB3ColdDiskSlotBytes = 32ULL << 10;
 inline constexpr std::uint64_t kKvB3ColdDiskRecordOverheadBytes = 128ULL + 8ULL + 16ULL + 28ULL;
 
+bool kv_b3_row_width_supported(std::uint32_t row_elems) noexcept;
+bool kv_b3_layer_geometry_supported(std::uint32_t n_embd_k_gqa,
+                                    std::uint32_t n_embd_v_gqa) noexcept;
 KvB3QuantSpec kv_b3_default_spec(std::uint8_t bits, std::uint32_t row_elems) noexcept;
 std::size_t kv_b3_row_encoded_bytes(std::uint32_t row_elems, KvB3QuantSpec spec) noexcept;
 std::uint64_t kv_b3_layer_page_encoded_bytes(KvB3ColdDtype cold,
@@ -119,6 +122,8 @@ struct KvB3CodecStats {
     std::uint64_t sync_evict_flushes = 0;         // Opt 1b: coalesced flush_sync fallback calls during eviction
     double        evict_sync_wait_ms = 0.0;       // Opt 1b: cumulative wall-clock ms waiting in flush_sync
     std::uint64_t async_inflight_bytes = 0;       // Opt 1b: current bounded RAM bytes staged/in-flight for writeback
+    std::uint64_t reload_transient_drops = 0;     // A2: reloaded pages released right after decode to honor ram_cap_bytes_
+    std::uint64_t peak_reload_workspace_bytes = 0;// A2: peak single-page transient reload workspace observed
     std::uint64_t warm_hits_total = 0;
     std::uint64_t warm_misses_total = 0;
     double        compression_ratio = 1.0;
@@ -295,6 +300,7 @@ private:
     };
 
     bool ensure_slot_in_ram_locked(LayerStore & ls, std::uint32_t slot) const;
+    void release_over_cap_reload_locked(LayerStore & ls, std::uint32_t slot) const;
     void evict_to_disk_down_to_locked(std::uint64_t target_cap_bytes,
                                       std::int32_t protect_il,
                                       std::uint32_t protect_slot) const;
@@ -334,6 +340,8 @@ private:
     mutable std::atomic<std::uint64_t> async_writebacks_submitted_{0};
     mutable std::atomic<std::uint64_t> async_evictions_zero_wait_{0};
     mutable std::atomic<std::uint64_t> sync_evict_flushes_{0};
+    mutable std::atomic<std::uint64_t> reload_transient_drops_{0};
+    mutable std::uint64_t peak_reload_workspace_bytes_ = 0;
     mutable double evict_sync_wait_ms_ = 0.0;
 
     // Route 2 Stage 2A opt-in Host Warm LRU config & counters

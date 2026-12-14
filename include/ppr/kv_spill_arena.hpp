@@ -4,6 +4,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -195,6 +196,9 @@ struct KvSpillArenaStats {
     std::uint64_t corrupt_entries_pruned = 0;
     std::uint64_t checksum_errors = 0;
     std::uint64_t io_errors = 0;
+    int           last_write_errno = 0;         // A3: last errno observed from pwritev writeback failure
+    std::uint64_t write_retry_backoffs = 0;     // A3: transient write failures backed off before retry
+    bool          write_fault_halted = false;   // A3: persistent write fault halted background retry loop
 
     // Live full-scope RAM accounting (staged + in_flight + readback + index)
     std::uint64_t live_staged_bytes = 0;
@@ -343,6 +347,9 @@ private:
     bool flush_requested_ = false;
     bool writer_busy_ = false;
     bool pinned_disk_full_ = false;
+    bool write_fault_halted_ = false;
+    std::uint32_t consecutive_write_failures_ = 0;
+    std::chrono::steady_clock::time_point next_write_retry_at_{};
     std::atomic<std::uint32_t> active_reads_{0};
     std::atomic<bool> writer_waiting_for_read_{false};
 
