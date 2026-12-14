@@ -11,7 +11,7 @@ PPR-MoE 是面向稀疏混合专家（MoE）大模型的按需专家分页、分
    - 极薄可选编译期扩展（`engine/ggml-ext/`）默认全关闭，启用时亦严守 **`0 ggml/include/ggml.h` diff**，主线通过 `include/ppr/ggml_ext_bridge.hpp` 能力表解耦。
 2. **真实路由无损与可审计语义日志（`[ppr-numeric]`）**：
    - 不裁剪专家、不篡改门控路由权重、不改变模型数学结构；初始化完成后统一输出 `[ppr-numeric]` 标明 `effective_mode`（`exact` / `exact_with_async_h2d` / `approximate_kv` / `collaborative`）与精确/稀疏 KV 状态。
-   - **同后端精确档**（`--ppr-preset exact` / Type A / Type B / 高覆盖 Type C / 纯 CPU）：同有效 `n_ubatch` 下与原生 `llama.cpp` 保持同后端原始输出 **SHA-256 逐字节一致**。
+   - **同后端精确档**（显式使用 `--ppr-preset exact` / `PPR_PRESET=exact`，或未触发近似 KV 且 `[ppr-numeric]` 报告 `kv_exact=1 cold_cpu=0`）：在同后端、相同有效 KV 类型、`n_ubatch`、线程数与 token 轨迹下（纯 CPU 须加 `--no-repack`），与原生 `llama.cpp` 保持同后端原始输出 **SHA-256 逐字节一致**。
    - **低覆盖异构协作档**（Type C 启用 Cold-CPU）：CPU/GPU 并行计算冷/热专家并在输出端合并，大幅削减 PCIe 权重搬运。
 3. **受控有限驻留与失败封闭（Fail-Closed）**：
    - 模型加载后通过交集安全卸载（`unmap_fragment()`）释放路由专家 `mmap` 映射，推理期仅保留非专家映射，专家与冷 KV 均在受控有界预算内按需分页与回收；任何不兼容组合、非法配置或介质损坏均 fail-closed 报错，不静默破坏数值或桌面显存。

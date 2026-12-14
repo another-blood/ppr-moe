@@ -715,6 +715,27 @@ void AdrenoQuantRiskSummary::record_tensor(int ggml_type_id, bool is_expert) noe
         case GGML_TYPE_IQ4_XS:
             if (is_expert) ++iq4_xs_expert; else ++iq4_xs_non_expert;
             break;
+        case GGML_TYPE_IQ2_XXS:
+            if (is_expert) ++iq2_xxs_expert; else ++iq2_xxs_non_expert;
+            break;
+        case GGML_TYPE_IQ2_XS:
+            if (is_expert) ++iq2_xs_expert; else ++iq2_xs_non_expert;
+            break;
+        case GGML_TYPE_IQ2_S:
+            if (is_expert) ++iq2_s_expert; else ++iq2_s_non_expert;
+            break;
+        case GGML_TYPE_IQ3_XXS:
+            if (is_expert) ++iq3_xxs_expert; else ++iq3_xxs_non_expert;
+            break;
+        case GGML_TYPE_IQ3_S:
+            if (is_expert) ++iq3_s_expert; else ++iq3_s_non_expert;
+            break;
+        case GGML_TYPE_TQ2_0:
+            if (is_expert) ++tq2_0_expert; else ++tq2_0_non_expert;
+            break;
+        case GGML_TYPE_MXFP4:
+            if (is_expert) ++mxfp4_expert; else ++mxfp4_non_expert;
+            break;
         default:
             break;
     }
@@ -761,6 +782,13 @@ std::vector<std::string> format_adreno_quant_risk_warnings(const AdrenoQuantRisk
         append_part(detail, "Q3_K", summary.q3_k_non_expert, summary.q3_k_expert);
         append_part(detail, "Q5_K", summary.q5_k_non_expert, summary.q5_k_expert);
         append_part(detail, "IQ4_XS", summary.iq4_xs_non_expert, summary.iq4_xs_expert);
+        append_part(detail, "IQ2_XXS", summary.iq2_xxs_non_expert, summary.iq2_xxs_expert);
+        append_part(detail, "IQ2_XS", summary.iq2_xs_non_expert, summary.iq2_xs_expert);
+        append_part(detail, "IQ2_S", summary.iq2_s_non_expert, summary.iq2_s_expert);
+        append_part(detail, "IQ3_XXS", summary.iq3_xxs_non_expert, summary.iq3_xxs_expert);
+        append_part(detail, "IQ3_S", summary.iq3_s_non_expert, summary.iq3_s_expert);
+        append_part(detail, "TQ2_0", summary.tq2_0_non_expert, summary.tq2_0_expert);
+        append_part(detail, "MXFP4", summary.mxfp4_non_expert, summary.mxfp4_expert);
         warnings.push_back(
             "[ppr-adreno] WARNING: " + std::to_string(summary.total_unpatched_unpack8()) +
             " tensor(s) placed on Adreno Vulkan use unpatched GLSL unpack8 quant types [" + detail +

@@ -509,6 +509,20 @@ struct AdrenoQuantRiskSummary {
     std::size_t q5_k_non_expert = 0;
     std::size_t iq4_xs_expert = 0;
     std::size_t iq4_xs_non_expert = 0;
+    std::size_t iq2_xxs_expert = 0;
+    std::size_t iq2_xxs_non_expert = 0;
+    std::size_t iq2_xs_expert = 0;
+    std::size_t iq2_xs_non_expert = 0;
+    std::size_t iq2_s_expert = 0;
+    std::size_t iq2_s_non_expert = 0;
+    std::size_t iq3_xxs_expert = 0;
+    std::size_t iq3_xxs_non_expert = 0;
+    std::size_t iq3_s_expert = 0;
+    std::size_t iq3_s_non_expert = 0;
+    std::size_t tq2_0_expert = 0;
+    std::size_t tq2_0_non_expert = 0;
+    std::size_t mxfp4_expert = 0;
+    std::size_t mxfp4_non_expert = 0;
 
     void record_tensor(int ggml_type_id, bool is_expert) noexcept;
 
@@ -520,7 +534,14 @@ struct AdrenoQuantRiskSummary {
                q2_k_expert + q2_k_non_expert +
                q3_k_expert + q3_k_non_expert +
                q5_k_expert + q5_k_non_expert +
-               iq4_xs_expert + iq4_xs_non_expert;
+               iq4_xs_expert + iq4_xs_non_expert +
+               iq2_xxs_expert + iq2_xxs_non_expert +
+               iq2_xs_expert + iq2_xs_non_expert +
+               iq2_s_expert + iq2_s_non_expert +
+               iq3_xxs_expert + iq3_xxs_non_expert +
+               iq3_s_expert + iq3_s_non_expert +
+               tq2_0_expert + tq2_0_non_expert +
+               mxfp4_expert + mxfp4_non_expert;
     }
 };
 

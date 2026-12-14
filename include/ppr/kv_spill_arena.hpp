@@ -328,7 +328,7 @@ private:
     void writer_loop();
     bool evict_ephemeral_for_slots_locked(std::uint32_t need_slots);
     void remove_entry_locked(Entry & e, bool free_disk_now);
-    void release_extents_if_idle_locked(Entry & e);
+    void release_extents_if_idle_locked(Entry & e, bool allow_clear_disk_full = true);
 
     KvSpillArenaConfig cfg_;
     bool enabled_ = false;

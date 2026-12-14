@@ -981,6 +981,7 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
 
     struct ColdCandidatePlan {
         bool feasible = true;
+        bool failed_geometry = false;            // A1: Layer K/V width incompatible with q3_ppr/q2_ppr (not 32-aligned)
         bool failed_ram_workspace = false;       // Distinguishes host/UMA RAM shortfall from disk budget shortfall
         bool needs_disk_spill = false;
         std::uint64_t demotable_bytes = 0;       // True max logical cold bytes (excl. pinned hot pages)
@@ -1010,6 +1011,7 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
             }
             if (!kv_b3_layer_geometry_supported(g.n_embd_k_gqa, g.n_embd_v_gqa)) {
                 out.feasible = false;
+                out.failed_geometry = true;
                 out.error = "Cold KV codec (q3_ppr/q2_ppr) incompatible with layer " +
                             std::to_string(gi) + " geometry (n_embd_k_gqa=" +
                             std::to_string(g.n_embd_k_gqa) + ", n_embd_v_gqa=" +
@@ -1654,10 +1656,13 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                 }
                 const auto cand = evaluate_cold_candidate(req, host_cap, host_geoms, host_cold_layers, host_f16_kv);
                 if (!cand.feasible) {
+                    const char * fail_reason = cand.failed_geometry
+                        ? "multi_gpu_explicit_cold_incompatible_geometry"
+                        : (cand.failed_ram_workspace
+                               ? "multi_gpu_explicit_cold_insufficient_host_ram"
+                               : "multi_gpu_explicit_cold_insufficient_disk_budget");
                     return make_fail_result(
-                        cand.failed_ram_workspace
-                            ? "multi_gpu_explicit_cold_insufficient_host_ram"
-                            : "multi_gpu_explicit_cold_insufficient_disk_budget",
+                        fail_reason,
                         cand.error,
                         can_auto_q8_0 ? "skipped_explicit_cold" : q8_0_block_reason);
                 }
@@ -1906,14 +1911,23 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                 r.est_disk_arena_req_bytes = sp2.disk_arena_req_bytes;
                 return r;
             }
+            const char * fail_reason = sp2.failed_geometry
+                ? "multi_gpu_cold_kv_incompatible_geometry"
+                : (sp2.failed_ram_workspace
+                       ? "multi_gpu_host_ram_insufficient_for_cold_kv"
+                       : "multi_gpu_disk_spill_insufficient_disk_budget");
             return make_fail_result(
-                sp2.failed_ram_workspace
-                    ? "multi_gpu_host_ram_insufficient_for_cold_kv"
-                    : "multi_gpu_disk_spill_insufficient_disk_budget",
+                fail_reason,
                 sp2.error,
                 can_auto_q8_0 ? "routed_to_paged_tiered" : q8_0_block_reason);
         }
 
+        if (m_c2_ram.failed_geometry) {
+            return make_fail_result(
+                "multi_gpu_cold_kv_incompatible_geometry",
+                m_c2_ram.error,
+                can_auto_q8_0 ? "routed_to_paged_tiered" : q8_0_block_reason);
+        }
         return make_fail_result(
             "multi_gpu_host_ram_insufficient_for_cold_kv",
             "Multi-GPU fail-closed: combined Host cold KV across GPUs exceeds safe Host RAM (set PPR_KV_DISK_DIR or reduce -c)",
@@ -1989,12 +2003,15 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
         }
         const auto cand = evaluate_cold_candidate(req, max_host_ram, in.layer_kv_geoms, in.n_kv_layers, f16_kv);
         if (!cand.feasible) {
+            const char * fail_reason = cand.failed_geometry
+                ? "auto_explicit_cold_incompatible_geometry"
+                : (cand.failed_ram_workspace
+                       ? (in.env_class == EnvClass::type_b
+                              ? "auto_explicit_cold_insufficient_uma_ram"
+                              : "auto_explicit_cold_insufficient_host_ram")
+                       : "auto_explicit_cold_insufficient_disk_budget");
             return make_fail_result(
-                cand.failed_ram_workspace
-                    ? (in.env_class == EnvClass::type_b
-                           ? "auto_explicit_cold_insufficient_uma_ram"
-                           : "auto_explicit_cold_insufficient_host_ram")
-                    : "auto_explicit_cold_insufficient_disk_budget",
+                fail_reason,
                 cand.error,
                 can_auto_q8_0 ? "skipped_explicit_cold" : q8_0_block_reason);
         }
@@ -2040,6 +2057,8 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                                      "cpu_exact_auto_q8_0_comfort", "auto_q8_0_fits_comfort_exact");
         }
         if (b2_can_run) {
+            bool cpu_m3_2_geom_failed = false;
+            std::string cpu_m3_2_geom_error;
             if (est_m3_1_gpu <= cpu_tight) {
                 return apply_b2_tier(KvAutoTier::l2_m3_1_q4, KvB3ColdDtype::q4_0, 0ULL, est_m3_1_gpu, "cpu_tight_ram_l2_m3_1_q4");
             }
@@ -2053,6 +2072,10 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                     return apply_b2_tier(KvAutoTier::l3_m3_2_q3, KvB3ColdDtype::q3_ppr, 0ULL,
                                          sat_add(est_m3_2_gpu, c3.host_resident_bytes), "cpu_tight_ram_l3_m3_2_q3");
                 }
+                if (c3.failed_geometry) {
+                    cpu_m3_2_geom_failed = true;
+                    cpu_m3_2_geom_error = c3.error;
+                }
             }
             if (est_m3_2_gpu <= cpu_hard) {
                 const std::optional<std::uint64_t> cpu_rem_q2 = std::make_optional(cpu_hard - est_m3_2_gpu);
@@ -2060,6 +2083,10 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                 if (c2.feasible && !c2.needs_disk_spill) {
                     return apply_b2_tier(KvAutoTier::l4_m3_2_q2, KvB3ColdDtype::q2_ppr, 0ULL,
                                          sat_add(est_m3_2_gpu, c2.host_resident_bytes), "cpu_extreme_ram_l4_m3_2_q2");
+                }
+                if (c2.failed_geometry) {
+                    cpu_m3_2_geom_failed = true;
+                    cpu_m3_2_geom_error = c2.error;
                 }
             }
             if (in.disk_spill_enabled && est_m3_2_gpu <= cpu_tight) {
@@ -2078,12 +2105,31 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                                          sp2.disk_spill_bytes, sp2.disk_arena_req_bytes,
                                          sp2.cold_ram_cap_bytes, sp2.staging_bytes);
                 }
-                return make_fail_result(
-                    sp2.failed_ram_workspace
-                        ? "cpu_insufficient_host_ram"
-                        : "cpu_disk_spill_insufficient_disk_budget",
-                    sp2.error,
-                    can_auto_q8_0 ? "routed_to_paged_tiered" : q8_0_block_reason);
+                if (sp2.failed_geometry) {
+                    // A1: Incompatible geometry is NOT a disk-budget shortfall; allow fallback to exact Q8_0 / L0.
+                    cpu_m3_2_geom_failed = true;
+                    cpu_m3_2_geom_error = sp2.error;
+                } else {
+                    return make_fail_result(
+                        sp2.failed_ram_workspace
+                            ? "cpu_insufficient_host_ram"
+                            : "cpu_disk_spill_insufficient_disk_budget",
+                        sp2.error,
+                        can_auto_q8_0 ? "routed_to_paged_tiered" : q8_0_block_reason);
+                }
+            }
+            if (cpu_m3_2_geom_failed) {
+                if (can_auto_q8_0 && q8_0_kv_bytes <= cpu_tight) {
+                    return make_exact_result(true, 0ULL, q8_0_kv_bytes,
+                                             "cpu_m3_2_geom_fallback_auto_q8_0_tight", "auto_q8_0_m3_2_geom_fallback");
+                }
+                if (in.full_kv_bytes <= cpu_tight) {
+                    return make_exact_result(false, 0ULL, in.full_kv_bytes, "cpu_m3_2_geom_fallback_tight_l0",
+                                             can_auto_q8_0 ? "q8_0_exceeds_tight_cap" : q8_0_block_reason);
+                }
+                return make_fail_result("cpu_cold_kv_incompatible_geometry",
+                                        cpu_m3_2_geom_error,
+                                        can_auto_q8_0 ? "q8_0_exceeds_cpu_tight" : q8_0_block_reason);
             }
         }
         if (can_auto_q8_0 && q8_0_kv_bytes <= cpu_tight) {
@@ -2162,12 +2208,18 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
             return apply_b2_tier(KvAutoTier::l2_m3_1_q3k, KvB3ColdDtype::q3_k, est_m3_q3k_gpu, 0ULL,
                                  "uma_sweetspot_l2_m3_1_q3k_zero_splits");
         }
+        bool uma_m3_2_geom_failed = false;
+        std::string uma_m3_2_geom_error;
         if (est_m3_2_gpu <= uma_tight) {
             const std::optional<std::uint64_t> uma_rem_q3 = std::make_optional(uma_tight - est_m3_2_gpu);
             const auto c3 = evaluate_cold_candidate(KvB3ColdDtype::q3_ppr, uma_rem_q3, in.layer_kv_geoms, in.n_kv_layers, f16_kv);
             if (c3.feasible && !c3.needs_disk_spill) {
                 return apply_b2_tier(KvAutoTier::l3_m3_2_q3, KvB3ColdDtype::q3_ppr, est_m3_2_gpu, c3.host_resident_bytes,
                                      "uma_tight_l3_m3_2_q3");
+            }
+            if (c3.failed_geometry) {
+                uma_m3_2_geom_failed = true;
+                uma_m3_2_geom_error = c3.error;
             }
         }
         if (est_m3_2_gpu <= uma_hard) {
@@ -2176,6 +2228,10 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
             if (c2.feasible && !c2.needs_disk_spill) {
                 return apply_b2_tier(KvAutoTier::l4_m3_2_q2, KvB3ColdDtype::q2_ppr, est_m3_2_gpu, c2.host_resident_bytes,
                                      "uma_extreme_l4_m3_2_q2");
+            }
+            if (c2.failed_geometry) {
+                uma_m3_2_geom_failed = true;
+                uma_m3_2_geom_error = c2.error;
             }
         }
         if (in.disk_spill_enabled && est_m3_2_gpu <= uma_tight) {
@@ -2196,11 +2252,20 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                                      sp2.disk_spill_bytes, sp2.disk_arena_req_bytes,
                                      sp2.cold_ram_cap_bytes, sp2.staging_bytes);
             }
+            const char * fail_reason = sp2.failed_geometry
+                ? "uma_cold_kv_incompatible_geometry"
+                : (sp2.failed_ram_workspace
+                       ? "uma_insufficient_unified_ram"
+                       : "uma_disk_spill_insufficient_disk_budget");
             return make_fail_result(
-                sp2.failed_ram_workspace
-                    ? "uma_insufficient_unified_ram"
-                    : "uma_disk_spill_insufficient_disk_budget",
+                fail_reason,
                 sp2.error,
+                can_auto_q8_0 ? "routed_to_paged_tiered" : q8_0_block_reason);
+        }
+        if (uma_m3_2_geom_failed) {
+            return make_fail_result(
+                "uma_cold_kv_incompatible_geometry",
+                uma_m3_2_geom_error,
                 can_auto_q8_0 ? "routed_to_paged_tiered" : q8_0_block_reason);
         }
         return make_fail_result(
@@ -2290,6 +2355,8 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
     const std::uint64_t host_q3_cap = (in.host_avail_bytes * 60ULL) / 100ULL;
     const std::uint64_t host_q2_cap = (in.host_avail_bytes * 75ULL) / 100ULL;
 
+    bool dgpu_m3_2_geom_failed = false;
+    std::string dgpu_m3_2_geom_error;
     if (est_m3_2_gpu <= kv_hard) {
         const auto c3 = evaluate_cold_candidate(
             KvB3ColdDtype::q3_ppr, std::make_optional(host_q3_cap), in.layer_kv_geoms, in.n_kv_layers, f16_kv);
@@ -2302,6 +2369,10 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
         if (c2.feasible && !c2.needs_disk_spill) {
             return apply_b2_tier(KvAutoTier::l4_m3_2_q2, KvB3ColdDtype::q2_ppr, est_m3_2_gpu, c2.host_resident_bytes,
                                  "dgpu_host_ram_tight_l4_m3_2_q2");
+        }
+        if (c2.failed_geometry) {
+            dgpu_m3_2_geom_failed = true;
+            dgpu_m3_2_geom_error = c2.error;
         }
     }
 
@@ -2326,12 +2397,18 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                                  sp2.disk_spill_bytes, sp2.disk_arena_req_bytes,
                                  sp2.cold_ram_cap_bytes, sp2.staging_bytes);
         }
-        return make_fail_result(
-            sp2.failed_ram_workspace
-                ? "dgpu_insufficient_vram_and_host_ram"
-                : "dgpu_disk_spill_insufficient_disk_budget",
-            sp2.error,
-            can_auto_q8_0 ? "routed_to_paged_tiered" : q8_0_block_reason);
+        if (sp2.failed_geometry) {
+            // A1: Incompatible geometry is NOT a disk-budget shortfall; fall through to B1 exact hybrid.
+            dgpu_m3_2_geom_failed = true;
+            dgpu_m3_2_geom_error = sp2.error;
+        } else {
+            return make_fail_result(
+                sp2.failed_ram_workspace
+                    ? "dgpu_insufficient_vram_and_host_ram"
+                    : "dgpu_disk_spill_insufficient_disk_budget",
+                sp2.error,
+                can_auto_q8_0 ? "routed_to_paged_tiered" : q8_0_block_reason);
+        }
     }
 
     // Last-resort B1 exact hybrid if Host RAM can absorb overflow
@@ -2339,10 +2416,16 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
         return make_b1_result(
             std::min(in.full_kv_bytes, kv_hard),
             sat_sub(in.full_kv_bytes, kv_hard),
-            "dgpu_m3_ram_shortfall_fallback_b1",
+            dgpu_m3_2_geom_failed ? "dgpu_m3_geom_incompatible_fallback_b1" : "dgpu_m3_ram_shortfall_fallback_b1",
             can_auto_q8_0 ? "routed_to_paged_tiered" : q8_0_block_reason);
     }
 
+    if (dgpu_m3_2_geom_failed) {
+        return make_fail_result(
+            "dgpu_cold_kv_incompatible_geometry",
+            dgpu_m3_2_geom_error,
+            can_auto_q8_0 ? "routed_to_paged_tiered" : q8_0_block_reason);
+    }
     return make_fail_result(
         "dgpu_insufficient_vram_and_host_ram",
         "Discrete GPU KV auto planner fail-closed: KV exceeds both VRAM and safe Host RAM (set PPR_KV_DISK_DIR or reduce -c)",

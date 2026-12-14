@@ -1721,7 +1721,8 @@ bool KvB3ColdPageStore::decode_page_kv_f16(std::int32_t il,
             return false;
         }
         auto & ls = *it->second;
-        if (!ensure_slot_in_ram_locked(ls, cold_slot)) {
+        bool was_reloaded = false;
+        if (!ensure_slot_in_ram_locked(ls, cold_slot, &was_reloaded)) {
             decode_io_errors_.fetch_add(1u, std::memory_order_release);
             return false;
         }
@@ -1740,7 +1741,7 @@ bool KvB3ColdPageStore::decode_page_kv_f16(std::int32_t il,
             }
         }
         decoded_rows_total_.fetch_add(page_tokens_, std::memory_order_relaxed);
-        release_over_cap_reload_locked(ls, cold_slot);
+        release_over_cap_reload_locked(ls, cold_slot, was_reloaded);
         return true;
     }
     std::vector<std::uint8_t> k_copy;
@@ -2194,7 +2195,12 @@ bool KvB3ColdPageStore::ensure_ram_headroom_for_store_locked(std::uint64_t addit
     return resident_ram_bytes_ <= target_cap;
 }
 
-bool KvB3ColdPageStore::ensure_slot_in_ram_locked(LayerStore & ls, std::uint32_t slot) const {
+bool KvB3ColdPageStore::ensure_slot_in_ram_locked(LayerStore & ls,
+                                                  std::uint32_t slot,
+                                                  bool * was_reloaded_out) const {
+    if (was_reloaded_out) {
+        *was_reloaded_out = false;
+    }
     if (slot >= total_pages_ || !ls.valid[slot]) {
         return false;
     }
@@ -2222,12 +2228,17 @@ bool KvB3ColdPageStore::ensure_slot_in_ram_locked(LayerStore & ls, std::uint32_t
     }
     enqueue_fifo_if_spilling_locked(ls, slot);
     disk_reloads_total_.fetch_add(1u, std::memory_order_relaxed);
+    if (was_reloaded_out) {
+        *was_reloaded_out = true;
+    }
     // P1-6: Enforce cold-page RAM budget on disk reload while protecting the currently decoded page.
     evict_to_disk_if_needed_locked(ls.il, slot);
     return true;
 }
 
-void KvB3ColdPageStore::release_over_cap_reload_locked(LayerStore & ls, std::uint32_t slot) const {
+void KvB3ColdPageStore::release_over_cap_reload_locked(LayerStore & ls,
+                                                       std::uint32_t slot,
+                                                       bool was_reloaded) const {
     if (!spill_arena_ || !spill_arena_->enabled() || ram_cap_bytes_ == 0ULL) {
         return;
     }
@@ -2237,14 +2248,26 @@ void KvB3ColdPageStore::release_over_cap_reload_locked(LayerStore & ls, std::uin
     if (slot >= total_pages_ || !ls.in_ram[slot] || ls.disk_handle[slot] == 0ULL) {
         return;
     }
-    // A2: Authoritative copy already resides on disk; drop the transient reloaded RAM buffer
-    // immediately after decode/read completes so resident_ram_bytes_ <= ram_cap_bytes_ holds on return.
+    // A2: Authoritative copy MUST be committed on disk before releasing the transient RAM buffer!
+    if (!spill_arena_->is_committed(ls.disk_handle[slot])) {
+        return;
+    }
+    // Drop the transient over-cap RAM buffer immediately after decode/read completes so
+    // resident_ram_bytes_ <= ram_cap_bytes_ holds on return.
     const std::uint64_t sz = ls.k_pages[slot].size() + ls.v_pages[slot].size();
     resident_ram_bytes_ = (resident_ram_bytes_ > sz) ? (resident_ram_bytes_ - sz) : 0ULL;
     std::vector<std::uint8_t>().swap(ls.k_pages[slot]);
     std::vector<std::uint8_t>().swap(ls.v_pages[slot]);
     ls.in_ram[slot] = 0u;
-    reload_transient_drops_.fetch_add(1u, std::memory_order_relaxed);
+    // Remove matching FIFO tail entry pushed during reload so resident_fifo_ stays clean.
+    if (ls.in_fifo[slot] && !resident_fifo_.empty() &&
+        resident_fifo_.back().first == ls.il && resident_fifo_.back().second == slot) {
+        resident_fifo_.pop_back();
+        ls.in_fifo[slot] = 0u;
+    }
+    if (was_reloaded) {
+        reload_transient_drops_.fetch_add(1u, std::memory_order_relaxed);
+    }
 }
 
 bool KvB3ColdPageStore::store_page(std::int32_t il,
@@ -2423,7 +2446,8 @@ bool KvB3ColdPageStore::store_page_v(std::int32_t il,
         return false;
     }
     // If K was already evicted under extreme RAM pressure before V arrived, bring it back so blob has both K & V.
-    if (!ls.in_ram[cold_slot] && !ensure_slot_in_ram_locked(ls, cold_slot)) {
+    bool k_was_reloaded = false;
+    if (!ls.in_ram[cold_slot] && !ensure_slot_in_ram_locked(ls, cold_slot, &k_was_reloaded)) {
         return false;
     }
     const std::uint64_t new_v = (v_f32 && ls.v_page_bytes > 0) ? ls.v_page_bytes : 0ULL;
@@ -2457,18 +2481,13 @@ bool KvB3ColdPageStore::store_page_v(std::int32_t il,
         }
         if (resident_ram_bytes_ > self_ram) {
             // If K had to be reloaded past ram_cap_bytes_, keep RAM cap invariant intact.
-            if (ls.disk_handle[cold_slot] != 0 && cur_k > ram_cap_bytes_) {
-                const std::uint64_t sz = ls.k_pages[cold_slot].size() + ls.v_pages[cold_slot].size();
-                resident_ram_bytes_ = (resident_ram_bytes_ > sz) ? (resident_ram_bytes_ - sz) : 0ULL;
-                std::vector<std::uint8_t>().swap(ls.k_pages[cold_slot]);
-                std::vector<std::uint8_t>().swap(ls.v_pages[cold_slot]);
-                ls.in_ram[cold_slot] = 0u;
-            }
+            release_over_cap_reload_locked(ls, cold_slot, k_was_reloaded);
             return false;
         }
     } else {
         const std::uint64_t additional = (new_v > prev_v) ? (new_v - prev_v) : 0ULL;
         if (!ensure_ram_headroom_for_store_locked(additional, il, cold_slot)) {
+            release_over_cap_reload_locked(ls, cold_slot, k_was_reloaded);
             return false;
         }
     }
@@ -2629,6 +2648,74 @@ void KvB3ColdPageStore::decode_rows_planar_f16(const LayerGatherCtx & ctx,
         return;
     }
 
+    if (check_spill) {
+        // Coalesce contiguous rows belonging to the same cold page under a single lock +
+        // single disk reload + single over-cap release (avoids 64x reload storm per page).
+        std::uint32_t r = row_begin;
+        while (r < row_end) {
+            const std::int32_t cell = cold_cells[r];
+            if (cell < 0) {
+                std::memset(k_base + static_cast<std::size_t>(r) * embd_k, 0, embd_k * sizeof(std::uint16_t));
+                if (embd_v > 0) std::memset(v_base + static_cast<std::size_t>(r) * embd_v, 0, embd_v * sizeof(std::uint16_t));
+                ++r;
+                continue;
+            }
+            const std::uint32_t slot = static_cast<std::uint32_t>(cell) / page_tokens_;
+            std::uint32_t r_end_page = r + 1;
+            while (r_end_page < row_end && cold_cells[r_end_page] >= 0 &&
+                   (static_cast<std::uint32_t>(cold_cells[r_end_page]) / page_tokens_) == slot) {
+                ++r_end_page;
+            }
+            if (slot >= total_pages_) {
+                for (std::uint32_t j = r; j < r_end_page; ++j) {
+                    std::memset(k_base + static_cast<std::size_t>(j) * embd_k, 0, embd_k * sizeof(std::uint16_t));
+                    if (embd_v > 0) std::memset(v_base + static_cast<std::size_t>(j) * embd_v, 0, embd_v * sizeof(std::uint16_t));
+                }
+                r = r_end_page;
+                continue;
+            }
+            std::lock_guard<std::mutex> lock(mu_);
+            if (!ls.valid[slot]) {
+                for (std::uint32_t j = r; j < r_end_page; ++j) {
+                    std::memset(k_base + static_cast<std::size_t>(j) * embd_k, 0, embd_k * sizeof(std::uint16_t));
+                    if (embd_v > 0) std::memset(v_base + static_cast<std::size_t>(j) * embd_v, 0, embd_v * sizeof(std::uint16_t));
+                }
+                r = r_end_page;
+                continue;
+            }
+            bool was_reloaded = false;
+            if (!ensure_slot_in_ram_locked(ls, slot, &was_reloaded)) {
+                // P1-3: Valid non-padding cold page failed disk reload -> latch fail-closed error.
+                decode_io_errors_.fetch_add(1u, std::memory_order_release);
+                for (std::uint32_t j = r; j < r_end_page; ++j) {
+                    std::memset(k_base + static_cast<std::size_t>(j) * embd_k, 0, embd_k * sizeof(std::uint16_t));
+                    if (embd_v > 0) std::memset(v_base + static_cast<std::size_t>(j) * embd_v, 0, embd_v * sizeof(std::uint16_t));
+                }
+                r = r_end_page;
+                continue;
+            }
+            for (std::uint32_t j = r; j < r_end_page; ++j) {
+                const std::uint32_t off = static_cast<std::uint32_t>(cold_cells[j]) % page_tokens_;
+                std::uint16_t * out_k = k_base + static_cast<std::size_t>(j) * embd_k;
+                std::uint16_t * out_v = v_base + static_cast<std::size_t>(j) * embd_v;
+                decode_fn(
+                    ls.k_pages[slot].data() + static_cast<std::size_t>(off) * ls.k_row_bytes,
+                    ls.n_embd_k_gqa, ls.k_spec, out_k);
+                if (embd_v > 0 && !ls.v_pages[slot].empty()) {
+                    decode_fn(
+                        ls.v_pages[slot].data() + static_cast<std::size_t>(off) * ls.v_row_bytes,
+                        ls.n_embd_v_gqa, ls.v_spec, out_v);
+                } else if (embd_v > 0) {
+                    std::memset(out_v, 0, embd_v * sizeof(std::uint16_t));
+                }
+            }
+            release_over_cap_reload_locked(ls, slot, was_reloaded);
+            r = r_end_page;
+        }
+        decoded_rows_total_.fetch_add(row_end - row_begin, std::memory_order_relaxed);
+        return;
+    }
+
     for (std::uint32_t r = row_begin; r < row_end; ++r) {
         std::uint16_t * out_k = k_base + static_cast<std::size_t>(r) * embd_k;
         std::uint16_t * out_v = v_base + static_cast<std::size_t>(r) * embd_v;
@@ -2643,28 +2730,6 @@ void KvB3ColdPageStore::decode_rows_planar_f16(const LayerGatherCtx & ctx,
         if (slot >= total_pages_ || !ls.valid[slot]) {
             std::memset(out_k, 0, embd_k * sizeof(std::uint16_t));
             if (embd_v > 0) std::memset(out_v, 0, embd_v * sizeof(std::uint16_t));
-            continue;
-        }
-        if (check_spill) {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (!ensure_slot_in_ram_locked(ls, slot)) {
-                // P1-3: Valid non-padding cold page failed disk reload -> latch fail-closed error.
-                decode_io_errors_.fetch_add(1u, std::memory_order_release);
-                std::memset(out_k, 0, embd_k * sizeof(std::uint16_t));
-                if (embd_v > 0) std::memset(out_v, 0, embd_v * sizeof(std::uint16_t));
-                continue;
-            }
-            decode_fn(
-                ls.k_pages[slot].data() + static_cast<std::size_t>(off) * ls.k_row_bytes,
-                ls.n_embd_k_gqa, ls.k_spec, out_k);
-            if (embd_v > 0 && !ls.v_pages[slot].empty()) {
-                decode_fn(
-                    ls.v_pages[slot].data() + static_cast<std::size_t>(off) * ls.v_row_bytes,
-                    ls.n_embd_v_gqa, ls.v_spec, out_v);
-            } else if (embd_v > 0) {
-                std::memset(out_v, 0, embd_v * sizeof(std::uint16_t));
-            }
-            release_over_cap_reload_locked(ls, slot);
             continue;
         }
         // Fast lock-free path (default RAM-only M3-2)
@@ -2703,6 +2768,74 @@ void KvB3ColdPageStore::decode_rows_interleaved_f16(std::int32_t il,
     const std::size_t row_stride = static_cast<std::size_t>(ls.n_embd_k_gqa) + ls.n_embd_v_gqa;
     const bool check_spill = spill_enabled_.load(std::memory_order_acquire);
 
+    if (check_spill) {
+        // Coalesce contiguous rows belonging to the same cold page under a single lock +
+        // single disk reload + single over-cap release (avoids 64x reload storm per page).
+        std::uint32_t r = row_begin;
+        while (r < row_end) {
+            const std::int32_t cell = cold_cells[r];
+            if (cell < 0) {
+                std::memset(dst_f16_interleaved + static_cast<std::size_t>(r) * row_stride,
+                            0, row_stride * sizeof(std::uint16_t));
+                ++r;
+                continue;
+            }
+            const std::uint32_t slot = static_cast<std::uint32_t>(cell) / page_tokens_;
+            std::uint32_t r_end_page = r + 1;
+            while (r_end_page < row_end && cold_cells[r_end_page] >= 0 &&
+                   (static_cast<std::uint32_t>(cold_cells[r_end_page]) / page_tokens_) == slot) {
+                ++r_end_page;
+            }
+            if (slot >= total_pages_) {
+                for (std::uint32_t j = r; j < r_end_page; ++j) {
+                    std::memset(dst_f16_interleaved + static_cast<std::size_t>(j) * row_stride,
+                                0, row_stride * sizeof(std::uint16_t));
+                }
+                r = r_end_page;
+                continue;
+            }
+            std::lock_guard<std::mutex> lock(mu_);
+            if (!ls.valid[slot]) {
+                for (std::uint32_t j = r; j < r_end_page; ++j) {
+                    std::memset(dst_f16_interleaved + static_cast<std::size_t>(j) * row_stride,
+                                0, row_stride * sizeof(std::uint16_t));
+                }
+                r = r_end_page;
+                continue;
+            }
+            bool was_reloaded = false;
+            if (!ensure_slot_in_ram_locked(ls, slot, &was_reloaded)) {
+                // P1-3: Valid non-padding cold page failed disk reload -> latch fail-closed error.
+                decode_io_errors_.fetch_add(1u, std::memory_order_release);
+                for (std::uint32_t j = r; j < r_end_page; ++j) {
+                    std::memset(dst_f16_interleaved + static_cast<std::size_t>(j) * row_stride,
+                                0, row_stride * sizeof(std::uint16_t));
+                }
+                r = r_end_page;
+                continue;
+            }
+            for (std::uint32_t j = r; j < r_end_page; ++j) {
+                const std::uint32_t off = static_cast<std::uint32_t>(cold_cells[j]) % page_tokens_;
+                std::uint16_t * out_k = dst_f16_interleaved + static_cast<std::size_t>(j) * row_stride;
+                std::uint16_t * out_v = out_k + ls.n_embd_k_gqa;
+                kv_b3_decode_row_to_f16(
+                    ls.k_pages[slot].data() + static_cast<std::size_t>(off) * ls.k_row_bytes,
+                    ls.n_embd_k_gqa, ls.k_spec, out_k);
+                if (ls.n_embd_v_gqa > 0 && !ls.v_pages[slot].empty()) {
+                    kv_b3_decode_row_to_f16(
+                        ls.v_pages[slot].data() + static_cast<std::size_t>(off) * ls.v_row_bytes,
+                        ls.n_embd_v_gqa, ls.v_spec, out_v);
+                } else if (ls.n_embd_v_gqa > 0) {
+                    std::memset(out_v, 0, ls.n_embd_v_gqa * sizeof(std::uint16_t));
+                }
+            }
+            release_over_cap_reload_locked(ls, slot, was_reloaded);
+            r = r_end_page;
+        }
+        decoded_rows_total_.fetch_add(row_end - row_begin, std::memory_order_relaxed);
+        return;
+    }
+
     for (std::uint32_t r = row_begin; r < row_end; ++r) {
         std::uint16_t * out_k = dst_f16_interleaved + static_cast<std::size_t>(r) * row_stride;
         std::uint16_t * out_v = out_k + ls.n_embd_k_gqa;
@@ -2715,27 +2848,6 @@ void KvB3ColdPageStore::decode_rows_interleaved_f16(std::int32_t il,
         const std::uint32_t off  = static_cast<std::uint32_t>(cell) % page_tokens_;
         if (slot >= total_pages_ || !ls.valid[slot]) {
             std::memset(out_k, 0, row_stride * sizeof(std::uint16_t));
-            continue;
-        }
-        if (check_spill) {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (!ensure_slot_in_ram_locked(ls, slot)) {
-                // P1-3: Valid non-padding cold page failed disk reload -> latch fail-closed error.
-                decode_io_errors_.fetch_add(1u, std::memory_order_release);
-                std::memset(out_k, 0, row_stride * sizeof(std::uint16_t));
-                continue;
-            }
-            kv_b3_decode_row_to_f16(
-                ls.k_pages[slot].data() + static_cast<std::size_t>(off) * ls.k_row_bytes,
-                ls.n_embd_k_gqa, ls.k_spec, out_k);
-            if (ls.n_embd_v_gqa > 0 && !ls.v_pages[slot].empty()) {
-                kv_b3_decode_row_to_f16(
-                    ls.v_pages[slot].data() + static_cast<std::size_t>(off) * ls.v_row_bytes,
-                    ls.n_embd_v_gqa, ls.v_spec, out_v);
-            } else if (ls.n_embd_v_gqa > 0) {
-                std::memset(out_v, 0, ls.n_embd_v_gqa * sizeof(std::uint16_t));
-            }
-            release_over_cap_reload_locked(ls, slot);
             continue;
         }
         kv_b3_decode_row_to_f16(
@@ -2761,7 +2873,8 @@ bool KvB3ColdPageStore::decode_page_k_f32(std::int32_t il,
         return false;
     }
     auto & ls = *it->second;
-    if (!ensure_slot_in_ram_locked(ls, cold_slot)) {
+    bool was_reloaded = false;
+    if (!ensure_slot_in_ram_locked(ls, cold_slot, &was_reloaded)) {
         return false;
     }
     k_f32_out.resize(static_cast<std::size_t>(page_tokens_) * ls.n_embd_k_gqa);
@@ -2771,7 +2884,7 @@ bool KvB3ColdPageStore::decode_page_k_f32(std::int32_t il,
             ls.n_embd_k_gqa, ls.k_spec,
             k_f32_out.data() + static_cast<std::size_t>(t) * ls.n_embd_k_gqa);
     }
-    release_over_cap_reload_locked(ls, cold_slot);
+    release_over_cap_reload_locked(ls, cold_slot, was_reloaded);
     return true;
 }
 
@@ -2784,11 +2897,12 @@ bool KvB3ColdPageStore::serialize_page_blob(std::int32_t il,
         return false;
     }
     auto & ls = *it->second;
-    if (!ensure_slot_in_ram_locked(ls, cold_slot)) {
+    bool was_reloaded = false;
+    if (!ensure_slot_in_ram_locked(ls, cold_slot, &was_reloaded)) {
         return false;
     }
     const bool ok = serialize_slot_blob_impl(ls, k_bits_, v_bits_, page_tokens_, cold_slot, blob_out);
-    release_over_cap_reload_locked(ls, cold_slot);
+    release_over_cap_reload_locked(ls, cold_slot, was_reloaded);
     return ok;
 }
 

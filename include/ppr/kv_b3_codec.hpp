@@ -299,8 +299,8 @@ private:
         std::uint64_t blob_bytes = 0;
     };
 
-    bool ensure_slot_in_ram_locked(LayerStore & ls, std::uint32_t slot) const;
-    void release_over_cap_reload_locked(LayerStore & ls, std::uint32_t slot) const;
+    bool ensure_slot_in_ram_locked(LayerStore & ls, std::uint32_t slot, bool * was_reloaded_out = nullptr) const;
+    void release_over_cap_reload_locked(LayerStore & ls, std::uint32_t slot, bool was_reloaded) const;
     void evict_to_disk_down_to_locked(std::uint64_t target_cap_bytes,
                                       std::int32_t protect_il,
                                       std::uint32_t protect_slot) const;

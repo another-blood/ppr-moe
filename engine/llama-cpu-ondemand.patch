@@ -688,7 +688,7 @@ index 9cc17a8..6ee89cf 100644
      // This is automatically done when using one of the functions below to obtain the computation results
      // and is not necessary to call it explicitly in most cases
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index a5559e4..d1e161a 100644
+index a5559e4..d005116 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -6,7 +6,11 @@
@@ -2621,7 +2621,7 @@ index a5559e4..d1e161a 100644
  
      const size_t max_nodes = this->graph_max_nodes();
  
-@@ -832,43 +2475,441 @@ void llama_context::sched_reserve() {
+@@ -832,43 +2475,447 @@ void llama_context::sched_reserve() {
  
      const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
  
@@ -2865,78 +2865,6 @@ index a5559e4..d1e161a 100644
 +        }
 +        ppr_hetero_experts->finalize_allocation(ledgers);
 +
-+        // v0.6.4 P2-4 / v0.6.6 A5: Unified authoritative [ppr-numeric] report AFTER both KV offload and
-+        // HeteroExperts settle (explicitly distinguishes full attention vs KV storage dtype & auto Q8_0).
-+        {
-+            const bool kv_b2 = cparams.ppr_b2_active;
-+            const bool kv_sparse = kv_b2 && cparams.ppr_b2_sparse_enabled;
-+            const bool kv_cold = kv_b2 && (cparams.ppr_b3_cold_dtype != 0);
-+            const bool kv_full_attn = !kv_sparse;
-+            const bool kv_dtype_auto_changed = cparams.ppr_auto_q8_0_changed;
-+            auto is_unquant_kv_type = [](ggml_type t) noexcept -> bool {
-+                return t == GGML_TYPE_F16 || t == GGML_TYPE_F32 || t == GGML_TYPE_BF16;
-+            };
-+            const bool kv_quantized_storage =
-+                !is_unquant_kv_type(cparams.ppr_type_k) || !is_unquant_kv_type(cparams.ppr_type_v);
-+            const bool kv_exact = !kv_sparse && !kv_cold && !kv_quantized_storage;
-+            const bool cold_cpu = ppr_hetero_experts->cold_cpu_is_active();
-+            const bool async_h2d = ppr_hetero_experts->async_h2d_is_active();
-+            const auto preset_mode = ppr_hetero_experts->resolved_ppr_preset();
-+            const char * eff_mode = "exact";
-+            if (cold_cpu) {
-+                eff_mode = "collaborative";
-+            } else if (!kv_exact) {
-+                eff_mode = "approximate_kv";
-+            } else if (async_h2d) {
-+                eff_mode = "exact_with_async_h2d";
-+            }
-+            const char * kv_mode_str = kv_b2
-+                ? (kv_cold ? (kv_sparse ? "b2_m3_sparse" : "b2_m3_cold") : (kv_sparse ? "b2_sparse" : "b2_exact"))
-+                : (kv_quantized_storage ? (kv_dtype_auto_changed ? "dense_auto_quant" : "dense_quant") : "exact_dense");
-+            std::string overrides;
-+            if (preset_mode == ppr::PprPresetMode::exact) {
-+                if (!kv_exact) {
-+                    overrides += "kv=";
-+                    overrides += kv_mode_str;
-+                }
-+                if (cold_cpu) {
-+                    if (!overrides.empty()) overrides += ",";
-+                    overrides += "cold_cpu=active[";
-+                    overrides += ppr::config_source_name(ppr_hetero_experts->resolved_cold_cpu_source());
-+                    overrides += "]";
-+                }
-+                if (async_h2d) {
-+                    if (!overrides.empty()) overrides += ",";
-+                    overrides += "async_h2d=active[";
-+                    overrides += ppr::config_source_name(ppr_hetero_experts->resolved_async_h2d_source());
-+                    overrides += "]";
-+                }
-+            }
-+            if (!overrides.empty()) {
-+                std::fprintf(stderr,
-+                             "[ppr-numeric] effective_mode=%s preset=%s kv_mode=%s kv_exact=%d kv_full_attn=%d kv_sparse=%d "
-+                             "kv_req_dtype=%s/%s kv_eff_dtype=%s/%s kv_dtype_auto_changed=%d "
-+                             "cold_cpu=%d async_h2d=%d overridden_by=%s\n",
-+                             eff_mode, ppr::ppr_preset_mode_name(preset_mode), kv_mode_str,
-+                             kv_exact ? 1 : 0, kv_full_attn ? 1 : 0, kv_sparse ? 1 : 0,
-+                             ggml_type_name(cparams.ppr_req_type_k), ggml_type_name(cparams.ppr_req_type_v),
-+                             ggml_type_name(cparams.ppr_type_k), ggml_type_name(cparams.ppr_type_v),
-+                             kv_dtype_auto_changed ? 1 : 0,
-+                             cold_cpu ? 1 : 0, async_h2d ? 1 : 0, overrides.c_str());
-+            } else {
-+                std::fprintf(stderr,
-+                             "[ppr-numeric] effective_mode=%s preset=%s kv_mode=%s kv_exact=%d kv_full_attn=%d kv_sparse=%d "
-+                             "kv_req_dtype=%s/%s kv_eff_dtype=%s/%s kv_dtype_auto_changed=%d "
-+                             "cold_cpu=%d async_h2d=%d\n",
-+                             eff_mode, ppr::ppr_preset_mode_name(preset_mode), kv_mode_str,
-+                             kv_exact ? 1 : 0, kv_full_attn ? 1 : 0, kv_sparse ? 1 : 0,
-+                             ggml_type_name(cparams.ppr_req_type_k), ggml_type_name(cparams.ppr_req_type_v),
-+                             ggml_type_name(cparams.ppr_type_k), ggml_type_name(cparams.ppr_type_v),
-+                             kv_dtype_auto_changed ? 1 : 0,
-+                             cold_cpu ? 1 : 0, async_h2d ? 1 : 0);
-+            }
-+        }
-+
 +        // v0.6.4 Step 4 (D2) + P2-5: Post-load two-phase MTP recommend-only advisory (never auto-forces MTP).
 +        // Reuses side-effect-free B2/M3 compatibility check AND checks actual target-device VRAM margin.
 +        if (model.hparams.n_layer_nextn > 0 && cparams.ppr_spec_draft_vram_device != -2 &&
@@ -3011,6 +2939,84 @@ index a5559e4..d1e161a 100644
 +                cparams.n_seq_max,
 +                vres * 100.0,
 +                advice_note);
++        }
++    }
++
++    // v0.6.4 P2-4 / v0.6.6 A5: Unified authoritative [ppr-numeric] report AFTER both KV offload and
++    // HeteroExperts settle — runs for ALL real target contexts (GPU MoE, -ngl 0 CPU fallback, dense models).
++    if (!model.hparams.vocab_only && !model.no_alloc() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.ctx_other) {
++        const bool kv_b2 = cparams.ppr_b2_active;
++        const bool kv_sparse = kv_b2 && cparams.ppr_b2_sparse_enabled;
++        const bool kv_cold = kv_b2 && (cparams.ppr_b3_cold_dtype != 0);
++        const bool kv_full_attn = !kv_sparse;
++        const bool kv_dtype_auto_changed = cparams.ppr_auto_q8_0_changed;
++        auto is_unquant_kv_type = [](ggml_type t) noexcept -> bool {
++            return t == GGML_TYPE_F16 || t == GGML_TYPE_F32 || t == GGML_TYPE_BF16;
++        };
++        const bool kv_quantized_storage =
++            !is_unquant_kv_type(cparams.ppr_type_k) || !is_unquant_kv_type(cparams.ppr_type_v);
++        const bool kv_exact = !kv_sparse && !kv_cold && !kv_quantized_storage;
++        const bool cold_cpu = ppr_hetero_experts ? ppr_hetero_experts->cold_cpu_is_active() : false;
++        const bool async_h2d = ppr_hetero_experts ? ppr_hetero_experts->async_h2d_is_active() : false;
++        const auto preset_mode = ppr_hetero_experts
++            ? ppr_hetero_experts->resolved_ppr_preset()
++            : (g_ppr_thread_resolved_rt
++                   ? g_ppr_thread_resolved_rt->ppr_preset
++                   : ppr::resolve_runtime_config(ppr::RuntimeOptions{}, /*resolve_io_backend=*/false).ppr_preset);
++        const char * eff_mode = "exact";
++        if (cold_cpu) {
++            eff_mode = "collaborative";
++        } else if (!kv_exact) {
++            eff_mode = "approximate_kv";
++        } else if (async_h2d) {
++            eff_mode = "exact_with_async_h2d";
++        }
++        const char * kv_mode_str = kv_b2
++            ? (kv_cold
++                   ? (kv_sparse ? "b2_m3_sparse" : "b2_m3_cold")
++                   : (kv_sparse ? "b2_sparse" : (kv_quantized_storage ? "b2_quant" : "b2_exact")))
++            : (kv_quantized_storage ? (kv_dtype_auto_changed ? "dense_auto_quant" : "dense_quant") : "exact_dense");
++        std::string overrides;
++        if (preset_mode == ppr::PprPresetMode::exact) {
++            if (!kv_exact) {
++                overrides += "kv=";
++                overrides += kv_mode_str;
++            }
++            if (cold_cpu && ppr_hetero_experts) {
++                if (!overrides.empty()) overrides += ",";
++                overrides += "cold_cpu=active[";
++                overrides += ppr::config_source_name(ppr_hetero_experts->resolved_cold_cpu_source());
++                overrides += "]";
++            }
++            if (async_h2d && ppr_hetero_experts) {
++                if (!overrides.empty()) overrides += ",";
++                overrides += "async_h2d=active[";
++                overrides += ppr::config_source_name(ppr_hetero_experts->resolved_async_h2d_source());
++                overrides += "]";
++            }
++        }
++        if (!overrides.empty()) {
++            std::fprintf(stderr,
++                         "[ppr-numeric] effective_mode=%s preset=%s kv_mode=%s kv_exact=%d kv_full_attn=%d kv_sparse=%d "
++                         "kv_req_dtype=%s/%s kv_eff_dtype=%s/%s kv_dtype_auto_changed=%d "
++                         "cold_cpu=%d async_h2d=%d overridden_by=%s\n",
++                         eff_mode, ppr::ppr_preset_mode_name(preset_mode), kv_mode_str,
++                         kv_exact ? 1 : 0, kv_full_attn ? 1 : 0, kv_sparse ? 1 : 0,
++                         ggml_type_name(cparams.ppr_req_type_k), ggml_type_name(cparams.ppr_req_type_v),
++                         ggml_type_name(cparams.ppr_type_k), ggml_type_name(cparams.ppr_type_v),
++                         kv_dtype_auto_changed ? 1 : 0,
++                         cold_cpu ? 1 : 0, async_h2d ? 1 : 0, overrides.c_str());
++        } else {
++            std::fprintf(stderr,
++                         "[ppr-numeric] effective_mode=%s preset=%s kv_mode=%s kv_exact=%d kv_full_attn=%d kv_sparse=%d "
++                         "kv_req_dtype=%s/%s kv_eff_dtype=%s/%s kv_dtype_auto_changed=%d "
++                         "cold_cpu=%d async_h2d=%d\n",
++                         eff_mode, ppr::ppr_preset_mode_name(preset_mode), kv_mode_str,
++                         kv_exact ? 1 : 0, kv_full_attn ? 1 : 0, kv_sparse ? 1 : 0,
++                         ggml_type_name(cparams.ppr_req_type_k), ggml_type_name(cparams.ppr_req_type_v),
++                         ggml_type_name(cparams.ppr_type_k), ggml_type_name(cparams.ppr_type_v),
++                         kv_dtype_auto_changed ? 1 : 0,
++                         cold_cpu ? 1 : 0, async_h2d ? 1 : 0);
 +        }
 +    }
 +
@@ -3096,7 +3102,7 @@ index a5559e4..d1e161a 100644
          }
  
          n_splits_tg        = ggml_backend_sched_get_n_splits(sched.get());
-@@ -1388,6 +3429,10 @@ void llama_context::detach_threadpool() {
+@@ -1388,6 +3435,10 @@ void llama_context::detach_threadpool() {
  void llama_context::set_n_threads(int32_t n_threads, int32_t n_threads_batch) {
      LLAMA_LOG_DEBUG("%s: n_threads = %d, n_threads_batch = %d\n", __func__, n_threads, n_threads_batch);
  
@@ -3107,7 +3113,7 @@ index a5559e4..d1e161a 100644
      cparams.n_threads       = n_threads;
      cparams.n_threads_batch = n_threads_batch;
  }
-@@ -1403,7 +3448,15 @@ void llama_context::set_abort_callback(bool (*abort_callback)(void * data), void
+@@ -1403,7 +3454,15 @@ void llama_context::set_abort_callback(bool (*abort_callback)(void * data), void
          if (reg) {
              auto * set_abort_callback_fn = (ggml_backend_set_abort_callback_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_abort_callback");
              if (set_abort_callback_fn) {
@@ -3124,7 +3130,7 @@ index a5559e4..d1e161a 100644
              }
          }
      }
-@@ -1828,6 +3881,30 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -1828,6 +3887,30 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          return nullptr;
      }
  
@@ -3155,7 +3161,7 @@ index a5559e4..d1e161a 100644
      auto * res = get_gf_res_prev();
      auto * gf  = res->get_gf();
  
-@@ -1867,6 +3944,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -1867,6 +3950,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
              return nullptr;
          }
  
@@ -3166,7 +3172,7 @@ index a5559e4..d1e161a 100644
          gf_res_prev_active = res;
      }
  
-@@ -1880,12 +3961,65 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -1880,12 +3967,65 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
      }
  
@@ -3232,7 +3238,7 @@ index a5559e4..d1e161a 100644
  
      // PPR: export the real router tensors of the traced layer (CPU read-back)
      if (ppr_trace_active()) {
-@@ -1903,6 +4037,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -1903,6 +4043,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
  }
  
  int llama_context::encode(const llama_batch_ext & batch_inp) {
@@ -3245,7 +3251,7 @@ index a5559e4..d1e161a 100644
      if (batch_inp.tokens.empty()) {
          LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
          return -1;
-@@ -2165,6 +4305,41 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
+@@ -2165,6 +4311,41 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
  }
  
  int llama_context::decode(const llama_batch_ext & batch_inp) {
@@ -3287,7 +3293,7 @@ index a5559e4..d1e161a 100644
      if (!memory) {
          LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
          return encode(batch_inp);
-@@ -2298,10 +4473,68 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2298,10 +4479,68 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      // handle any pending shifts/copies
      memory_update(false);
  
@@ -3357,7 +3363,7 @@ index a5559e4..d1e161a 100644
          if (!mctx) {
              return -2;
          }
-@@ -2318,6 +4551,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2318,6 +4557,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                  }
              case LLAMA_MEMORY_STATUS_FAILED_PREPARE:
                  {
@@ -3372,7 +3378,7 @@ index a5559e4..d1e161a 100644
                      if (!did_optimize) {
                          did_optimize = true;
  
-@@ -2412,9 +4653,164 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2412,9 +4659,164 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
  
          ggml_status status;
  
@@ -3537,7 +3543,7 @@ index a5559e4..d1e161a 100644
              // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
              llama_pos pos_min[LLAMA_MAX_SEQ];
              for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
-@@ -2582,6 +4978,42 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2582,6 +4984,42 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          n_tokens_prev  += ubatch.n_tokens;
      } while (mctx->next());
  
@@ -3580,7 +3586,7 @@ index a5559e4..d1e161a 100644
      if (layer_inp_dev && ev_layer_inp_written) {
          ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
      }
-@@ -2960,6 +5392,11 @@ uint32_t llama_context::graph_max_nodes() const {
+@@ -2960,6 +5398,11 @@ uint32_t llama_context::graph_max_nodes() const {
      if (cparams.moe_cache_size > 0) {
          res += 32u*model.hparams.n_layer_all;
      }
@@ -3592,7 +3598,7 @@ index a5559e4..d1e161a 100644
  
      // a quantized KV cache may rotate Q and K (K cache) and V and the attention output (V cache) of each layer,
      // 3 nodes per rotation plus the rotation matrices, which the per-tensor estimate above does not cover for
-@@ -2967,6 +5404,10 @@ uint32_t llama_context::graph_max_nodes() const {
+@@ -2967,6 +5410,10 @@ uint32_t llama_context::graph_max_nodes() const {
      if (cparams.kv_quantized) {
          res += 16u*model.hparams.n_layer_all;
      }
@@ -3603,7 +3609,7 @@ index a5559e4..d1e161a 100644
  
      // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
      for (const auto & [seq_id, sampler] : sampling.samplers) {
-@@ -3050,6 +5491,13 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -3050,6 +5497,13 @@ ggml_cgraph * llama_context::graph_reserve(
      LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
      GGML_ASSERT(n_outputs >= 1);
  
@@ -3617,7 +3623,7 @@ index a5559e4..d1e161a 100644
      if (n_tokens % n_seqs != 0) {
          n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs
          LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
-@@ -3104,7 +5552,21 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -3104,7 +5558,21 @@ ggml_cgraph * llama_context::graph_reserve(
      // initialize scheduler with the specified graph
      if (split_only) {
          if (sizes) {
@@ -3640,7 +3646,7 @@ index a5559e4..d1e161a 100644
          } else {
              ggml_backend_sched_split_graph(sched.get(), gf);
          }
-@@ -3114,6 +5576,10 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -3114,6 +5582,10 @@ ggml_cgraph * llama_context::graph_reserve(
          return nullptr;
      }
  
@@ -3651,7 +3657,7 @@ index a5559e4..d1e161a 100644
      return gf;
  }
  
-@@ -3122,6 +5588,35 @@ llm_graph_params llama_context::graph_params(
+@@ -3122,6 +5594,35 @@ llm_graph_params llama_context::graph_params(
                        const llama_ubatch & ubatch,
              const llama_memory_context_i * mctx,
                            llm_graph_type   gtype) const {
@@ -3687,7 +3693,7 @@ index a5559e4..d1e161a 100644
      return {
          /*.model       =*/ &model,
          /*.cparams     =*/ cparams,
-@@ -3134,6 +5629,16 @@ llm_graph_params llama_context::graph_params(
+@@ -3134,6 +5635,16 @@ llm_graph_params llama_context::graph_params(
          /*.mctx        =*/ mctx,
          /*.cross       =*/ &cross,
          /*.moe_cache   =*/ moe_cache.get(),
@@ -3704,7 +3710,7 @@ index a5559e4..d1e161a 100644
          /*.layer_inp_dev =*/ layer_inp_dev,
          /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
          /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
-@@ -3168,6 +5673,17 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph
+@@ -3168,6 +5679,17 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph
  ggml_status llama_context::graph_compute(
              ggml_cgraph * gf,
                     bool   batched) {
@@ -3722,7 +3728,7 @@ index a5559e4..d1e161a 100644
      int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
      ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
  
-@@ -3195,7 +5711,72 @@ ggml_status llama_context::graph_compute(
+@@ -3195,7 +5717,72 @@ ggml_status llama_context::graph_compute(
          ggml_backend_sched_set_eval_callback(sched.get(), ppr_trace_eval_callback, nullptr);
      }
  
@@ -3796,7 +3802,7 @@ index a5559e4..d1e161a 100644
      if (status != GGML_STATUS_SUCCESS) {
          LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
      }
-@@ -3213,10 +5794,16 @@ ggml_status llama_context::graph_compute(
+@@ -3213,10 +5800,16 @@ ggml_status llama_context::graph_compute(
  bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
      auto * lctx = static_cast<llama_context *>(user_data);
  
@@ -3814,7 +3820,7 @@ index a5559e4..d1e161a 100644
  
      auto & st = lctx->copy_experts;
  
-@@ -3351,6 +5938,10 @@ public:
+@@ -3351,6 +5944,10 @@ public:
          return size_written;
      }
  
@@ -3825,7 +3831,7 @@ index a5559e4..d1e161a 100644
  private:
      const bool skip_tensors;
  
-@@ -4089,27 +6680,102 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
+@@ -4089,24 +6686,99 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
      return file.tell();
  }
  
@@ -3834,17 +3840,6 @@ index a5559e4..d1e161a 100644
 -
 -    file.write_u32(LLAMA_STATE_SEQ_MAGIC);
 -    file.write_u32(LLAMA_STATE_SEQ_VERSION);
--
--    // save the prompt
--    file.write_u32((uint32_t) n_token_count);
--    file.write_raw(tokens, sizeof(llama_token) * n_token_count);
--
--    // save the context state using stream saving
--    llama_io_write_file io(&file);
--    state_seq_write_data(io, seq_id, 0);
--
--    const size_t res = file.tell();
--    GGML_ASSERT(res == sizeof(uint32_t) * 3 + sizeof(llama_token) * n_token_count + io.n_bytes());
 +size_t llama_context::state_seq_load_snapshot(
 +        llama_seq_id seq_id,
 +        const uint8_t * data,
@@ -3886,7 +3881,9 @@ index a5559e4..d1e161a 100644
 +    pos += tok_bytes;
 +    *n_token_count_out = n_token_count;
  
--    return res;
+-    // save the prompt
+-    file.write_u32((uint32_t) n_token_count);
+-    file.write_raw(tokens, sizeof(llama_token) * n_token_count);
 +    try {
 +        llama_io_read_host io(data + pos, size - pos);
 +        const size_t nread = state_seq_read_data(io, seq_id, 0);
@@ -3899,9 +3896,11 @@ index a5559e4..d1e161a 100644
 +        LLAMA_LOG_ERROR("%s: exception restoring sequence state from snapshot: %s\n", __func__, err.what());
 +        return 0;
 +    }
- }
++}
  
--size_t llama_context::state_write_data(llama_io_write_i & io) {
+-    // save the context state using stream saving
+-    llama_io_write_file io(&file);
+-    state_seq_write_data(io, seq_id, 0);
 +size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * filepath, const llama_token * tokens, size_t n_token_count) {
 +    // PPR Granularity A: atomic large-buffer coalesced write (eliminates non-atomic truncation,
 +    // tiny per-tensor fwrite syscalls, and OS page-cache pollution while preserving exact file format).
@@ -3917,7 +3916,9 @@ index a5559e4..d1e161a 100644
 +            throw std::runtime_error("state_seq_save_file: incomplete state_seq_write_data");
 +        }
 +    }
-+
+ 
+-    const size_t res = file.tell();
+-    GGML_ASSERT(res == sizeof(uint32_t) * 3 + sizeof(llama_token) * n_token_count + io.n_bytes());
 +    const uint32_t header[3] = {
 +        LLAMA_STATE_SEQ_MAGIC,
 +        LLAMA_STATE_SEQ_VERSION,
@@ -3931,7 +3932,8 @@ index a5559e4..d1e161a 100644
 +    if (!state_buf.empty()) {
 +        spans.push_back(ppr::WriteSpan{ state_buf.data(), state_buf.size() });
 +    }
-+
+ 
+-    return res;
 +    size_t written = 0;
 +    std::string err;
 +    if (!ppr::atomic_write_file_coalesced(filepath, spans, &written, nullptr, &err)) {
@@ -3940,13 +3942,10 @@ index a5559e4..d1e161a 100644
 +    const size_t expected = sizeof(header) + sizeof(llama_token) * n_token_count + state_buf.size();
 +    GGML_ASSERT(written == expected);
 +    return written;
-+}
-+
-+size_t llama_context::state_write_data(llama_io_write_i & io) {
-     LLAMA_LOG_DEBUG("%s: writing state\n", __func__);
+ }
  
-     // write model info
-@@ -4505,12 +7171,28 @@ llama_context_params llama_context_default_params() {
+ size_t llama_context::state_write_data(llama_io_write_i & io) {
+@@ -4505,12 +7177,28 @@ llama_context_params llama_context_default_params() {
          /*.moe_cache_cpu_share         =*/ 0.0f,
          /*.abort_callback              =*/ nullptr,
          /*.abort_callback_data         =*/ nullptr,
@@ -3975,7 +3974,7 @@ index a5559e4..d1e161a 100644
          /*.sampler                     =*/ nullptr,
          /*.n_sampler                   =*/ 0,
          /*.ctx_other                   =*/ nullptr,
-@@ -4909,6 +7591,794 @@ struct ggml_cgraph * llama_graph_reserve(
+@@ -4909,6 +7597,794 @@ struct ggml_cgraph * llama_graph_reserve(
      return ctx->graph_reserve(n_tokens, n_seqs, n_outputs, mctx.get());
  }
  
@@ -4770,7 +4769,7 @@ index a5559e4..d1e161a 100644
  // llama adapter API
  
  int32_t llama_set_adapters_lora(
-@@ -4920,6 +8390,9 @@ int32_t llama_set_adapters_lora(
+@@ -4920,6 +8396,9 @@ int32_t llama_set_adapters_lora(
          GGML_ASSERT(n_adapters == 0 && "invalid llama_set_adapters_lora call");
      }
  

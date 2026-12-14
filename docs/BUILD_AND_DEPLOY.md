@@ -151,7 +151,7 @@ LD_LIBRARY_PATH=./bin PPR_EXPERTS=1 PPR_AUTO_OPT=on \
   --host 127.0.0.1 --port 8080
 ```
 
-- Adreno Vulkan 自动启用 `safe_ubatch = 8` 与 `-fa auto` F16 FlashAttention 护栏，并将 `auto` 分级 KV 摘要设为 `f16`、禁用 `auto q8_0`；启动时会按最终设备放置扫描全模型张量（含非专家 Attention/Output/Embedding 与 MoE 专家权重），对落于 Adreno Vulkan 的 `Q8_0 / Q2_K / Q3_K / Q5_K / IQ4_XS` 显式汇总受影响类型与张量数告警并建议改用 `-ngl 0` ARM64 CPU（`-ngl 0` 零误报）。
+- Adreno Vulkan 自动启用 `safe_ubatch = 8` 与 `-fa auto` F16 FlashAttention 护栏，并将 `auto` 分级 KV 摘要设为 `f16`、禁用 `auto q8_0`；启动时会按最终设备放置扫描全模型张量（含非专家 Attention/Output/Embedding 与 MoE 专家权重），对落于 Adreno Vulkan 的 `Q8_0 / Q2_K / Q3_K / Q5_K / IQ4_XS / IQ2_* / IQ3_* / TQ2_0 / MXFP4` 显式汇总受影响类型与张量数告警并建议改用 `-ngl 0` ARM64 CPU（`-ngl 0` 零误报）。
 - **Android 动态库部署提醒**：请将同一次构建产出的整个 `build/android-*/ondemand/cmake/bin/lib*.so` 一并推送至设备 `./bin/` 目录（`llama-server` 至少需要 `libllama.so`、`libggml*.so`、`libllama-server-impl.so`、`libllama-common.so`、`libmtmd.so`；`llama-cli` 另需 `libllama-cli-impl.so`），先运行 `LD_LIBRARY_PATH=./bin ./bin/llama-server --help` 确认链接完整后再加载模型。
 
 ### 3.6 OpenAI 兼容接口调用验证
@@ -190,7 +190,7 @@ PPR_EXPERTS=1 PPR_AUTO_OPT=on PPR_PRESET=balanced \
 ## 5. 常用开关、配置文件键与环境变量速查
 
 > **参数入口区分**：
-> - **`llama-server` 专用命令行参数**：`--ppr-preset`、`--config`、`--config-dir`、`--slot-sched-expert-aware`、`--pinned-sync`；
+> - **`llama-server` 专用命令行参数**：`--ppr-preset`、`--config`、`--config-dir`、`--spec-auto`、`--slot-sched-expert-aware`、`--pinned-sync`；
 > - **`llama-cli` 与 `llama-server` 通用环境变量**：下表全部 `PPR_*` 环境变量（含 `PPR_PRESET`、`PPR_KV_OFFLOAD_MODE`、`PPR_KV_ELASTIC_BORROW`）；
 > - **配置文件键（`--config` / `--config-dir`）**：如 `kv-offload-mode`、`kv-elastic-borrow` 仅用于配置文件，**不能**直接作为 `llama-server` / `llama-cli` 的命令行参数传入。
 
@@ -199,15 +199,15 @@ PPR_EXPERTS=1 PPR_AUTO_OPT=on PPR_PRESET=balanced \
 | `PPR_EXPERTS` | — | `0 \| 1` | `0` | 在 `llama-cli` / `llama-server` 中开启 PPR 按需专家引擎 |
 | `PPR_PRESET`（`llama-server` 可用 `--ppr-preset`） | `ppr-preset` | `exact \| balanced \| throughput` | 未激活 | 一键场景预设（`llama-cli` 用环境变量 `PPR_PRESET`，`llama-server` 可用 `--ppr-preset`） |
 | `PPR_AUTO_OPT` | `auto-opt` | `on \| off` | `off`（推荐 `on`） | 按探测到的硬件内存域（Type A/B/C/CPU）自动应用推荐异构策略 |
-| `PPR_DESKTOP_VRAM_GUARD` / `PPR_DESKTOP_VRAM_MAX_PCT` | `desktop-vram-guard` / `desktop-vram-max-pct` | `auto\|on\|off` / `50.0..99.5` | `auto` / 未设 | 桌面合成器显存安全护栏与可选百分比硬红线（贯穿 pre-KV 与 post-KV） |
+| `PPR_DESKTOP_VRAM_GUARD` / `PPR_DESKTOP_VRAM_MAX_PCT` | `desktop-vram-guard` / —（`MAX_PCT` 仅环境变量） | `auto\|on\|off` / `50.0..99.5` | `auto` / 未设 | 桌面合成器显存安全护栏与可选百分比硬红线（贯穿 pre-KV 与 post-KV） |
 | `PPR_KV_OFFLOAD_MODE` | `kv-offload-mode` | `tier_a \| b1_hybrid \| b2_paged \| auto` | `tier_a`（`balanced` 下 `auto`） | 分级 KV 卸载模式；`auto` 依预算自动选择 `L0` / `auto q8_0` / `L2 M3-1` / `L3–L4 M3-2` / `B1`（`q3_ppr`/`q2_ppr` 要求每层 K 及非空 V 行宽 32 对齐） |
 | `PPR_KV_ELASTIC_BORROW` | `kv-elastic-borrow` | `off \| auto \| on` | `off`（`balanced` 下 `auto`） | 弹性 `-c` KV 尾段原地借用（支持独显分页 MoE 与低内存分页 Type B UMA） |
 | `PPR_KV_DISK_DIR` / `PPR_KV_DISK_BUDGET` / `PPR_KV_RAM_BUDGET` | `kv-disk-dir` / `kv-disk-budget` / `kv-ram-budget` | 路径 / `>= 16M` / 正字节值（如 `512M`） | 空 / `4G` / 未设 | 启用 `KvSpillArena` 磁盘换页；M3-2 活跃冷页换页须**同时设置**非空目录、正数 `PPR_KV_RAM_BUDGET` 与 `>= 16M` 磁盘预算（可在日志核对 `ppr_b3_codec: enabled KvSpillArena`） |
-| `PPR_SPEC_AUTO` | `spec-auto` | `auto \| off` | `off`（`balanced` 下 `auto`） | 自动投机选型/串联（`ngram-mod` / `draft-mtp` / `draft-simple`）与两阶段 KV 退让 |
-| `PPR_SPEC_ADAPTIVE_D` / `PPR_SPEC_SLEEP_MODE` | `spec-adaptive-d` / `spec-sleep-mode` | `auto \| on \| off` | `auto` | MoE 分页自适应投机步长 `D` 与逐 slot `D=0` 休眠/唤醒控制 |
+| `PPR_SPEC_AUTO` | `spec-auto`（`llama-server` CLI：`--spec-auto`） | `auto \| off` | `off`（`balanced` 下 `auto`） | 自动投机选型/串联（`ngram-mod` / `draft-mtp` / `draft-simple`）与两阶段 KV 退让 |
+| `PPR_SPEC_ADAPTIVE_D` / `PPR_SPEC_SLEEP_MODE` | `spec-adaptive-d` / —（`SLEEP_MODE` 仅环境变量） | `auto \| on \| off` | `auto` | MoE 分页自适应投机步长 `D` 与逐 slot `D=0` 休眠/唤醒控制 |
 | `PPR_HETERO_COLD_CPU` | `hetero-cold-cpu` | `auto \| on \| off` | `auto`（`auto-opt off` 时 `off`） | Type C 独显小批量冷专家 CPU 协作（设 `off` 仅关 Cold-CPU 协作；整体无损精确请用 `PPR_PRESET=exact` / `--ppr-preset exact` 并核对 `[ppr-numeric]`） |
-| `PPR_HS_WARMER` / `PPR_PINNED_HS_CAP_MIB` | `hs-warmer` / `pinned-hs-cap-mib` | `auto\|on\|off\|sync` / `auto\|0\|<MiB>` | `auto`（`auto-opt off` 时关） | 后台顺序 Host HS 预热器与 HIP/CUDA 锁页直连 DMA 上限 |
-| `PPR_HOTSPOT_PROFILE` | `hotspot-profile` | 文件路径 | 空（关闭） | 可选 `PPRHOT01` 热点专家 ID 持久化热启（仅存 ID/权重分布，无明文与权重） |
+| `PPR_HS_WARMER` / `PPR_PINNED_HS_CAP_MIB` | —（仅环境变量） | `auto\|on\|off\|sync` / `auto\|0\|<MiB>` | `auto`（`auto-opt off` 时关） | 后台顺序 Host HS 预热器与 HIP/CUDA 锁页直连 DMA 上限 |
+| `PPR_HOTSPOT_PROFILE` | —（仅环境变量） | 文件路径 | 空（关闭） | 可选 `PPRHOT01` 热点专家 ID 持久化热启（仅存 ID/权重分布，无明文与权重） |
 | `PPR_ASYNC_OVERLAP` / `PPR_ASYNC_H2D` | `async-overlap` / `async-h2d` | `auto \| on \| off` | `auto` | Level-B 零预测异步重叠（仅编译 `ggml-ext` 生效；Vulkan `auto` 仅在 Disk-Bound 启用） |
 | `PPR_HIP_PINNED_SYNC` / `PPR_CUDA_PINNED_SYNC` | `pinned-sync`（`llama-server` 可用 `--pinned-sync`） | `0 \| 1` | `0`（`throughput` 下 `1`） | 可选 `ABI 3` 单核页锁定同步（减少同步等待开销） |
 | `PPR_SLOT_SCHED_EXPERT_AWARE` | `slot-sched-expert-aware`（`llama-server` 可用 `--slot-sched-expert-aware`） | `off \| auto \| on` | `off`（`balanced` 下 `auto`） | `llama-server` 多并发专家感知三级公平微批调度 |

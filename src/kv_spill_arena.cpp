@@ -1139,12 +1139,14 @@ void KvSpillArena::stop_and_join() noexcept {
     }
 }
 
-void KvSpillArena::release_extents_if_idle_locked(Entry & e) {
+void KvSpillArena::release_extents_if_idle_locked(Entry & e, bool allow_clear_disk_full) {
     if (!e.extents.empty() && e.in_flight_refs == 0) {
         allocator_->release(e.extents);
         e.extents.clear();
         e.deferred_free_extents = false;
-        pinned_disk_full_ = false;
+        if (allow_clear_disk_full) {
+            pinned_disk_full_ = false;
+        }
     } else if (!e.extents.empty()) {
         e.deferred_free_extents = true;
     }
@@ -1696,15 +1698,17 @@ bool KvSpillArena::unpin_and_erase(std::uint64_t entry_id) {
     }
     Entry & e = *it->second;
     const bool in_flight = (e.state == KvEntryState::in_flight);
+    const bool freed_disk_slots = (!e.extents.empty() && e.in_flight_refs == 0);
     remove_entry_locked(e, /*free_disk_now=*/true);
     if (!in_flight && e.in_flight_refs == 0) {
         entries_.erase(it);
     }
-    // A3: If disk slots were freed and no stalled entries remain queued, clear write_fault_halted_
-    // so recovery after space reclamation can proceed on the next write.
-    if (staged_queue_.empty() && write_fault_halted_) {
+    // A3: Only clear write_fault_halted_ when actual committed disk extents were reclaimed.
+    // Erasing a failed staged entry (0 disk extents) must NOT defeat the write-fault halt latch.
+    if (freed_disk_slots && (write_fault_halted_ || pinned_disk_full_)) {
         write_fault_halted_ = false;
         stats_.write_fault_halted = false;
+        pinned_disk_full_ = false;
         consecutive_write_failures_ = 0;
         next_write_retry_at_ = {};
     }
@@ -1720,6 +1724,17 @@ void KvSpillArena::flush_sync() {
     }
     std::unique_lock<std::mutex> lk(mu_);
     if (stop_ || stopped_) {
+        return;
+    }
+    // A3: If the writer is already idle with an empty staged queue (e.g. after an ephemeral-only
+    // write fault whose failed entries were dropped), an explicit flush_sync() acts as a clean
+    // fault-reset probe so subsequent pinned_live submits are not permanently locked out.
+    if (staged_queue_.empty() && !writer_busy_ && (write_fault_halted_ || pinned_disk_full_)) {
+        write_fault_halted_ = false;
+        stats_.write_fault_halted = false;
+        pinned_disk_full_ = false;
+        consecutive_write_failures_ = 0;
+        next_write_retry_at_ = {};
         return;
     }
     flush_requested_ = true;
@@ -2102,8 +2117,8 @@ void KvSpillArena::writer_loop() {
                     e.in_lru = true;
                     ++stats_.entries_written;
                 } else if (!batch_ok && e.state == KvEntryState::in_flight) {
-                    // I/O failure rollback: release physical extents
-                    release_extents_if_idle_locked(e);
+                    // I/O failure rollback: release physical extents without clearing pinned_disk_full_!
+                    release_extents_if_idle_locked(e, /*allow_clear_disk_full=*/false);
                     if (e.eviction_class == EvictionClass::pinned_live) {
                         // Roll back pinned_live to staged so sole Host RAM copy is NEVER lost!
                         e.state = KvEntryState::staged;
@@ -2118,7 +2133,7 @@ void KvSpillArena::writer_loop() {
                 } else {
                     // Entry was invalidated concurrently while in_flight
                     e.ram_payload.reset();
-                    release_extents_if_idle_locked(e);
+                    release_extents_if_idle_locked(e, /*allow_clear_disk_full=*/batch_ok);
                     if (e.in_flight_refs == 0) {
                         entries_.erase(it);
                     }
