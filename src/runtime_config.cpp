@@ -8,9 +8,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <utility>
+
+#ifdef __APPLE__
+#include <crt_externs.h>
+#elif !defined(_WIN32)
+#include <unistd.h>
+extern char ** environ;
+#endif
 
 namespace ppr {
 namespace {
@@ -182,15 +190,6 @@ const char * prefill_cs_retain_name(PrefillCsRetain retain) noexcept {
     return "all";
 }
 
-const char * linear_predictor_gate_name(LinearPredictorGateMode mode) noexcept {
-    switch (mode) {
-        case LinearPredictorGateMode::auto_gate: return "auto";
-        case LinearPredictorGateMode::always_on: return "on";
-        case LinearPredictorGateMode::always_off: return "off";
-    }
-    return "auto";
-}
-
 const char * auto_opt_mode_name(AutoOptMode mode) noexcept {
     switch (mode) {
         case AutoOptMode::off: return "off";
@@ -257,6 +256,215 @@ const char * hetero_hs_tiering_mode_name(HeteroHsTieringMode mode) noexcept {
     return "off";
 }
 
+const char * kv_offload_mode_name(KvOffloadMode mode) noexcept {
+    switch (mode) {
+        case KvOffloadMode::off: return "off";
+        case KvOffloadMode::tier_a: return "tier_a";
+        case KvOffloadMode::b1_hybrid: return "b1_hybrid";
+        case KvOffloadMode::b2_paged: return "b2_paged";
+        case KvOffloadMode::auto_select: return "auto";
+    }
+    return "tier_a";
+}
+
+const char * kv_b2_exec_mode_name(KvB2ExecMode mode) noexcept {
+    switch (mode) {
+        case KvB2ExecMode::auto_select: return "auto";
+        case KvB2ExecMode::ext_rows: return "ext_rows";
+        case KvB2ExecMode::scratch_gather: return "scratch_gather";
+    }
+    return "auto";
+}
+
+const char * kv_b3_cold_dtype_name(KvB3ColdDtype dtype) noexcept {
+    switch (dtype) {
+        case KvB3ColdDtype::off: return "off";
+        case KvB3ColdDtype::q4_0: return "q4_0";
+        case KvB3ColdDtype::q3_ppr: return "q3_ppr";
+        case KvB3ColdDtype::q2_ppr: return "q2_ppr";
+        case KvB3ColdDtype::q3_k: return "q3_k";
+    }
+    return "off";
+}
+
+const char * kv_b3_summary_dtype_name(KvB3SummaryDtype dtype) noexcept {
+    switch (dtype) {
+        case KvB3SummaryDtype::f16: return "f16";
+        case KvB3SummaryDtype::q8_0: return "q8_0";
+    }
+    return "f16";
+}
+
+const char * async_overlap_mode_name(AsyncOverlapMode mode) noexcept {
+    switch (mode) {
+        case AsyncOverlapMode::auto_select: return "auto";
+        case AsyncOverlapMode::on: return "on";
+        case AsyncOverlapMode::off: return "off";
+    }
+    return "auto";
+}
+
+const char * ppr_preset_mode_name(PprPresetMode mode) noexcept {
+    switch (mode) {
+        case PprPresetMode::none:       return "none";
+        case PprPresetMode::exact:      return "exact";
+        case PprPresetMode::balanced:   return "balanced";
+        case PprPresetMode::throughput: return "throughput";
+    }
+    return "none";
+}
+
+namespace {
+
+bool starts_with(std::string_view text, std::string_view prefix) noexcept {
+    return text.size() >= prefix.size() && text.substr(0, prefix.size()) == prefix;
+}
+
+std::string format_retired_ss_error(const char * kind, std::string_view name) {
+    return std::string("retired ") + kind + " '" + std::string(name) +
+           "': the linear SS -> HS predictor and router signal capture stack was retired in PPR v0.6.4; "
+           "migrate to PPRHOT01 (hotspot profile), PPR_HS_WARMER, and PPR_COLD_NVME_ASYNC_PATH=auto";
+}
+
+bool is_retired_env_name(std::string_view name) noexcept {
+    return name == "PPR_LINEAR_PREDICTOR" ||
+           starts_with(name, "PPR_LINEAR_PREDICTOR_") ||
+           name == "PPR_SS_CAPTURE" ||
+           starts_with(name, "PPR_SS_CAPTURE_") ||
+           starts_with(name, "PPR_SS_") ||
+           name == "PPR_DUMP_ROUTER_SIGNALS" ||
+           name == "PPR_HETERO_DUMP_ROUTER_SIGNALS";
+}
+
+} // namespace
+
+bool is_retired_runtime_option(std::string_view key) noexcept {
+    const auto eq = key.find('=');
+    if (eq != std::string_view::npos) {
+        key = key.substr(0, eq);
+    }
+    if (starts_with(key, "--")) {
+        key.remove_prefix(2);
+    }
+    if (starts_with(key, "ppr-")) {
+        const auto tail = key.substr(4);
+        if (tail == "linear-predictor" || starts_with(tail, "linear-predictor-") ||
+            tail == "ss-capture" || starts_with(tail, "ss-capture-") ||
+            tail == "ss-prefetch" || starts_with(tail, "ss-prefetch-") ||
+            tail == "dump-router-signals") {
+            return true;
+        }
+    }
+    return key == "linear-predictor" ||
+           starts_with(key, "linear-predictor-") ||
+           key == "ss-capture" ||
+           starts_with(key, "ss-capture-") ||
+           key == "ss-prefetch" ||
+           starts_with(key, "ss-prefetch-") ||
+           key == "dump-router-signals";
+}
+
+void reject_retired_runtime_option(std::string_view key) {
+    if (is_retired_runtime_option(key)) {
+        const auto eq = key.find('=');
+        const std::string_view name = (eq != std::string_view::npos) ? key.substr(0, eq) : key;
+        throw Error(Failure::invalid_group, format_retired_ss_error("configuration option", name));
+    }
+}
+
+namespace {
+
+bool cli_option_takes_separate_value(std::string_view opt) noexcept {
+    // Common llama-cli / llama-server / PPR flags whose next argv token is an arbitrary value
+    // (e.g., --prompt ss-prefetch, --alias --ss-prefetch, -m ..., --config ...).
+    return opt == "-p" || opt == "--prompt" ||
+           opt == "-sp" || opt == "--system-prompt" ||
+           opt == "-f" || opt == "--file" ||
+           opt == "-bf" || opt == "--binary-file" ||
+           opt == "-a" || opt == "--alias" ||
+           opt == "-m" || opt == "--model" ||
+           opt == "-md" || opt == "--model-draft" ||
+           opt == "-hf" || opt == "--hf-repo" ||
+           opt == "-hfd" || opt == "--hf-repo-draft" ||
+           opt == "-hff" || opt == "--hf-file" ||
+           opt == "-r" || opt == "--reverse-prompt" ||
+           opt == "--grammar" || opt == "--grammar-file" ||
+           opt == "-j" || opt == "--json-schema" ||
+           opt == "-jf" || opt == "--json-schema-file" ||
+           opt == "--chat-template" || opt == "--chat-template-file" ||
+           opt == "--host" || opt == "--port" || opt == "--path" ||
+           opt == "--api-key" || opt == "--api-key-file" ||
+           opt == "--ssl-key-file" || opt == "--ssl-cert-file" ||
+           opt == "--log-file" || opt == "--slot-save-path" ||
+           opt == "--lora" || opt == "--lora-scaled" || opt == "--mmproj" ||
+           opt == "--config" || opt == "--config-dir" || opt == "--ppr-preset" ||
+           opt == "-c" || opt == "--ctx-size" ||
+           opt == "-b" || opt == "--batch-size" ||
+           opt == "-ub" || opt == "--ubatch-size" ||
+           opt == "-n" || opt == "--predict" || opt == "--n-predict" ||
+           opt == "-ngl" || opt == "--n-gpu-layers" || opt == "--gpu-layers" ||
+           opt == "-ngld" || opt == "--n-gpu-layers-draft" ||
+           opt == "-np" || opt == "--parallel" ||
+           opt == "-t" || opt == "--threads" || opt == "-tb" || opt == "--threads-batch" ||
+           opt == "-fa" || opt == "--flash-attn" ||
+           opt == "-fit" || opt == "--fit" ||
+           opt == "-ctk" || opt == "--cache-type-k" ||
+           opt == "-ctv" || opt == "--cache-type-v" ||
+           opt == "--spec-type" || opt == "--spec-auto" || opt == "--spec-draft-n-max" || opt == "--spec-ngram-mod-n-max" ||
+           opt == "-lv" || opt == "--verbosity" ||
+           opt == "-s" || opt == "--seed" ||
+           opt == "--temp" || opt == "--top-k" || opt == "--top-p" ||
+           opt == "--override-tensor" || opt == "-ot" ||
+           opt == "--override-kv" || opt == "-kv";
+}
+
+} // namespace
+
+void reject_retired_runtime_cli_args(int argc, const char * const * argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (!argv[i]) {
+            continue;
+        }
+        const std::string_view arg(argv[i]);
+        if (arg == "--") {
+            break;
+        }
+        // Only flag tokens starting with "--" can be retired CLI options; bare values like
+        // "ss-prefetch" are never CLI flags.
+        if (starts_with(arg, "--") && is_retired_runtime_option(arg)) {
+            reject_retired_runtime_option(arg);
+        }
+        // Skip the value token of known value-taking options (e.g. "--prompt --ss-prefetch").
+        if (arg.find('=') == std::string_view::npos && cli_option_takes_separate_value(arg)) {
+            ++i;
+        }
+    }
+}
+
+void reject_retired_runtime_env() {
+#if defined(_WIN32)
+    char ** envp = _environ;
+#elif defined(__APPLE__)
+    char ** envp = *_NSGetEnviron();
+#else
+    char ** envp = environ;
+#endif
+    if (envp != nullptr) {
+        for (char ** cur = envp; *cur != nullptr; ++cur) {
+            const std::string_view entry(*cur);
+            const auto eq = entry.find('=');
+            if (eq == std::string_view::npos) {
+                continue;
+            }
+            const std::string_view name = entry.substr(0, eq);
+            const std::string_view value = entry.substr(eq + 1);
+            if (!value.empty() && is_retired_env_name(name)) {
+                throw Error(Failure::invalid_group, format_retired_ss_error("environment variable", name));
+            }
+        }
+    }
+}
+
 std::string_view canonical_config_key(std::string_view key) noexcept {
     if (key == "--io-uring-direct") {
         return "--direct-io";
@@ -315,6 +523,88 @@ std::uint64_t parse_config_u64(std::string_view key, std::string_view value,
     return parsed;
 }
 
+std::uint64_t parse_config_byte_size(std::string_view key, std::string_view value,
+                                     std::uint64_t min_val, std::uint64_t max_val) {
+    const std::string_view trimmed = trim_ascii(value);
+    reject_config_placeholder(key, trimmed);
+    std::string s(trimmed);
+    std::string lower = s;
+    for (char & c : lower) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    std::uint64_t mult = 1;
+    auto strip_suffix = [&](std::string_view suf, std::uint64_t m) -> bool {
+        if (lower.size() > suf.size() &&
+            lower.compare(lower.size() - suf.size(), suf.size(), suf) == 0) {
+            s.resize(s.size() - suf.size());
+            mult = m;
+            return true;
+        }
+        return false;
+    };
+    if (!strip_suffix("gib", 1ULL << 30) &&
+        !strip_suffix("mib", 1ULL << 20) &&
+        !strip_suffix("kib", 1ULL << 10) &&
+        !strip_suffix("gb", 1ULL << 30) &&
+        !strip_suffix("mb", 1ULL << 20) &&
+        !strip_suffix("kb", 1ULL << 10) &&
+        !strip_suffix("g", 1ULL << 30) &&
+        !strip_suffix("m", 1ULL << 20) &&
+        !strip_suffix("k", 1ULL << 10) &&
+        !strip_suffix("b", 1ULL)) {
+        // plain bytes
+    }
+    const std::uint64_t base = parse_config_u64(
+        key, s, 0, std::numeric_limits<std::uint64_t>::max() / mult);
+    const std::uint64_t bytes = base * mult;
+    if (bytes < min_val || bytes > max_val) {
+        throw Error(Failure::invalid_group,
+                    "invalid " + std::string(key) + "='" + std::string(value) +
+                    "' (bytes out of range " + std::to_string(min_val) + ".." + std::to_string(max_val) + ")");
+    }
+    return bytes;
+}
+
+KvOffloadMode parse_config_kv_offload_mode(std::string_view key, std::string_view value) {
+    const std::string_view v = trim_ascii(value);
+    reject_config_placeholder(key, v);
+    if (equals_ci(v, "off") || v == "0") {
+        return KvOffloadMode::off;
+    }
+    if (equals_ci(v, "auto")) {
+        return KvOffloadMode::auto_select;
+    }
+    if (equals_ci(v, "tier_a") || equals_ci(v, "a")) {
+        return KvOffloadMode::tier_a;
+    }
+    if (equals_ci(v, "b1_hybrid") || equals_ci(v, "b1")) {
+        return KvOffloadMode::b1_hybrid;
+    }
+    if (equals_ci(v, "b2_paged") || equals_ci(v, "b2")) {
+        return KvOffloadMode::b2_paged;
+    }
+    throw Error(Failure::invalid_group,
+                "invalid " + std::string(key) + "='" + std::string(value) +
+                "' (expected auto|off|tier_a|b1_hybrid|b2_paged)");
+}
+
+KvB2ExecMode parse_config_kv_b2_exec_mode(std::string_view key, std::string_view value) {
+    const std::string_view v = trim_ascii(value);
+    reject_config_placeholder(key, v);
+    if (equals_ci(v, "auto")) {
+        return KvB2ExecMode::auto_select;
+    }
+    if (equals_ci(v, "ext_rows") || equals_ci(v, "ext-rows")) {
+        return KvB2ExecMode::ext_rows;
+    }
+    if (equals_ci(v, "scratch_gather") || equals_ci(v, "scratch-gather") || equals_ci(v, "gather")) {
+        return KvB2ExecMode::scratch_gather;
+    }
+    throw Error(Failure::invalid_group,
+                "invalid " + std::string(key) + "='" + std::string(value) +
+                "' (expected auto|ext_rows|scratch_gather)");
+}
+
 double parse_config_double(std::string_view key, std::string_view value,
                            double min_val, double max_val) {
     reject_config_placeholder(key, value);
@@ -335,22 +625,6 @@ double parse_config_double(std::string_view key, std::string_view value,
                     "' (expected " + std::to_string(min_val) + ".." + std::to_string(max_val) + ")");
     }
     return parsed;
-}
-
-LinearPredictorGateMode parse_config_gate_mode(std::string_view key, std::string_view value) {
-    reject_config_placeholder(key, value);
-    if (value == "auto") {
-        return LinearPredictorGateMode::auto_gate;
-    }
-    if (value == "on") {
-        return LinearPredictorGateMode::always_on;
-    }
-    if (value == "off") {
-        return LinearPredictorGateMode::always_off;
-    }
-    throw Error(Failure::invalid_group,
-                "invalid " + std::string(key) + "='" + std::string(value) +
-                "' (expected auto, on, or off)");
 }
 
 IoEngine parse_config_io_engine(std::string_view key, std::string_view value) {
@@ -747,6 +1021,94 @@ HeteroHsTieringMode parse_config_hetero_hs_tiering(std::string_view key, std::st
                 "' (expected auto, on/1, or off/0)");
 }
 
+KvB3ColdDtype parse_config_kv_b3_cold_dtype(std::string_view key, std::string_view value) {
+    const std::string_view v = trim_ascii(value);
+    reject_config_placeholder(key, v);
+    if (equals_ci(v, "off") || equals_ci(v, "none") || v == "0") {
+        return KvB3ColdDtype::off;
+    }
+    if (equals_ci(v, "q4_0") || equals_ci(v, "q4")) {
+        return KvB3ColdDtype::q4_0;
+    }
+    if (equals_ci(v, "q3_ppr") || equals_ci(v, "q3")) {
+        return KvB3ColdDtype::q3_ppr;
+    }
+    if (equals_ci(v, "q2_ppr") || equals_ci(v, "q2")) {
+        return KvB3ColdDtype::q2_ppr;
+    }
+    if (equals_ci(v, "q3_k")) {
+        return KvB3ColdDtype::q3_k;
+    }
+    throw Error(Failure::invalid_group,
+                "invalid " + std::string(key) + "='" + std::string(value) +
+                "' (expected off, q4_0, q3_k, q3_ppr, or q2_ppr)");
+}
+
+KvB3SummaryDtype parse_config_kv_b3_summary_dtype(std::string_view key, std::string_view value) {
+    const std::string_view v = trim_ascii(value);
+    reject_config_placeholder(key, v);
+    if (equals_ci(v, "f16") || equals_ci(v, "fp16")) {
+        return KvB3SummaryDtype::f16;
+    }
+    if (equals_ci(v, "q8_0") || equals_ci(v, "q8") || equals_ci(v, "int8")) {
+        return KvB3SummaryDtype::q8_0;
+    }
+    throw Error(Failure::invalid_group,
+                "invalid " + std::string(key) + "='" + std::string(value) +
+                "' (expected f16 or q8_0)");
+}
+
+AsyncOverlapMode parse_config_async_overlap_mode(std::string_view key, std::string_view value) {
+    const std::string_view v = trim_ascii(value);
+    reject_config_placeholder(key, v);
+    if (equals_ci(v, "auto")) {
+        return AsyncOverlapMode::auto_select;
+    }
+    if (equals_ci(v, "on") || equals_ci(v, "true") || v == "1") {
+        return AsyncOverlapMode::on;
+    }
+    if (equals_ci(v, "off") || equals_ci(v, "false") || v == "0") {
+        return AsyncOverlapMode::off;
+    }
+    throw Error(Failure::invalid_group,
+                "invalid " + std::string(key) + "='" + std::string(value) +
+                "' (expected auto, on, or off)");
+}
+
+PprPresetMode parse_config_ppr_preset(std::string_view key, std::string_view value) {
+    const std::string_view v = trim_ascii(value);
+    reject_config_placeholder(key, v);
+    if (equals_ci(v, "exact")) {
+        return PprPresetMode::exact;
+    }
+    if (equals_ci(v, "balanced")) {
+        return PprPresetMode::balanced;
+    }
+    if (equals_ci(v, "throughput")) {
+        return PprPresetMode::throughput;
+    }
+    throw Error(Failure::invalid_group,
+                "invalid " + std::string(key) + "='" + std::string(value) +
+                "' (expected exact, balanced, or throughput)");
+}
+
+static std::string parse_config_tri_mode_str(std::string_view key, std::string_view value) {
+    const std::string_view v = trim_ascii(value);
+    reject_config_placeholder(key, v);
+    if (equals_ci(v, "auto")) {
+        return "auto";
+    }
+    if (equals_ci(v, "on") || v == "1" || equals_ci(v, "true")) {
+        return "on";
+    }
+    if (equals_ci(v, "off") || v == "0" || equals_ci(v, "false")) {
+        return "off";
+    }
+    throw Error(Failure::invalid_group,
+                "invalid " + std::string(key) + "='" + std::string(value) +
+                "' (expected auto, on, or off)");
+}
+
 std::optional<std::uint64_t> parse_optional_u64_env_with_alias(const char * primary_env,
                                                                const char * alias_env,
                                                                std::uint64_t min_val,
@@ -944,6 +1306,7 @@ void load_config_file(const std::filesystem::path & path,
 }
 
 bool RuntimeOptions::parse_option(std::string_view key, std::string_view value) {
+    reject_retired_runtime_option(key);
     if (key == "--auto-opt") {
         auto_opt = parse_config_auto_opt(key, value);
     } else if (key == "--backend") {
@@ -1009,32 +1372,6 @@ bool RuntimeOptions::parse_option(std::string_view key, std::string_view value) 
         slot_pool.stats_out = std::string(value);
     } else if (key == "--prefetch-direct") {
         prefetch_direct = parse_config_bool(key, value);
-    } else if (key == "--linear-predictor") {
-        reject_config_placeholder(key, value);
-        linear_predictor = std::string(value);
-    } else if (key == "--linear-predictor-tau") {
-        linear_predictor_tau = parse_config_double(key, value, 0.05, 0.99);
-    } else if (key == "--linear-predictor-max-per-layer") {
-        linear_predictor_max_per_layer = static_cast<std::size_t>(parse_config_u64(key, value, 1, 16));
-    } else if (key == "--linear-predictor-gate") {
-        linear_predictor_gate = parse_config_gate_mode(key, value);
-    } else if (key == "--linear-predictor-min-ctx") {
-        linear_predictor_min_ctx = static_cast<std::size_t>(parse_config_u64(key, value, 0, 1048576));
-    } else if (key == "--linear-predictor-window-ratio") {
-        linear_predictor_window_ratio = parse_config_double(key, value, 0.5, 10.0);
-    } else if (key == "--linear-predictor-min-io-share") {
-        linear_predictor_min_io_share = parse_config_double(key, value, 0.0, 0.95);
-    } else if (key == "--linear-predictor-eval-steps") {
-        linear_predictor_eval_steps = static_cast<std::size_t>(parse_config_u64(key, value, 4, 1024));
-    } else if (key == "--linear-predictor-min-hit-rate") {
-        linear_predictor_min_hit_rate = parse_config_double(key, value, 0.0, 1.0);
-    } else if (key == "--linear-predictor-stats-out") {
-        reject_config_placeholder(key, value);
-        linear_predictor_stats_out = std::string(value);
-    } else if (key == "--ss-prefetch-max-inflight-mib") {
-        ss_prefetch_max_inflight_mib = static_cast<std::size_t>(parse_config_u64(key, value, 4, 128));
-    } else if (key == "--ss-prefetch-threads") {
-        ss_prefetch_threads = static_cast<std::size_t>(parse_config_u64(key, value, 0, 4));
     } else if (key == "--desktop-vram-guard") {
         reject_config_placeholder(key, value);
         desktop_vram_guard = parse_desktop_vram_guard_mode(value);
@@ -1092,12 +1429,154 @@ bool RuntimeOptions::parse_option(std::string_view key, std::string_view value) 
         }
     } else if (key == "--hetero-driver-reserve") {
         hetero_driver_reserve = parse_config_u64(key, value, 0, std::numeric_limits<std::uint64_t>::max());
-    } else if (key == "--store-recovery-ms") {
-        store_recovery_ms = parse_config_u64(key, value, 1, 60000);
-    } else if (key == "--store-recovery-scan-limit") {
-        store_recovery_scan_limit = static_cast<std::size_t>(parse_config_u64(key, value, 1, 100000));
-    } else if (key == "--capture-queue-shards") {
-        capture_queue_shards = static_cast<std::size_t>(parse_config_u64(key, value, 1, 64));
+    } else if (key == "--kv-offload-mode") {
+        kv_offload_mode = parse_config_kv_offload_mode(key, value);
+    } else if (key == "--kv-auto-exact") {
+        const std::string_view v = trim_ascii(value);
+        reject_config_placeholder(key, v);
+        if (v == "1" || equals_ci(v, "on") || equals_ci(v, "true") || equals_ci(v, "yes")) {
+            kv_auto_exact = true;
+        } else if (v == "0" || equals_ci(v, "off") || equals_ci(v, "false") || equals_ci(v, "no")) {
+            kv_auto_exact = false;
+        } else {
+            throw Error(Failure::invalid_group,
+                        "invalid --kv-auto-exact '" + std::string(value) + "' (expected 0|1|on|off|true|false)");
+        }
+    } else if (key == "--kv-ram-budget") {
+        kv_ram_budget = parse_config_byte_size(key, value, 0, std::numeric_limits<std::uint64_t>::max());
+    } else if (key == "--kv-disk-dir") {
+        reject_config_placeholder(key, value);
+        kv_disk_dir = std::string(value);
+    } else if (key == "--kv-disk-budget") {
+        kv_disk_budget = parse_config_byte_size(key, value, kMinKvDiskBudgetBytes, 4ULL << 40);
+    } else if (key == "--kv-disk-coalesce-mib") {
+        kv_disk_coalesce_mib = static_cast<std::size_t>(parse_config_u64(key, value, 1, 4096));
+    } else if (key == "--kv-disk-min-tokens") {
+        kv_disk_min_tokens = static_cast<std::size_t>(parse_config_u64(key, value, 1, 1048576));
+    } else if (key == "--kv-disk-flush-on-exit") {
+        const std::string_view v = trim_ascii(value);
+        reject_config_placeholder(key, v);
+        if (v == "1" || equals_ci(v, "on") || equals_ci(v, "true") || equals_ci(v, "yes")) {
+            kv_disk_flush_on_exit = true;
+        } else if (v == "0" || equals_ci(v, "off") || equals_ci(v, "false") || equals_ci(v, "no")) {
+            kv_disk_flush_on_exit = false;
+        } else {
+            throw Error(Failure::invalid_group,
+                        "invalid --kv-disk-flush-on-exit '" + std::string(value) + "' (expected 0|1|on|off|true|false)");
+        }
+    } else if (key == "--kv-b1-cpu-layers") {
+        kv_b1_cpu_layers = static_cast<std::size_t>(parse_config_u64(key, value, 0, 4096));
+    } else if (key == "--kv-b2-exec") {
+        kv_b2_exec_mode = parse_config_kv_b2_exec_mode(key, value);
+    } else if (key == "--kv-b2-page-tokens") {
+        const std::uint64_t pt = parse_config_u64(key, value, 16, 256);
+        if (pt != 16 && pt != 32 && pt != 64 && pt != 128 && pt != 256) {
+            throw Error(Failure::invalid_group,
+                        "invalid --kv-b2-page-tokens '" + std::string(value) + "' (expected 16|32|64|128|256)");
+        }
+        kv_b2_page_tokens = static_cast<std::uint32_t>(pt);
+    } else if (key == "--kv-b2-bypass-tokens") {
+        const std::uint64_t v = parse_config_u64(key, value, 0, 262144);
+        if (v != 0 && v < 128) {
+            throw Error(Failure::invalid_group,
+                        "invalid --kv-b2-bypass-tokens '" + std::string(value) + "' (expected 0 or 128..262144)");
+        }
+        kv_b2_bypass_tokens = static_cast<std::size_t>(v);
+    } else if (key == "--kv-b2-sparse") {
+        const std::string_view v = trim_ascii(value);
+        reject_config_placeholder(key, v);
+        if (v == "1" || equals_ci(v, "on") || equals_ci(v, "true") || equals_ci(v, "yes")) {
+            kv_b2_sparse = true;
+        } else if (v == "0" || equals_ci(v, "off") || equals_ci(v, "false") || equals_ci(v, "no")) {
+            kv_b2_sparse = false;
+        } else {
+            throw Error(Failure::invalid_group,
+                        "invalid --kv-b2-sparse '" + std::string(value) + "' (expected 0|1|on|off|true|false)");
+        }
+    } else if (key == "--kv-b2-topk-pages") {
+        kv_b2_topk_pages = static_cast<std::uint32_t>(parse_config_u64(key, value, 1, 4096));
+    } else if (key == "--kv-b2-sink-pages") {
+        kv_b2_sink_pages = static_cast<std::uint32_t>(parse_config_u64(key, value, 0, 64));
+    } else if (key == "--kv-b2-recent-pages") {
+        kv_b2_recent_pages = static_cast<std::uint32_t>(parse_config_u64(key, value, 1, 256));
+    } else if (key == "--kv-b3-cold-dtype") {
+        kv_b3_cold_dtype = parse_config_kv_b3_cold_dtype(key, value);
+    } else if (key == "--kv-b3-hot-pages") {
+        kv_b3_hot_pages = static_cast<std::uint32_t>(parse_config_u64(key, value, 0, 16384));
+    } else if (key == "--kv-b3-summary-dtype") {
+        kv_b3_summary_dtype = parse_config_kv_b3_summary_dtype(key, value);
+    } else if (key == "--kv-b3-warm-pages") {
+        kv_b3_warm_pages = static_cast<std::uint32_t>(parse_config_u64(key, value, 0, 1024));
+    } else if (key == "--kv-b3-warm-lag1") {
+        const std::string_view v = trim_ascii(value);
+        reject_config_placeholder(key, v);
+        if (v == "1" || equals_ci(v, "on") || equals_ci(v, "true") || equals_ci(v, "yes")) {
+            kv_b3_warm_lag1 = true;
+        } else if (v == "0" || equals_ci(v, "off") || equals_ci(v, "false") || equals_ci(v, "no")) {
+            kv_b3_warm_lag1 = false;
+        } else {
+            throw Error(Failure::invalid_group,
+                        "invalid --kv-b3-warm-lag1 '" + std::string(value) + "' (expected 0|1|on|off|true|false)");
+        }
+    } else if (key == "--kv-elastic-borrow") {
+        const std::string_view v = trim_ascii(value);
+        reject_config_placeholder(key, v);
+        if (equals_ci(v, "off") || v == "0" || equals_ci(v, "false")) {
+            kv_elastic_borrow = ElasticKvBorrowMode::off;
+        } else if (equals_ci(v, "auto")) {
+            kv_elastic_borrow = ElasticKvBorrowMode::auto_select;
+        } else if (equals_ci(v, "on") || v == "1" || equals_ci(v, "true")) {
+            kv_elastic_borrow = ElasticKvBorrowMode::on;
+        } else {
+            throw Error(Failure::invalid_group,
+                        "invalid --kv-elastic-borrow '" + std::string(value) + "' (expected off|auto|on)");
+        }
+    } else if (key == "--kv-elastic-floor-pct") {
+        kv_elastic_floor_pct = static_cast<std::uint32_t>(parse_config_u64(key, value, 5, 95));
+    } else if (key == "--kv-elastic-step-pct") {
+        kv_elastic_step_pct = static_cast<std::uint32_t>(parse_config_u64(key, value, 1, 50));
+    } else if (key == "--kv-elastic-headroom-pct") {
+        kv_elastic_headroom_pct = static_cast<std::uint32_t>(parse_config_u64(key, value, 0, 50));
+    } else if (key == "--kv-elastic-reclaim-hyst-pct") {
+        kv_elastic_reclaim_hyst_pct = static_cast<std::uint32_t>(parse_config_u64(key, value, 1, 80));
+    } else if (key == "--kv-elastic-reclaim-hold-ms") {
+        kv_elastic_reclaim_hold_ms = static_cast<std::uint32_t>(parse_config_u64(key, value, 0, 600000));
+    } else if (key == "--async-overlap") {
+        async_overlap = parse_config_async_overlap_mode(key, value);
+    } else if (key == "--async-h2d") {
+        async_h2d = parse_config_async_overlap_mode(key, value);
+    } else if (key == "--ppr-preset") {
+        ppr_preset = parse_config_ppr_preset(key, value);
+    } else if (key == "--l1l2-antipingpong") {
+        const std::string_view sv = trim_ascii(value);
+        reject_config_placeholder(key, sv);
+        if (sv == "1" || equals_ci(sv, "on") || equals_ci(sv, "true") || equals_ci(sv, "yes")) {
+            l1l2_antipingpong = true;
+        } else if (sv == "0" || equals_ci(sv, "off") || equals_ci(sv, "false") || equals_ci(sv, "no")) {
+            l1l2_antipingpong = false;
+        } else {
+            throw Error(Failure::invalid_group,
+                        "invalid boolean option " + std::string(key) + "='" + std::string(value) +
+                        "' (expected 0|1|on|off|true|false)");
+        }
+    } else if (key == "--spec-adaptive-d") {
+        spec_adaptive_d = parse_config_tri_mode_str(key, value);
+    } else if (key == "--spec-auto") {
+        spec_auto = parse_config_tri_mode_str(key, value);
+    } else if (key == "--slot-sched-expert-aware") {
+        slot_sched_expert_aware = parse_config_tri_mode_str(key, value);
+    } else if (key == "--pinned-sync") {
+        const std::string_view sv = trim_ascii(value);
+        reject_config_placeholder(key, sv);
+        if (sv == "1" || equals_ci(sv, "on") || equals_ci(sv, "true") || equals_ci(sv, "yes")) {
+            pinned_sync = true;
+        } else if (sv == "0" || equals_ci(sv, "off") || equals_ci(sv, "false") || equals_ci(sv, "no")) {
+            pinned_sync = false;
+        } else {
+            throw Error(Failure::invalid_group,
+                        "invalid boolean option " + std::string(key) + "='" + std::string(value) +
+                        "' (expected 0|1|on|off|true|false)");
+        }
     } else {
         return false;
     }
@@ -1151,42 +1630,6 @@ RuntimeOptions ResolvedRuntimeConfig::to_options() const {
     out.slot_pool.class_weights = slot_class_weights;
     out.slot_pool.stats_out = slot_pool_stats_out;
     out.prefetch_direct = prefetch_direct;
-    if (!linear_predictor.empty()) {
-        out.linear_predictor = linear_predictor;
-        if (sources.linear_predictor_tau != ConfigSource::default_value) {
-            out.linear_predictor_tau = linear_predictor_tau;
-        }
-        if (sources.linear_predictor_max_per_layer != ConfigSource::default_value) {
-            out.linear_predictor_max_per_layer = linear_predictor_max_per_layer;
-        }
-        if (sources.linear_predictor_gate != ConfigSource::default_value) {
-            out.linear_predictor_gate = linear_predictor_gate;
-        }
-        if (sources.linear_predictor_min_ctx != ConfigSource::default_value) {
-            out.linear_predictor_min_ctx = linear_predictor_min_ctx;
-        }
-        if (sources.linear_predictor_window_ratio != ConfigSource::default_value) {
-            out.linear_predictor_window_ratio = linear_predictor_window_ratio;
-        }
-        if (sources.linear_predictor_min_io_share != ConfigSource::default_value) {
-            out.linear_predictor_min_io_share = linear_predictor_min_io_share;
-        }
-        if (sources.linear_predictor_eval_steps != ConfigSource::default_value) {
-            out.linear_predictor_eval_steps = linear_predictor_eval_steps;
-        }
-        if (sources.linear_predictor_min_hit_rate != ConfigSource::default_value) {
-            out.linear_predictor_min_hit_rate = linear_predictor_min_hit_rate;
-        }
-        if (!linear_predictor_stats_out.empty()) {
-            out.linear_predictor_stats_out = linear_predictor_stats_out;
-        }
-        if (sources.ss_prefetch_max_inflight_mib != ConfigSource::default_value) {
-            out.ss_prefetch_max_inflight_mib = ss_prefetch_max_inflight_mib;
-        }
-        if (sources.ss_prefetch_threads != ConfigSource::default_value) {
-            out.ss_prefetch_threads = ss_prefetch_threads;
-        }
-    }
     out.desktop_vram_guard = desktop_vram_guard;
     out.hetero_io_threads = hetero_io_threads;
     out.hetero_vram_policy = hetero_vram_policy;
@@ -1203,9 +1646,49 @@ RuntimeOptions ResolvedRuntimeConfig::to_options() const {
     out.hetero_resident_routes = hetero_resident_routes;
     out.hetero_adaptive_ubatch = hetero_adaptive_ubatch;
     out.hetero_driver_reserve = hetero_driver_reserve;
-    out.store_recovery_ms = store_recovery_ms;
-    out.store_recovery_scan_limit = store_recovery_scan_limit;
-    out.capture_queue_shards = capture_queue_shards;
+    out.kv_offload_mode = kv_offload_mode;
+    out.kv_auto_exact = kv_auto_exact;
+    if (kv_ram_budget.has_value()) {
+        out.kv_ram_budget = kv_ram_budget;
+    }
+    if (!kv_disk_dir.empty()) {
+        out.kv_disk_dir = kv_disk_dir;
+    }
+    out.kv_disk_budget = kv_disk_budget;
+    out.kv_disk_coalesce_mib = kv_disk_coalesce_mib;
+    out.kv_disk_min_tokens = kv_disk_min_tokens;
+    out.kv_disk_flush_on_exit = kv_disk_flush_on_exit;
+    if (kv_b1_cpu_layers.has_value()) {
+        out.kv_b1_cpu_layers = kv_b1_cpu_layers;
+    }
+    out.kv_b2_exec_mode = kv_b2_exec_mode;
+    out.kv_b2_page_tokens = kv_b2_page_tokens;
+    out.kv_b2_bypass_tokens = kv_b2_bypass_tokens;
+    out.kv_b2_sparse = kv_b2_sparse;
+    out.kv_b2_topk_pages = kv_b2_topk_pages;
+    out.kv_b2_sink_pages = kv_b2_sink_pages;
+    out.kv_b2_recent_pages = kv_b2_recent_pages;
+    out.kv_b3_cold_dtype = kv_b3_cold_dtype;
+    out.kv_b3_hot_pages = kv_b3_hot_pages;
+    out.kv_b3_summary_dtype = kv_b3_summary_dtype;
+    out.kv_b3_warm_pages = kv_b3_warm_pages;
+    out.kv_b3_warm_lag1 = kv_b3_warm_lag1;
+    out.kv_elastic_borrow = kv_elastic_borrow;
+    out.kv_elastic_floor_pct = kv_elastic_floor_pct;
+    out.kv_elastic_step_pct = kv_elastic_step_pct;
+    out.kv_elastic_headroom_pct = kv_elastic_headroom_pct;
+    out.kv_elastic_reclaim_hyst_pct = kv_elastic_reclaim_hyst_pct;
+    out.kv_elastic_reclaim_hold_ms = kv_elastic_reclaim_hold_ms;
+    out.async_overlap = async_overlap;
+    out.async_h2d = async_h2d;
+    if (ppr_preset != PprPresetMode::none) {
+        out.ppr_preset = ppr_preset;
+    }
+    out.l1l2_antipingpong = l1l2_antipingpong;
+    out.spec_adaptive_d = spec_adaptive_d;
+    out.spec_auto = spec_auto;
+    out.slot_sched_expert_aware = slot_sched_expert_aware;
+    out.pinned_sync = pinned_sync;
     return out;
 }
 
@@ -1277,11 +1760,6 @@ void ResolvedRuntimeConfig::write_json(std::ostream & out) const {
         out << '"' << k << "\":{\"requested\":" << req << ",\"effective\":" << eff;
         emit_meta_tail(k, src);
     };
-    const auto emit_double = [&](const char * k, double req, double eff, ConfigSource src) {
-        sep();
-        out << '"' << k << "\":{\"requested\":" << req << ",\"effective\":" << eff;
-        emit_meta_tail(k, src);
-    };
 
     out << '{';
     emit_str("auto-opt", auto_opt_mode_name(auto_opt), auto_opt_mode_name(auto_opt), sources.auto_opt);
@@ -1349,18 +1827,6 @@ void ResolvedRuntimeConfig::write_json(std::ostream & out) const {
     emit_meta_tail("slot-class-weights", sources.slot_class_weights);
     emit_str("slot-pool-stats-out", slot_pool_stats_out, slot_pool_stats_out, sources.slot_pool_stats_out);
     emit_bool("prefetch-direct", prefetch_direct, prefetch_direct, sources.prefetch_direct);
-    emit_str("linear-predictor", linear_predictor, linear_predictor, sources.linear_predictor);
-    emit_double("linear-predictor-tau", linear_predictor_tau, linear_predictor_tau, sources.linear_predictor_tau);
-    emit_u64("linear-predictor-max-per-layer", linear_predictor_max_per_layer, linear_predictor_max_per_layer, sources.linear_predictor_max_per_layer);
-    emit_str("linear-predictor-gate", linear_predictor_gate_name(linear_predictor_gate), linear_predictor_gate_name(linear_predictor_gate), sources.linear_predictor_gate);
-    emit_u64("linear-predictor-min-ctx", linear_predictor_min_ctx, linear_predictor_min_ctx, sources.linear_predictor_min_ctx);
-    emit_double("linear-predictor-window-ratio", linear_predictor_window_ratio, linear_predictor_window_ratio, sources.linear_predictor_window_ratio);
-    emit_double("linear-predictor-min-io-share", linear_predictor_min_io_share, linear_predictor_min_io_share, sources.linear_predictor_min_io_share);
-    emit_u64("linear-predictor-eval-steps", linear_predictor_eval_steps, linear_predictor_eval_steps, sources.linear_predictor_eval_steps);
-    emit_double("linear-predictor-min-hit-rate", linear_predictor_min_hit_rate, linear_predictor_min_hit_rate, sources.linear_predictor_min_hit_rate);
-    emit_str("linear-predictor-stats-out", linear_predictor_stats_out, linear_predictor_stats_out, sources.linear_predictor_stats_out);
-    emit_u64("ss-prefetch-max-inflight-mib", ss_prefetch_max_inflight_mib, ss_prefetch_max_inflight_mib, sources.ss_prefetch_max_inflight_mib);
-    emit_u64("ss-prefetch-threads", ss_prefetch_threads, ss_prefetch_threads, sources.ss_prefetch_threads);
     emit_str("desktop-vram-guard", desktop_vram_guard_mode_name(desktop_vram_guard),
              desktop_vram_guard_mode_name(desktop_vram_guard), sources.desktop_vram_guard);
     emit_u64("hetero-io-threads", hetero_io_threads, hetero_io_threads, sources.hetero_io_threads);
@@ -1384,15 +1850,61 @@ void ResolvedRuntimeConfig::write_json(std::ostream & out) const {
              hetero_resident_routes ? "on" : "off", sources.hetero_resident_routes);
     emit_bool("hetero-adaptive-ubatch", hetero_adaptive_ubatch, hetero_adaptive_ubatch, sources.hetero_adaptive_ubatch);
     emit_u64("hetero-driver-reserve", hetero_driver_reserve, hetero_driver_reserve, sources.hetero_driver_reserve);
-    emit_u64("store-recovery-ms", store_recovery_ms, store_recovery_ms, sources.store_recovery_ms);
-    emit_u64("store-recovery-scan-limit", store_recovery_scan_limit, store_recovery_scan_limit, sources.store_recovery_scan_limit);
-    emit_u64("capture-queue-shards", capture_queue_shards, capture_queue_shards, sources.capture_queue_shards);
+    emit_str("kv-offload-mode", kv_offload_mode_name(kv_offload_mode),
+             kv_offload_mode_name(kv_offload_mode), sources.kv_offload_mode);
+    emit_bool("kv-auto-exact", kv_auto_exact, kv_auto_exact, sources.kv_auto_exact);
+    if (kv_ram_budget.has_value()) {
+        emit_u64("kv-ram-budget", *kv_ram_budget, *kv_ram_budget, sources.kv_ram_budget);
+    }
+    emit_str("kv-disk-dir", kv_disk_dir, kv_disk_dir, sources.kv_disk_dir);
+    emit_u64("kv-disk-budget", kv_disk_budget, kv_disk_budget, sources.kv_disk_budget);
+    emit_u64("kv-disk-coalesce-mib", kv_disk_coalesce_mib, kv_disk_coalesce_mib, sources.kv_disk_coalesce_mib);
+    emit_u64("kv-disk-min-tokens", kv_disk_min_tokens, kv_disk_min_tokens, sources.kv_disk_min_tokens);
+    emit_bool("kv-disk-flush-on-exit", kv_disk_flush_on_exit, kv_disk_flush_on_exit, sources.kv_disk_flush_on_exit);
+    if (kv_b1_cpu_layers.has_value()) {
+        emit_u64("kv-b1-cpu-layers", *kv_b1_cpu_layers, *kv_b1_cpu_layers, sources.kv_b1_cpu_layers);
+    }
+    emit_str("kv-b2-exec", kv_b2_exec_mode_name(kv_b2_exec_mode),
+             kv_b2_exec_mode_name(kv_b2_exec_mode), sources.kv_b2_exec_mode);
+    emit_u64("kv-b2-page-tokens", kv_b2_page_tokens, kv_b2_page_tokens, sources.kv_b2_page_tokens);
+    emit_u64("kv-b2-bypass-tokens", kv_b2_bypass_tokens, kv_b2_bypass_tokens, sources.kv_b2_bypass_tokens);
+    emit_bool("kv-b2-sparse", kv_b2_sparse, kv_b2_sparse, sources.kv_b2_sparse);
+    emit_u64("kv-b2-topk-pages", kv_b2_topk_pages, kv_b2_topk_pages, sources.kv_b2_topk_pages);
+    emit_u64("kv-b2-sink-pages", kv_b2_sink_pages, kv_b2_sink_pages, sources.kv_b2_sink_pages);
+    emit_u64("kv-b2-recent-pages", kv_b2_recent_pages, kv_b2_recent_pages, sources.kv_b2_recent_pages);
+    emit_str("kv-b3-cold-dtype", kv_b3_cold_dtype_name(kv_b3_cold_dtype),
+             kv_b3_cold_dtype_name(kv_b3_cold_dtype), sources.kv_b3_cold_dtype);
+    emit_u64("kv-b3-hot-pages", kv_b3_hot_pages, kv_b3_hot_pages, sources.kv_b3_hot_pages);
+    emit_str("kv-b3-summary-dtype", kv_b3_summary_dtype_name(kv_b3_summary_dtype),
+             kv_b3_summary_dtype_name(kv_b3_summary_dtype), sources.kv_b3_summary_dtype);
+    emit_u64("kv-b3-warm-pages", kv_b3_warm_pages, kv_b3_warm_pages, sources.kv_b3_warm_pages);
+    emit_bool("kv-b3-warm-lag1", kv_b3_warm_lag1, kv_b3_warm_lag1, sources.kv_b3_warm_lag1);
+    emit_str("kv-elastic-borrow", elastic_kv_borrow_mode_name(kv_elastic_borrow),
+             elastic_kv_borrow_mode_name(kv_elastic_borrow), sources.kv_elastic_borrow);
+    emit_u64("kv-elastic-floor-pct", kv_elastic_floor_pct, kv_elastic_floor_pct, sources.kv_elastic_floor_pct);
+    emit_u64("kv-elastic-step-pct", kv_elastic_step_pct, kv_elastic_step_pct, sources.kv_elastic_step_pct);
+    emit_u64("kv-elastic-headroom-pct", kv_elastic_headroom_pct, kv_elastic_headroom_pct, sources.kv_elastic_headroom_pct);
+    emit_u64("kv-elastic-reclaim-hyst-pct", kv_elastic_reclaim_hyst_pct, kv_elastic_reclaim_hyst_pct, sources.kv_elastic_reclaim_hyst_pct);
+    emit_u64("kv-elastic-reclaim-hold-ms", kv_elastic_reclaim_hold_ms, kv_elastic_reclaim_hold_ms, sources.kv_elastic_reclaim_hold_ms);
+    emit_str("async-overlap", async_overlap_mode_name(async_overlap),
+             async_overlap_mode_name(async_overlap), sources.async_overlap);
+    emit_str("async-h2d", async_overlap_mode_name(async_h2d),
+             async_overlap_mode_name(async_h2d), sources.async_h2d);
+    emit_str("ppr-preset", ppr_preset_mode_name(ppr_preset),
+             ppr_preset_mode_name(ppr_preset), sources.ppr_preset);
+    emit_bool("l1l2-antipingpong", l1l2_antipingpong, l1l2_antipingpong, sources.l1l2_antipingpong);
+    emit_str("spec-adaptive-d", spec_adaptive_d, spec_adaptive_d, sources.spec_adaptive_d);
+    emit_str("spec-auto", spec_auto, spec_auto, sources.spec_auto);
+    emit_str("slot-sched-expert-aware", slot_sched_expert_aware, slot_sched_expert_aware, sources.slot_sched_expert_aware);
+    emit_bool("pinned-sync", pinned_sync, pinned_sync, sources.pinned_sync);
     out << '}';
 }
 
 ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
                                              const AutoPresetContext & auto_ctx,
                                              bool resolve_io_backend) {
+    reject_retired_runtime_env();
+
     ResolvedRuntimeConfig r;
     const RuntimeOptions & cli_opts = layers.cli;
     const RuntimeOptions & file_opts = layers.files.options;
@@ -1419,12 +1931,6 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
     auto env_size = [&](const char * name, std::uint64_t lo, std::uint64_t hi) -> std::optional<std::size_t> {
         if (const auto v = env_u64(name, lo, hi)) {
             return static_cast<std::size_t>(*v);
-        }
-        return std::nullopt;
-    };
-    auto env_double = [](const char * name, double lo, double hi) -> std::optional<double> {
-        if (const char * v = nonempty_env(name)) {
-            return parse_config_double(name, v, lo, hi);
         }
         return std::nullopt;
     };
@@ -1517,6 +2023,102 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
             preset.prefill_coalesce_read = true;
             preset_reasons["prefill-coalesce-read"] = "auto_preset: coalesce adjacent prefill expert reads";
         }
+    }
+
+    // 2b. Resolve high-level one-shot --ppr-preset (exact | balanced | throughput) and populate
+    // the preset layer so strict precedence (CLI > --config > --config-dir > env > preset > default)
+    // is uniformly preserved for every single underlying option.
+    std::optional<PprPresetMode> env_ppr_preset;
+    if (const char * v = nonempty_env("PPR_PRESET")) {
+        env_ppr_preset = parse_config_ppr_preset("PPR_PRESET", v);
+    }
+    r.ppr_preset = pick_layered_option(
+        "ppr-preset", cli_opts.ppr_preset,
+        file_opts.ppr_preset, layers.files,
+        dir_opts.ppr_preset, layers.config_dir,
+        env_ppr_preset, std::optional<PprPresetMode>{}, empty_reasons,
+        PprPresetMode::none, r.sources.ppr_preset, r.source_files, r.reasons);
+    if (r.ppr_preset == PprPresetMode::exact) {
+        preset.kv_offload_mode = KvOffloadMode::tier_a;
+        preset_reasons["kv-offload-mode"] = "ppr_preset(exact): exact tier_a lossless KV";
+        preset.kv_auto_exact = true;
+        preset_reasons["kv-auto-exact"] = "ppr_preset(exact): forbid lossy KV tiers";
+        preset.kv_b2_sparse = false;
+        preset_reasons["kv-b2-sparse"] = "ppr_preset(exact): disable sparse KV retrieval";
+        preset.kv_elastic_borrow = ElasticKvBorrowMode::off;
+        preset_reasons["kv-elastic-borrow"] = "ppr_preset(exact): disable elastic KV tail borrow";
+        preset.hetero_cold_cpu = HeteroColdCpuMode::off;
+        preset_reasons["hetero-cold-cpu"] = "ppr_preset(exact): pure GPU exact GEMM";
+        preset.hetero_vram_policy = HeteroVramPolicy::auto_select;
+        preset_reasons["hetero-vram-policy"] = "ppr_preset(exact): standard auto VRAM policy";
+        preset.async_overlap = AsyncOverlapMode::auto_select;
+        preset_reasons["async-overlap"] = "ppr_preset(exact): safe auto overlap";
+        preset.async_h2d = AsyncOverlapMode::off;
+        preset_reasons["async-h2d"] = "ppr_preset(exact): disable dual-branch async H2D for 0-bit parity with core-0diff even under Vulkan fusion";
+        preset.l1l2_antipingpong = true;
+        preset_reasons["l1l2-antipingpong"] = "ppr_preset(exact): exact-preserving S3-FIFO cold probation";
+        preset.spec_adaptive_d = "off";
+        preset_reasons["spec-adaptive-d"] = "ppr_preset(exact): fixed draft length";
+        preset.spec_auto = "off";
+        preset_reasons["spec-auto"] = "ppr_preset(exact): disable auto speculative decoding in exact mode";
+        preset.slot_sched_expert_aware = "off";
+        preset_reasons["slot-sched-expert-aware"] = "ppr_preset(exact): standard upstream slot order";
+        preset.pinned_sync = false;
+        preset_reasons["pinned-sync"] = "ppr_preset(exact): standard stream synchronize";
+    } else if (r.ppr_preset == PprPresetMode::balanced) {
+        preset.kv_offload_mode = KvOffloadMode::auto_select;
+        preset_reasons["kv-offload-mode"] = "ppr_preset(balanced): auto KV tier planner (L0->L2->L3->L4)";
+        preset.kv_auto_exact = false;
+        preset_reasons["kv-auto-exact"] = "ppr_preset(balanced): allow calibrated mixed-precision KV when needed";
+        preset.kv_b2_sparse = false;
+        preset_reasons["kv-b2-sparse"] = "ppr_preset(balanced): exact KV unless auto tier engages";
+        preset.kv_elastic_borrow = ElasticKvBorrowMode::auto_select;
+        preset_reasons["kv-elastic-borrow"] = "ppr_preset(balanced): controlled Step 3 4-gate auto elastic KV";
+        preset.hetero_cold_cpu = HeteroColdCpuMode::auto_select;
+        preset_reasons["hetero-cold-cpu"] = "ppr_preset(balanced): auto Cold-CPU only on low-residency models";
+        preset.hetero_vram_policy = HeteroVramPolicy::freq_2q;
+        preset_reasons["hetero-vram-policy"] = "ppr_preset(balanced): frequency-protected 2Q + anti-pingpong";
+        preset.async_overlap = AsyncOverlapMode::auto_select;
+        preset_reasons["async-overlap"] = "ppr_preset(balanced): 3-level static gate async overlap";
+        preset.async_h2d = AsyncOverlapMode::auto_select;
+        preset_reasons["async-h2d"] = "ppr_preset(balanced): dynamic per-layer async H2D";
+        preset.l1l2_antipingpong = true;
+        preset_reasons["l1l2-antipingpong"] = "ppr_preset(balanced): S3-FIFO anti-pingpong enabled";
+        preset.spec_adaptive_d = "auto";
+        preset_reasons["spec-adaptive-d"] = "ppr_preset(balanced): MoE paging-aware adaptive draft length D";
+        preset.spec_auto = "auto";
+        preset_reasons["spec-auto"] = "ppr_preset(balanced): auto speculative selection/chaining with KV auto-yield";
+        preset.slot_sched_expert_aware = "auto";
+        preset_reasons["slot-sched-expert-aware"] = "ppr_preset(balanced): phase-pure expert-aware slot scheduling";
+        preset.pinned_sync = false;
+        preset_reasons["pinned-sync"] = "ppr_preset(balanced): conservative default stream sync";
+    } else if (r.ppr_preset == PprPresetMode::throughput) {
+        preset.kv_offload_mode = KvOffloadMode::auto_select;
+        preset_reasons["kv-offload-mode"] = "ppr_preset(throughput): auto KV tier planner";
+        preset.kv_auto_exact = false;
+        preset_reasons["kv-auto-exact"] = "ppr_preset(throughput): maximize expert VRAM headroom";
+        preset.kv_b2_sparse = false;
+        preset_reasons["kv-b2-sparse"] = "ppr_preset(throughput): auto KV tier controlled";
+        preset.kv_elastic_borrow = ElasticKvBorrowMode::auto_select;
+        preset_reasons["kv-elastic-borrow"] = "ppr_preset(throughput): controlled Step 3 auto elastic KV";
+        preset.hetero_cold_cpu = HeteroColdCpuMode::auto_select;
+        preset_reasons["hetero-cold-cpu"] = "ppr_preset(throughput): auto Cold-CPU cooperative decode";
+        preset.hetero_vram_policy = HeteroVramPolicy::freq_2q;
+        preset_reasons["hetero-vram-policy"] = "ppr_preset(throughput): frequency-protected 2Q + anti-pingpong";
+        preset.async_overlap = AsyncOverlapMode::on;
+        preset_reasons["async-overlap"] = "ppr_preset(throughput): force async overlap enabled";
+        preset.async_h2d = AsyncOverlapMode::auto_select;
+        preset_reasons["async-h2d"] = "ppr_preset(throughput): dynamic per-layer async H2D (Vulkan 16MiB + HIP/CUDA)";
+        preset.l1l2_antipingpong = true;
+        preset_reasons["l1l2-antipingpong"] = "ppr_preset(throughput): S3-FIFO anti-pingpong enabled";
+        preset.spec_adaptive_d = "auto";
+        preset_reasons["spec-adaptive-d"] = "ppr_preset(throughput): MoE paging-aware adaptive draft length D";
+        preset.spec_auto = "auto";
+        preset_reasons["spec-auto"] = "ppr_preset(throughput): auto speculative selection/chaining with KV auto-yield";
+        preset.slot_sched_expert_aware = "on";
+        preset_reasons["slot-sched-expert-aware"] = "ppr_preset(throughput): expert-aware microbatch scheduling forced on";
+        preset.pinned_sync = true;
+        preset_reasons["pinned-sync"] = "ppr_preset(throughput): HIP & verified CUDA ABI 3 pinned epoch sync";
     }
 
     // 3. Backend / device / flash-attn
@@ -1804,116 +2406,6 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
                                             env_bool("PPR_PREFETCH_DIRECT"), std::optional<bool>{}, empty_reasons,
                                             false, r.sources.prefetch_direct, r.source_files, r.reasons);
 
-    std::optional<std::string> env_lp;
-    if (const char * v = nonempty_env("PPR_LINEAR_PREDICTOR")) {
-        reject_config_placeholder("PPR_LINEAR_PREDICTOR", v);
-        env_lp = std::string(v);
-    }
-    r.linear_predictor = pick_layered_option("linear-predictor", cli_opts.linear_predictor,
-                                             file_opts.linear_predictor, layers.files,
-                                             dir_opts.linear_predictor, layers.config_dir,
-                                             env_lp, std::optional<std::string>{}, empty_reasons,
-                                             std::string{}, r.sources.linear_predictor, r.source_files, r.reasons);
-    r.linear_predictor_tau = pick_layered_option("linear-predictor-tau", cli_opts.linear_predictor_tau,
-                                                 file_opts.linear_predictor_tau, layers.files,
-                                                 dir_opts.linear_predictor_tau, layers.config_dir,
-                                                 env_double("PPR_LINEAR_PREDICTOR_TAU", 0.05, 0.99),
-                                                 std::optional<double>{}, empty_reasons,
-                                                 0.80, r.sources.linear_predictor_tau, r.source_files, r.reasons);
-    r.linear_predictor_max_per_layer = pick_layered_option("linear-predictor-max-per-layer",
-                                                           cli_opts.linear_predictor_max_per_layer,
-                                                           file_opts.linear_predictor_max_per_layer, layers.files,
-                                                           dir_opts.linear_predictor_max_per_layer, layers.config_dir,
-                                                           env_size("PPR_LINEAR_PREDICTOR_MAX_PER_LAYER", 1, 16),
-                                                           std::optional<std::size_t>{}, empty_reasons,
-                                                           std::size_t{6}, r.sources.linear_predictor_max_per_layer, r.source_files, r.reasons);
-    std::optional<LinearPredictorGateMode> env_lp_gate;
-    if (const char * v = nonempty_env("PPR_LINEAR_PREDICTOR_GATE")) {
-        env_lp_gate = parse_config_gate_mode("PPR_LINEAR_PREDICTOR_GATE", v);
-    }
-    r.linear_predictor_gate = pick_layered_option("linear-predictor-gate", cli_opts.linear_predictor_gate,
-                                                  file_opts.linear_predictor_gate, layers.files,
-                                                  dir_opts.linear_predictor_gate, layers.config_dir,
-                                                  env_lp_gate, std::optional<LinearPredictorGateMode>{}, empty_reasons,
-                                                  LinearPredictorGateMode::auto_gate,
-                                                  r.sources.linear_predictor_gate, r.source_files, r.reasons);
-    r.linear_predictor_min_ctx = pick_layered_option("linear-predictor-min-ctx", cli_opts.linear_predictor_min_ctx,
-                                                     file_opts.linear_predictor_min_ctx, layers.files,
-                                                     dir_opts.linear_predictor_min_ctx, layers.config_dir,
-                                                     env_size("PPR_LINEAR_PREDICTOR_MIN_CTX", 0, 1048576),
-                                                     std::optional<std::size_t>{}, empty_reasons,
-                                                     std::size_t{1024}, r.sources.linear_predictor_min_ctx, r.source_files, r.reasons);
-    r.linear_predictor_window_ratio = pick_layered_option("linear-predictor-window-ratio",
-                                                          cli_opts.linear_predictor_window_ratio,
-                                                          file_opts.linear_predictor_window_ratio, layers.files,
-                                                          dir_opts.linear_predictor_window_ratio, layers.config_dir,
-                                                          env_double("PPR_LINEAR_PREDICTOR_WINDOW_RATIO", 0.5, 10.0),
-                                                          std::optional<double>{}, empty_reasons,
-                                                          2.2, r.sources.linear_predictor_window_ratio, r.source_files, r.reasons);
-    r.linear_predictor_min_io_share = pick_layered_option("linear-predictor-min-io-share",
-                                                          cli_opts.linear_predictor_min_io_share,
-                                                          file_opts.linear_predictor_min_io_share, layers.files,
-                                                          dir_opts.linear_predictor_min_io_share, layers.config_dir,
-                                                          env_double("PPR_LINEAR_PREDICTOR_MIN_IO_SHARE", 0.0, 0.95),
-                                                          std::optional<double>{}, empty_reasons,
-                                                          0.10, r.sources.linear_predictor_min_io_share, r.source_files, r.reasons);
-    r.linear_predictor_eval_steps = pick_layered_option("linear-predictor-eval-steps",
-                                                        cli_opts.linear_predictor_eval_steps,
-                                                        file_opts.linear_predictor_eval_steps, layers.files,
-                                                        dir_opts.linear_predictor_eval_steps, layers.config_dir,
-                                                        env_size("PPR_LINEAR_PREDICTOR_EVAL_STEPS", 4, 1024),
-                                                        std::optional<std::size_t>{}, empty_reasons,
-                                                        std::size_t{64}, r.sources.linear_predictor_eval_steps, r.source_files, r.reasons);
-    r.linear_predictor_min_hit_rate = pick_layered_option("linear-predictor-min-hit-rate",
-                                                          cli_opts.linear_predictor_min_hit_rate,
-                                                          file_opts.linear_predictor_min_hit_rate, layers.files,
-                                                          dir_opts.linear_predictor_min_hit_rate, layers.config_dir,
-                                                          env_double("PPR_LINEAR_PREDICTOR_MIN_HIT_RATE", 0.0, 1.0),
-                                                          std::optional<double>{}, empty_reasons,
-                                                          0.55, r.sources.linear_predictor_min_hit_rate, r.source_files, r.reasons);
-    std::optional<std::string> env_lp_stats;
-    if (const char * v = nonempty_env("PPR_LINEAR_PREDICTOR_STATS_OUT")) {
-        reject_config_placeholder("PPR_LINEAR_PREDICTOR_STATS_OUT", v);
-        env_lp_stats = std::string(v);
-    }
-    r.linear_predictor_stats_out = pick_layered_option("linear-predictor-stats-out",
-                                                       cli_opts.linear_predictor_stats_out,
-                                                       file_opts.linear_predictor_stats_out, layers.files,
-                                                       dir_opts.linear_predictor_stats_out, layers.config_dir,
-                                                       env_lp_stats, std::optional<std::string>{}, empty_reasons,
-                                                       std::string{}, r.sources.linear_predictor_stats_out, r.source_files, r.reasons);
-    r.ss_prefetch_max_inflight_mib = pick_layered_option("ss-prefetch-max-inflight-mib",
-                                                         cli_opts.ss_prefetch_max_inflight_mib,
-                                                         file_opts.ss_prefetch_max_inflight_mib, layers.files,
-                                                         dir_opts.ss_prefetch_max_inflight_mib, layers.config_dir,
-                                                         env_size("PPR_SS_PREFETCH_MAX_INFLIGHT_MIB", 4, 128),
-                                                         std::optional<std::size_t>{}, empty_reasons,
-                                                         std::size_t{24}, r.sources.ss_prefetch_max_inflight_mib, r.source_files, r.reasons);
-    r.ss_prefetch_threads = pick_layered_option("ss-prefetch-threads",
-                                                cli_opts.ss_prefetch_threads,
-                                                file_opts.ss_prefetch_threads, layers.files,
-                                                dir_opts.ss_prefetch_threads, layers.config_dir,
-                                                env_size("PPR_SS_PREFETCH_THREADS", 0, 4),
-                                                std::optional<std::size_t>{}, empty_reasons,
-                                                std::size_t{0}, r.sources.ss_prefetch_threads, r.source_files, r.reasons);
-
-    const bool lp_any_sub =
-        r.sources.linear_predictor_tau != ConfigSource::default_value ||
-        r.sources.linear_predictor_max_per_layer != ConfigSource::default_value ||
-        r.sources.linear_predictor_gate != ConfigSource::default_value ||
-        r.sources.linear_predictor_min_ctx != ConfigSource::default_value ||
-        r.sources.linear_predictor_window_ratio != ConfigSource::default_value ||
-        r.sources.linear_predictor_min_io_share != ConfigSource::default_value ||
-        r.sources.linear_predictor_eval_steps != ConfigSource::default_value ||
-        r.sources.linear_predictor_min_hit_rate != ConfigSource::default_value ||
-        r.sources.ss_prefetch_max_inflight_mib != ConfigSource::default_value ||
-        r.sources.ss_prefetch_threads != ConfigSource::default_value ||
-        !r.linear_predictor_stats_out.empty();
-    if (lp_any_sub && r.linear_predictor.empty()) {
-        throw Error(Failure::invalid_group,
-                    "linear-predictor-* options require explicit --linear-predictor / PPR_LINEAR_PREDICTOR");
-    }
-
     // Type 2b independent safety guard: ALWAYS defaults to auto_detect even when --auto-opt off!
     std::optional<DesktopVramGuardMode> env_desktop_guard;
     if (const char * v = nonempty_env("PPR_DESKTOP_VRAM_GUARD")) {
@@ -1975,7 +2467,9 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
                                               env_hs_tiering, preset.hetero_hs_tiering, preset_reasons,
                                               HeteroHsTieringMode::off, r.sources.hetero_hs_tiering, r.source_files, r.reasons);
 
-    // Type 3 hetero knobs (never auto-enabled)
+    // Deprecated legacy L+1 heuristic prefetch (removed in v0.6.1 Phase 3.1 after 3-way ablation).
+    // Accept legacy CLI/env values without breaking existing configs, emit a clear migration notice
+    // when enabled, and keep effective value false.
     std::optional<bool> env_hetero_prefetch;
     if (const char * v = nonempty_env("PPR_HETERO_PREFETCH")) {
         reject_config_placeholder("PPR_HETERO_PREFETCH", v);
@@ -1988,11 +2482,20 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
                         std::string("invalid PPR_HETERO_PREFETCH='") + v + "' (expected 0 or 1)");
         }
     }
-    r.hetero_prefetch = pick_layered_option("hetero-prefetch", cli_opts.hetero_prefetch,
-                                            file_opts.hetero_prefetch, layers.files,
-                                            dir_opts.hetero_prefetch, layers.config_dir,
-                                            env_hetero_prefetch, std::optional<bool>{}, empty_reasons,
-                                            false, r.sources.hetero_prefetch, r.source_files, r.reasons);
+    const bool requested_hetero_prefetch = pick_layered_option(
+        "hetero-prefetch", cli_opts.hetero_prefetch,
+        file_opts.hetero_prefetch, layers.files,
+        dir_opts.hetero_prefetch, layers.config_dir,
+        env_hetero_prefetch, std::optional<bool>{}, empty_reasons,
+        false, r.sources.hetero_prefetch, r.source_files, r.reasons);
+    if (requested_hetero_prefetch) {
+        std::fprintf(stderr,
+                     "[ppr-config] WARNING: --hetero-prefetch / PPR_HETERO_PREFETCH is deprecated and removed "
+                     "in v0.6.1 (0%% hit rate on Qwen3-30B, 0%% net speedup on GLM-4.5-Air); ignoring. "
+                     "For cold-path optimization, use PPRHOT01 (hotspot profile), PPR_HS_WARMER, and "
+                     "PPR_COLD_NVME_ASYNC_PATH=auto.\n");
+    }
+    r.hetero_prefetch = false;
 
     r.hetero_max_promo_per_layer = pick_layered_option(
         "hetero-max-promo-per-layer", cli_opts.hetero_max_promo_per_layer,
@@ -2068,21 +2571,473 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         std::optional<std::uint64_t>{}, empty_reasons,
         std::uint64_t{0}, r.sources.hetero_driver_reserve, r.source_files, r.reasons);
 
-    r.store_recovery_ms = pick_layered_option("store-recovery-ms", cli_opts.store_recovery_ms,
-                                              file_opts.store_recovery_ms, layers.files,
-                                              dir_opts.store_recovery_ms, layers.config_dir,
-                                              std::optional<std::uint64_t>{}, std::optional<std::uint64_t>{}, empty_reasons,
-                                              std::uint64_t{500}, r.sources.store_recovery_ms, r.source_files, r.reasons);
-    r.store_recovery_scan_limit = pick_layered_option("store-recovery-scan-limit", cli_opts.store_recovery_scan_limit,
-                                                      file_opts.store_recovery_scan_limit, layers.files,
-                                                      dir_opts.store_recovery_scan_limit, layers.config_dir,
-                                                      std::optional<std::size_t>{}, std::optional<std::size_t>{}, empty_reasons,
-                                                      std::size_t{4096}, r.sources.store_recovery_scan_limit, r.source_files, r.reasons);
-    r.capture_queue_shards = pick_layered_option("capture-queue-shards", cli_opts.capture_queue_shards,
-                                                 file_opts.capture_queue_shards, layers.files,
-                                                 dir_opts.capture_queue_shards, layers.config_dir,
-                                                 std::optional<std::size_t>{}, std::optional<std::size_t>{}, empty_reasons,
-                                                 std::size_t{8}, r.sources.capture_queue_shards, r.source_files, r.reasons);
+    // Single-source KV cache offload & spill configuration (consolidates PPR_KV_* env vars).
+    std::optional<KvOffloadMode> env_kv_mode;
+    if (const char * v = nonempty_env("PPR_KV_OFFLOAD_MODE")) {
+        env_kv_mode = parse_config_kv_offload_mode("PPR_KV_OFFLOAD_MODE", v);
+    }
+    r.kv_offload_mode = pick_layered_option(
+        "kv-offload-mode", cli_opts.kv_offload_mode,
+        file_opts.kv_offload_mode, layers.files,
+        dir_opts.kv_offload_mode, layers.config_dir,
+        env_kv_mode, preset.kv_offload_mode, preset_reasons,
+        KvOffloadMode::tier_a, r.sources.kv_offload_mode, r.source_files, r.reasons);
+
+    std::optional<bool> env_kv_auto_exact;
+    if (const char * v = nonempty_env("PPR_KV_AUTO_EXACT")) {
+        const std::string_view sv = trim_ascii(v);
+        if (sv == "1" || equals_ci(sv, "on") || equals_ci(sv, "true") || equals_ci(sv, "yes")) {
+            env_kv_auto_exact = true;
+        } else if (sv == "0" || equals_ci(sv, "off") || equals_ci(sv, "false") || equals_ci(sv, "no")) {
+            env_kv_auto_exact = false;
+        } else {
+            throw Error(Failure::invalid_group,
+                        std::string("invalid PPR_KV_AUTO_EXACT='") + v + "' (expected 0|1|on|off|true|false)");
+        }
+    }
+    r.kv_auto_exact = pick_layered_option(
+        "kv-auto-exact", cli_opts.kv_auto_exact,
+        file_opts.kv_auto_exact, layers.files,
+        dir_opts.kv_auto_exact, layers.config_dir,
+        env_kv_auto_exact, preset.kv_auto_exact, preset_reasons,
+        false, r.sources.kv_auto_exact, r.source_files, r.reasons);
+
+    std::optional<std::uint64_t> env_kv_ram;
+    if (const char * v = nonempty_env("PPR_KV_RAM_BUDGET")) {
+        env_kv_ram = parse_config_byte_size("PPR_KV_RAM_BUDGET", v, 0, std::numeric_limits<std::uint64_t>::max());
+    }
+    if (cli_opts.kv_ram_budget.has_value()) {
+        r.kv_ram_budget = cli_opts.kv_ram_budget;
+        r.sources.kv_ram_budget = ConfigSource::cli;
+    } else if (file_opts.kv_ram_budget.has_value()) {
+        r.kv_ram_budget = file_opts.kv_ram_budget;
+        r.sources.kv_ram_budget = ConfigSource::file;
+        if (const auto * sf = lookup_source_file(layers.files, "kv-ram-budget")) {
+            r.source_files["kv-ram-budget"] = *sf;
+        }
+    } else if (dir_opts.kv_ram_budget.has_value()) {
+        r.kv_ram_budget = dir_opts.kv_ram_budget;
+        r.sources.kv_ram_budget = ConfigSource::config_dir;
+        if (const auto * sf = lookup_source_file(layers.config_dir, "kv-ram-budget")) {
+            r.source_files["kv-ram-budget"] = *sf;
+        }
+    } else if (env_kv_ram.has_value()) {
+        r.kv_ram_budget = env_kv_ram;
+        r.sources.kv_ram_budget = ConfigSource::env;
+    } else {
+        r.kv_ram_budget = std::nullopt;
+        r.sources.kv_ram_budget = ConfigSource::default_value;
+    }
+
+    std::optional<std::string> env_kv_disk_dir;
+    if (const char * v = nonempty_env("PPR_KV_DISK_DIR")) {
+        reject_config_placeholder("PPR_KV_DISK_DIR", v);
+        env_kv_disk_dir = std::string(v);
+    }
+    r.kv_disk_dir = pick_layered_option(
+        "kv-disk-dir", cli_opts.kv_disk_dir,
+        file_opts.kv_disk_dir, layers.files,
+        dir_opts.kv_disk_dir, layers.config_dir,
+        env_kv_disk_dir, std::optional<std::string>{}, empty_reasons,
+        std::string{}, r.sources.kv_disk_dir, r.source_files, r.reasons);
+
+    std::optional<std::uint64_t> env_kv_disk_budget;
+    if (const char * v = nonempty_env("PPR_KV_DISK_BUDGET")) {
+        env_kv_disk_budget = parse_config_byte_size("PPR_KV_DISK_BUDGET", v, kMinKvDiskBudgetBytes, 4ULL << 40);
+    }
+    r.kv_disk_budget = pick_layered_option(
+        "kv-disk-budget", cli_opts.kv_disk_budget,
+        file_opts.kv_disk_budget, layers.files,
+        dir_opts.kv_disk_budget, layers.config_dir,
+        env_kv_disk_budget, std::optional<std::uint64_t>{}, empty_reasons,
+        std::uint64_t{4ULL << 30}, r.sources.kv_disk_budget, r.source_files, r.reasons);
+
+    r.kv_disk_coalesce_mib = pick_layered_option(
+        "kv-disk-coalesce-mib", cli_opts.kv_disk_coalesce_mib,
+        file_opts.kv_disk_coalesce_mib, layers.files,
+        dir_opts.kv_disk_coalesce_mib, layers.config_dir,
+        env_size("PPR_KV_DISK_COALESCE_MIB", 1, 4096), std::optional<std::size_t>{}, empty_reasons,
+        std::size_t{64}, r.sources.kv_disk_coalesce_mib, r.source_files, r.reasons);
+
+    r.kv_disk_min_tokens = pick_layered_option(
+        "kv-disk-min-tokens", cli_opts.kv_disk_min_tokens,
+        file_opts.kv_disk_min_tokens, layers.files,
+        dir_opts.kv_disk_min_tokens, layers.config_dir,
+        env_size("PPR_KV_DISK_MIN_TOKENS", 1, 1048576), std::optional<std::size_t>{}, empty_reasons,
+        std::size_t{256}, r.sources.kv_disk_min_tokens, r.source_files, r.reasons);
+
+    std::optional<bool> env_kv_flush_exit;
+    if (const char * v = nonempty_env("PPR_KV_DISK_FLUSH_ON_EXIT")) {
+        const std::string_view sv = trim_ascii(v);
+        reject_config_placeholder("PPR_KV_DISK_FLUSH_ON_EXIT", sv);
+        if (sv == "1" || equals_ci(sv, "on") || equals_ci(sv, "true") || equals_ci(sv, "yes")) {
+            env_kv_flush_exit = true;
+        } else if (sv == "0" || equals_ci(sv, "off") || equals_ci(sv, "false") || equals_ci(sv, "no")) {
+            env_kv_flush_exit = false;
+        } else {
+            throw Error(Failure::invalid_group,
+                        std::string("invalid PPR_KV_DISK_FLUSH_ON_EXIT='") + v + "'");
+        }
+    }
+    r.kv_disk_flush_on_exit = pick_layered_option(
+        "kv-disk-flush-on-exit", cli_opts.kv_disk_flush_on_exit,
+        file_opts.kv_disk_flush_on_exit, layers.files,
+        dir_opts.kv_disk_flush_on_exit, layers.config_dir,
+        env_kv_flush_exit, std::optional<bool>{}, empty_reasons,
+        false, r.sources.kv_disk_flush_on_exit, r.source_files, r.reasons);
+
+    std::optional<std::size_t> env_kv_b1_cpu_layers;
+    if (const char * v = nonempty_env("PPR_KV_B1_CPU_LAYERS")) {
+        env_kv_b1_cpu_layers = static_cast<std::size_t>(parse_config_u64("PPR_KV_B1_CPU_LAYERS", v, 0, 4096));
+    }
+    if (cli_opts.kv_b1_cpu_layers.has_value()) {
+        r.kv_b1_cpu_layers = cli_opts.kv_b1_cpu_layers;
+        r.sources.kv_b1_cpu_layers = ConfigSource::cli;
+    } else if (file_opts.kv_b1_cpu_layers.has_value()) {
+        r.kv_b1_cpu_layers = file_opts.kv_b1_cpu_layers;
+        r.sources.kv_b1_cpu_layers = ConfigSource::file;
+        if (const auto * sf = lookup_source_file(layers.files, "kv-b1-cpu-layers")) {
+            r.source_files["kv-b1-cpu-layers"] = *sf;
+        }
+    } else if (dir_opts.kv_b1_cpu_layers.has_value()) {
+        r.kv_b1_cpu_layers = dir_opts.kv_b1_cpu_layers;
+        r.sources.kv_b1_cpu_layers = ConfigSource::config_dir;
+        if (const auto * sf = lookup_source_file(layers.config_dir, "kv-b1-cpu-layers")) {
+            r.source_files["kv-b1-cpu-layers"] = *sf;
+        }
+    } else if (env_kv_b1_cpu_layers.has_value()) {
+        r.kv_b1_cpu_layers = env_kv_b1_cpu_layers;
+        r.sources.kv_b1_cpu_layers = ConfigSource::env;
+    }
+
+    std::optional<KvB2ExecMode> env_kv_b2_exec;
+    if (const char * v = nonempty_env("PPR_KV_B2_EXEC")) {
+        env_kv_b2_exec = parse_config_kv_b2_exec_mode("PPR_KV_B2_EXEC", v);
+    }
+    r.kv_b2_exec_mode = pick_layered_option(
+        "kv-b2-exec", cli_opts.kv_b2_exec_mode,
+        file_opts.kv_b2_exec_mode, layers.files,
+        dir_opts.kv_b2_exec_mode, layers.config_dir,
+        env_kv_b2_exec, std::optional<KvB2ExecMode>{}, empty_reasons,
+        KvB2ExecMode::auto_select, r.sources.kv_b2_exec_mode, r.source_files, r.reasons);
+
+    std::optional<std::uint32_t> env_kv_b2_page_tokens;
+    if (const char * v = nonempty_env("PPR_KV_B2_PAGE_TOKENS")) {
+        const std::uint64_t pt = parse_config_u64("PPR_KV_B2_PAGE_TOKENS", v, 16, 256);
+        if (pt != 16 && pt != 32 && pt != 64 && pt != 128 && pt != 256) {
+            throw Error(Failure::invalid_group,
+                        std::string("invalid PPR_KV_B2_PAGE_TOKENS='") + v + "' (expected 16|32|64|128|256)");
+        }
+        env_kv_b2_page_tokens = static_cast<std::uint32_t>(pt);
+    }
+    r.kv_b2_page_tokens = pick_layered_option(
+        "kv-b2-page-tokens", cli_opts.kv_b2_page_tokens,
+        file_opts.kv_b2_page_tokens, layers.files,
+        dir_opts.kv_b2_page_tokens, layers.config_dir,
+        env_kv_b2_page_tokens, std::optional<std::uint32_t>{}, empty_reasons,
+        std::uint32_t{64}, r.sources.kv_b2_page_tokens, r.source_files, r.reasons);
+
+    std::optional<std::size_t> env_kv_b2_bypass;
+    if (const char * v = nonempty_env("PPR_KV_B2_BYPASS_TOKENS")) {
+        const std::uint64_t parsed = parse_config_u64("PPR_KV_B2_BYPASS_TOKENS", v, 0, 262144);
+        if (parsed != 0 && parsed < 128) {
+            throw Error(Failure::invalid_group,
+                        std::string("invalid PPR_KV_B2_BYPASS_TOKENS='") + v + "' (expected 0 or 128..262144)");
+        }
+        env_kv_b2_bypass = static_cast<std::size_t>(parsed);
+    }
+    r.kv_b2_bypass_tokens = pick_layered_option(
+        "kv-b2-bypass-tokens", cli_opts.kv_b2_bypass_tokens,
+        file_opts.kv_b2_bypass_tokens, layers.files,
+        dir_opts.kv_b2_bypass_tokens, layers.config_dir,
+        env_kv_b2_bypass, std::optional<std::size_t>{}, empty_reasons,
+        std::size_t{0}, r.sources.kv_b2_bypass_tokens, r.source_files, r.reasons);
+
+    std::optional<bool> env_kv_b2_sparse;
+    if (const char * v = nonempty_env("PPR_KV_B2_SPARSE")) {
+        const std::string_view sv = trim_ascii(v);
+        if (sv == "1" || equals_ci(sv, "on") || equals_ci(sv, "true") || equals_ci(sv, "yes")) {
+            env_kv_b2_sparse = true;
+        } else if (sv == "0" || equals_ci(sv, "off") || equals_ci(sv, "false") || equals_ci(sv, "no")) {
+            env_kv_b2_sparse = false;
+        } else {
+            throw Error(Failure::invalid_group,
+                        std::string("invalid PPR_KV_B2_SPARSE='") + v + "' (expected 0|1|on|off|true|false)");
+        }
+    }
+    r.kv_b2_sparse = pick_layered_option(
+        "kv-b2-sparse", cli_opts.kv_b2_sparse,
+        file_opts.kv_b2_sparse, layers.files,
+        dir_opts.kv_b2_sparse, layers.config_dir,
+        env_kv_b2_sparse, preset.kv_b2_sparse, preset_reasons,
+        false, r.sources.kv_b2_sparse, r.source_files, r.reasons);
+
+    std::optional<std::uint32_t> env_kv_b2_topk;
+    if (const char * v = nonempty_env("PPR_KV_B2_TOPK_PAGES")) {
+        env_kv_b2_topk = static_cast<std::uint32_t>(parse_config_u64("PPR_KV_B2_TOPK_PAGES", v, 1, 4096));
+    }
+    r.kv_b2_topk_pages = pick_layered_option(
+        "kv-b2-topk-pages", cli_opts.kv_b2_topk_pages,
+        file_opts.kv_b2_topk_pages, layers.files,
+        dir_opts.kv_b2_topk_pages, layers.config_dir,
+        env_kv_b2_topk, std::optional<std::uint32_t>{}, empty_reasons,
+        std::uint32_t{32}, r.sources.kv_b2_topk_pages, r.source_files, r.reasons);
+
+    std::optional<std::uint32_t> env_kv_b2_sink;
+    if (const char * v = nonempty_env("PPR_KV_B2_SINK_PAGES")) {
+        env_kv_b2_sink = static_cast<std::uint32_t>(parse_config_u64("PPR_KV_B2_SINK_PAGES", v, 0, 64));
+    }
+    r.kv_b2_sink_pages = pick_layered_option(
+        "kv-b2-sink-pages", cli_opts.kv_b2_sink_pages,
+        file_opts.kv_b2_sink_pages, layers.files,
+        dir_opts.kv_b2_sink_pages, layers.config_dir,
+        env_kv_b2_sink, std::optional<std::uint32_t>{}, empty_reasons,
+        std::uint32_t{2}, r.sources.kv_b2_sink_pages, r.source_files, r.reasons);
+
+    std::optional<std::uint32_t> env_kv_b2_recent;
+    if (const char * v = nonempty_env("PPR_KV_B2_RECENT_PAGES")) {
+        env_kv_b2_recent = static_cast<std::uint32_t>(parse_config_u64("PPR_KV_B2_RECENT_PAGES", v, 1, 256));
+    }
+    r.kv_b2_recent_pages = pick_layered_option(
+        "kv-b2-recent-pages", cli_opts.kv_b2_recent_pages,
+        file_opts.kv_b2_recent_pages, layers.files,
+        dir_opts.kv_b2_recent_pages, layers.config_dir,
+        env_kv_b2_recent, std::optional<std::uint32_t>{}, empty_reasons,
+        std::uint32_t{4}, r.sources.kv_b2_recent_pages, r.source_files, r.reasons);
+
+    std::optional<KvB3ColdDtype> env_kv_b3_cold_dtype;
+    if (const char * v = nonempty_env("PPR_KV_B3_COLD_DTYPE")) {
+        env_kv_b3_cold_dtype = parse_config_kv_b3_cold_dtype("PPR_KV_B3_COLD_DTYPE", v);
+    }
+    r.kv_b3_cold_dtype = pick_layered_option(
+        "kv-b3-cold-dtype", cli_opts.kv_b3_cold_dtype,
+        file_opts.kv_b3_cold_dtype, layers.files,
+        dir_opts.kv_b3_cold_dtype, layers.config_dir,
+        env_kv_b3_cold_dtype, std::optional<KvB3ColdDtype>{}, empty_reasons,
+        KvB3ColdDtype::off, r.sources.kv_b3_cold_dtype, r.source_files, r.reasons);
+
+    std::optional<std::uint32_t> env_kv_b3_hot_pages;
+    if (const char * v = nonempty_env("PPR_KV_B3_HOT_PAGES")) {
+        env_kv_b3_hot_pages = static_cast<std::uint32_t>(parse_config_u64("PPR_KV_B3_HOT_PAGES", v, 0, 16384));
+    }
+    r.kv_b3_hot_pages = pick_layered_option(
+        "kv-b3-hot-pages", cli_opts.kv_b3_hot_pages,
+        file_opts.kv_b3_hot_pages, layers.files,
+        dir_opts.kv_b3_hot_pages, layers.config_dir,
+        env_kv_b3_hot_pages, std::optional<std::uint32_t>{}, empty_reasons,
+        std::uint32_t{0}, r.sources.kv_b3_hot_pages, r.source_files, r.reasons);
+
+    std::optional<KvB3SummaryDtype> env_kv_b3_summary_dtype;
+    if (const char * v = nonempty_env("PPR_KV_B3_SUMMARY_DTYPE")) {
+        env_kv_b3_summary_dtype = parse_config_kv_b3_summary_dtype("PPR_KV_B3_SUMMARY_DTYPE", v);
+    }
+    r.kv_b3_summary_dtype = pick_layered_option(
+        "kv-b3-summary-dtype", cli_opts.kv_b3_summary_dtype,
+        file_opts.kv_b3_summary_dtype, layers.files,
+        dir_opts.kv_b3_summary_dtype, layers.config_dir,
+        env_kv_b3_summary_dtype, std::optional<KvB3SummaryDtype>{}, empty_reasons,
+        KvB3SummaryDtype::f16, r.sources.kv_b3_summary_dtype, r.source_files, r.reasons);
+
+    std::optional<std::uint32_t> env_kv_b3_warm_pages;
+    if (const char * v = nonempty_env("PPR_KV_B3_WARM_PAGES")) {
+        env_kv_b3_warm_pages = static_cast<std::uint32_t>(parse_config_u64("PPR_KV_B3_WARM_PAGES", v, 0, 1024));
+    }
+    r.kv_b3_warm_pages = pick_layered_option(
+        "kv-b3-warm-pages", cli_opts.kv_b3_warm_pages,
+        file_opts.kv_b3_warm_pages, layers.files,
+        dir_opts.kv_b3_warm_pages, layers.config_dir,
+        env_kv_b3_warm_pages, std::optional<std::uint32_t>{}, empty_reasons,
+        std::uint32_t{0}, r.sources.kv_b3_warm_pages, r.source_files, r.reasons);
+
+    std::optional<bool> env_kv_b3_warm_lag1;
+    if (const char * v = nonempty_env("PPR_KV_B3_WARM_LAG1")) {
+        const std::string_view sv = trim_ascii(v);
+        reject_config_placeholder("PPR_KV_B3_WARM_LAG1", sv);
+        if (sv == "1" || equals_ci(sv, "on") || equals_ci(sv, "true") || equals_ci(sv, "yes")) {
+            env_kv_b3_warm_lag1 = true;
+        } else if (sv == "0" || equals_ci(sv, "off") || equals_ci(sv, "false") || equals_ci(sv, "no")) {
+            env_kv_b3_warm_lag1 = false;
+        } else {
+            throw Error(Failure::invalid_group,
+                        std::string("invalid PPR_KV_B3_WARM_LAG1='") + v + "' (expected 0|1|on|off|true|false)");
+        }
+    }
+    r.kv_b3_warm_lag1 = pick_layered_option(
+        "kv-b3-warm-lag1", cli_opts.kv_b3_warm_lag1,
+        file_opts.kv_b3_warm_lag1, layers.files,
+        dir_opts.kv_b3_warm_lag1, layers.config_dir,
+        env_kv_b3_warm_lag1, std::optional<bool>{}, empty_reasons,
+        false, r.sources.kv_b3_warm_lag1, r.source_files, r.reasons);
+
+    std::optional<ElasticKvBorrowMode> env_kv_elastic_borrow;
+    if (const char * v = nonempty_env("PPR_KV_ELASTIC_BORROW")) {
+        const std::string_view sv = trim_ascii(v);
+        reject_config_placeholder("PPR_KV_ELASTIC_BORROW", sv);
+        if (equals_ci(sv, "off") || sv == "0" || equals_ci(sv, "false")) {
+            env_kv_elastic_borrow = ElasticKvBorrowMode::off;
+        } else if (equals_ci(sv, "auto")) {
+            env_kv_elastic_borrow = ElasticKvBorrowMode::auto_select;
+        } else if (equals_ci(sv, "on") || sv == "1" || equals_ci(sv, "true")) {
+            env_kv_elastic_borrow = ElasticKvBorrowMode::on;
+        } else {
+            throw Error(Failure::invalid_group,
+                        std::string("invalid PPR_KV_ELASTIC_BORROW='") + v + "' (expected off|auto|on)");
+        }
+    }
+    r.kv_elastic_borrow = pick_layered_option(
+        "kv-elastic-borrow", cli_opts.kv_elastic_borrow,
+        file_opts.kv_elastic_borrow, layers.files,
+        dir_opts.kv_elastic_borrow, layers.config_dir,
+        env_kv_elastic_borrow, preset.kv_elastic_borrow, preset_reasons,
+        ElasticKvBorrowMode::off, r.sources.kv_elastic_borrow, r.source_files, r.reasons);
+
+    std::optional<std::uint32_t> env_kv_elastic_floor_pct;
+    if (const char * v = nonempty_env("PPR_KV_ELASTIC_FLOOR_PCT")) {
+        env_kv_elastic_floor_pct = static_cast<std::uint32_t>(parse_config_u64("PPR_KV_ELASTIC_FLOOR_PCT", v, 5, 95));
+    }
+    r.kv_elastic_floor_pct = pick_layered_option(
+        "kv-elastic-floor-pct", cli_opts.kv_elastic_floor_pct,
+        file_opts.kv_elastic_floor_pct, layers.files,
+        dir_opts.kv_elastic_floor_pct, layers.config_dir,
+        env_kv_elastic_floor_pct, std::optional<std::uint32_t>{}, empty_reasons,
+        std::uint32_t{20}, r.sources.kv_elastic_floor_pct, r.source_files, r.reasons);
+
+    std::optional<std::uint32_t> env_kv_elastic_step_pct;
+    if (const char * v = nonempty_env("PPR_KV_ELASTIC_STEP_PCT")) {
+        env_kv_elastic_step_pct = static_cast<std::uint32_t>(parse_config_u64("PPR_KV_ELASTIC_STEP_PCT", v, 1, 50));
+    }
+    r.kv_elastic_step_pct = pick_layered_option(
+        "kv-elastic-step-pct", cli_opts.kv_elastic_step_pct,
+        file_opts.kv_elastic_step_pct, layers.files,
+        dir_opts.kv_elastic_step_pct, layers.config_dir,
+        env_kv_elastic_step_pct, std::optional<std::uint32_t>{}, empty_reasons,
+        std::uint32_t{5}, r.sources.kv_elastic_step_pct, r.source_files, r.reasons);
+
+    std::optional<std::uint32_t> env_kv_elastic_headroom_pct;
+    if (const char * v = nonempty_env("PPR_KV_ELASTIC_HEADROOM_PCT")) {
+        env_kv_elastic_headroom_pct = static_cast<std::uint32_t>(parse_config_u64("PPR_KV_ELASTIC_HEADROOM_PCT", v, 0, 50));
+    }
+    r.kv_elastic_headroom_pct = pick_layered_option(
+        "kv-elastic-headroom-pct", cli_opts.kv_elastic_headroom_pct,
+        file_opts.kv_elastic_headroom_pct, layers.files,
+        dir_opts.kv_elastic_headroom_pct, layers.config_dir,
+        env_kv_elastic_headroom_pct, std::optional<std::uint32_t>{}, empty_reasons,
+        std::uint32_t{5}, r.sources.kv_elastic_headroom_pct, r.source_files, r.reasons);
+
+    std::optional<std::uint32_t> env_kv_elastic_reclaim_hyst_pct;
+    if (const char * v = nonempty_env("PPR_KV_ELASTIC_RECLAIM_HYST_PCT")) {
+        env_kv_elastic_reclaim_hyst_pct = static_cast<std::uint32_t>(parse_config_u64("PPR_KV_ELASTIC_RECLAIM_HYST_PCT", v, 1, 80));
+    }
+    r.kv_elastic_reclaim_hyst_pct = pick_layered_option(
+        "kv-elastic-reclaim-hyst-pct", cli_opts.kv_elastic_reclaim_hyst_pct,
+        file_opts.kv_elastic_reclaim_hyst_pct, layers.files,
+        dir_opts.kv_elastic_reclaim_hyst_pct, layers.config_dir,
+        env_kv_elastic_reclaim_hyst_pct, std::optional<std::uint32_t>{}, empty_reasons,
+        std::uint32_t{15}, r.sources.kv_elastic_reclaim_hyst_pct, r.source_files, r.reasons);
+
+    std::optional<std::uint32_t> env_kv_elastic_reclaim_hold_ms;
+    if (const char * v = nonempty_env("PPR_KV_ELASTIC_RECLAIM_HOLD_MS")) {
+        env_kv_elastic_reclaim_hold_ms = static_cast<std::uint32_t>(parse_config_u64("PPR_KV_ELASTIC_RECLAIM_HOLD_MS", v, 0, 600000));
+    }
+    r.kv_elastic_reclaim_hold_ms = pick_layered_option(
+        "kv-elastic-reclaim-hold-ms", cli_opts.kv_elastic_reclaim_hold_ms,
+        file_opts.kv_elastic_reclaim_hold_ms, layers.files,
+        dir_opts.kv_elastic_reclaim_hold_ms, layers.config_dir,
+        env_kv_elastic_reclaim_hold_ms, std::optional<std::uint32_t>{}, empty_reasons,
+        std::uint32_t{30000}, r.sources.kv_elastic_reclaim_hold_ms, r.source_files, r.reasons);
+
+    std::optional<AsyncOverlapMode> env_async_overlap;
+    if (const char * v = nonempty_env("PPR_ASYNC_OVERLAP")) {
+        env_async_overlap = parse_config_async_overlap_mode("PPR_ASYNC_OVERLAP", v);
+    }
+    r.async_overlap = pick_layered_option(
+        "async-overlap", cli_opts.async_overlap,
+        file_opts.async_overlap, layers.files,
+        dir_opts.async_overlap, layers.config_dir,
+        env_async_overlap, preset.async_overlap, preset_reasons,
+        AsyncOverlapMode::auto_select, r.sources.async_overlap, r.source_files, r.reasons);
+
+    std::optional<AsyncOverlapMode> env_async_h2d;
+    if (const char * v = nonempty_env("PPR_ASYNC_H2D")) {
+        env_async_h2d = parse_config_async_overlap_mode("PPR_ASYNC_H2D", v);
+    }
+    r.async_h2d = pick_layered_option(
+        "async-h2d", cli_opts.async_h2d,
+        file_opts.async_h2d, layers.files,
+        dir_opts.async_h2d, layers.config_dir,
+        env_async_h2d, preset.async_h2d, preset_reasons,
+        AsyncOverlapMode::auto_select, r.sources.async_h2d, r.source_files, r.reasons);
+    if (r.async_overlap == AsyncOverlapMode::off) {
+        r.async_h2d = AsyncOverlapMode::off;
+        r.reasons["async-h2d"] = "forced_off_by_async_overlap_off";
+    }
+
+    auto parse_flex_bool_env = [](const char * name) -> std::optional<bool> {
+        if (const char * v = nonempty_env(name)) {
+            const std::string_view sv = trim_ascii(v);
+            reject_config_placeholder(name, sv);
+            if (sv == "1" || equals_ci(sv, "on") || equals_ci(sv, "true") || equals_ci(sv, "yes")) {
+                return true;
+            }
+            if (sv == "0" || equals_ci(sv, "off") || equals_ci(sv, "false") || equals_ci(sv, "no")) {
+                return false;
+            }
+            throw Error(Failure::invalid_group,
+                        std::string("invalid ") + name + "='" + v + "' (expected 0|1|on|off|true|false)");
+        }
+        return std::nullopt;
+    };
+
+    r.l1l2_antipingpong = pick_layered_option(
+        "l1l2-antipingpong", cli_opts.l1l2_antipingpong,
+        file_opts.l1l2_antipingpong, layers.files,
+        dir_opts.l1l2_antipingpong, layers.config_dir,
+        parse_flex_bool_env("PPR_L1L2_ANTIPINGPONG"), preset.l1l2_antipingpong, preset_reasons,
+        true, r.sources.l1l2_antipingpong, r.source_files, r.reasons);
+
+    std::optional<std::string> env_spec_adaptive_d;
+    if (const char * v = nonempty_env("PPR_SPEC_ADAPTIVE_D")) {
+        env_spec_adaptive_d = parse_config_tri_mode_str("PPR_SPEC_ADAPTIVE_D", v);
+    }
+    r.spec_adaptive_d = pick_layered_option(
+        "spec-adaptive-d", cli_opts.spec_adaptive_d,
+        file_opts.spec_adaptive_d, layers.files,
+        dir_opts.spec_adaptive_d, layers.config_dir,
+        env_spec_adaptive_d, preset.spec_adaptive_d, preset_reasons,
+        std::string{"auto"}, r.sources.spec_adaptive_d, r.source_files, r.reasons);
+
+    std::optional<std::string> env_spec_auto;
+    if (const char * v = nonempty_env("PPR_SPEC_AUTO")) {
+        env_spec_auto = parse_config_tri_mode_str("PPR_SPEC_AUTO", v);
+    }
+    r.spec_auto = pick_layered_option(
+        "spec-auto", cli_opts.spec_auto,
+        file_opts.spec_auto, layers.files,
+        dir_opts.spec_auto, layers.config_dir,
+        env_spec_auto, preset.spec_auto, preset_reasons,
+        std::string{"off"}, r.sources.spec_auto, r.source_files, r.reasons);
+
+    std::optional<std::string> env_slot_sched;
+    if (const char * v = nonempty_env("PPR_SLOT_SCHED_EXPERT_AWARE")) {
+        env_slot_sched = parse_config_tri_mode_str("PPR_SLOT_SCHED_EXPERT_AWARE", v);
+    }
+    r.slot_sched_expert_aware = pick_layered_option(
+        "slot-sched-expert-aware", cli_opts.slot_sched_expert_aware,
+        file_opts.slot_sched_expert_aware, layers.files,
+        dir_opts.slot_sched_expert_aware, layers.config_dir,
+        env_slot_sched, preset.slot_sched_expert_aware, preset_reasons,
+        std::string{"off"}, r.sources.slot_sched_expert_aware, r.source_files, r.reasons);
+
+    std::optional<bool> env_pinned_sync = parse_flex_bool_env("PPR_HIP_PINNED_SYNC");
+    if (!env_pinned_sync.has_value()) {
+        env_pinned_sync = parse_flex_bool_env("PPR_CUDA_PINNED_SYNC");
+    }
+    r.pinned_sync = pick_layered_option(
+        "pinned-sync", cli_opts.pinned_sync,
+        file_opts.pinned_sync, layers.files,
+        dir_opts.pinned_sync, layers.config_dir,
+        env_pinned_sync, preset.pinned_sync, preset_reasons,
+        false, r.sources.pinned_sync, r.source_files, r.reasons);
 
     if (resolve_io_backend) {
         IoEngineConfig io_cfg{r.io_engine_requested, r.io_uring_qd, r.io_uring_direct, r.io_uring_direct_slots};
@@ -2114,6 +3069,75 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeOptions & cli_opts,
 ResolvedRuntimeConfig resolve_runtime_config(const RuntimeOptions & explicit_opts,
                                              bool resolve_io_backend) {
     return resolve_runtime_config(explicit_opts, RuntimeOptions{}, resolve_io_backend);
+}
+
+namespace {
+std::mutex & server_runtime_layers_mu() {
+    static std::mutex mu;
+    return mu;
+}
+RuntimeConfigLayers & server_runtime_layers_store() {
+    static RuntimeConfigLayers store;
+    return store;
+}
+bool & server_runtime_layers_set_flag() {
+    static bool flag = false;
+    return flag;
+}
+} // namespace
+
+void set_server_runtime_layers(const RuntimeConfigLayers & layers) {
+    std::lock_guard<std::mutex> lk(server_runtime_layers_mu());
+    server_runtime_layers_store() = layers;
+    server_runtime_layers_set_flag() = true;
+}
+
+void clear_server_runtime_layers() {
+    std::lock_guard<std::mutex> lk(server_runtime_layers_mu());
+    server_runtime_layers_store() = RuntimeConfigLayers{};
+    server_runtime_layers_set_flag() = false;
+}
+
+ResolvedRuntimeConfig resolve_server_runtime_config(const AutoPresetContext & auto_ctx,
+                                                    bool resolve_io_backend) {
+    RuntimeConfigLayers layers;
+    bool has_layers = false;
+    {
+        std::lock_guard<std::mutex> lk(server_runtime_layers_mu());
+        has_layers = server_runtime_layers_set_flag();
+        if (has_layers) {
+            layers = server_runtime_layers_store();
+        }
+    }
+    if (!has_layers) {
+        return resolve_runtime_config(RuntimeConfigLayers{}, auto_ctx, resolve_io_backend);
+    }
+    return resolve_runtime_config(layers, auto_ctx, resolve_io_backend);
+}
+
+ResolvedRuntimeConfig resolve_server_runtime_config(bool resolve_io_backend) {
+    AutoPresetContext auto_ctx;
+    auto_ctx.enabled = false;
+    return resolve_server_runtime_config(auto_ctx, resolve_io_backend);
+}
+
+void normalize_pinned_sync_env(const ResolvedRuntimeConfig & rt) noexcept {
+    // Only write canonical "1"/"0" when pinned_sync was explicitly driven by any non-default
+    // source (CLI, --config, --config-dir, env, or --ppr-preset), or when either backend env
+    // variable is already present with a non-canonical spelling (e.g. TRUE/yes/NO).
+    const bool hip_set = (std::getenv("PPR_HIP_PINNED_SYNC") != nullptr);
+    const bool cuda_set = (std::getenv("PPR_CUDA_PINNED_SYNC") != nullptr);
+    if (rt.sources.pinned_sync == ConfigSource::default_value && !hip_set && !cuda_set) {
+        return;
+    }
+    const char * val = rt.pinned_sync ? "1" : "0";
+#ifdef _WIN32
+    _putenv_s("PPR_HIP_PINNED_SYNC", val);
+    _putenv_s("PPR_CUDA_PINNED_SYNC", val);
+#else
+    setenv("PPR_HIP_PINNED_SYNC", val, /*overwrite=*/1);
+    setenv("PPR_CUDA_PINNED_SYNC", val, /*overwrite=*/1);
+#endif
 }
 
 ScopedLocalRuntimeOptions::ScopedLocalRuntimeOptions(RuntimeOptions options) noexcept

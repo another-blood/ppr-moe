@@ -129,7 +129,7 @@ fi
 
 cli_server_flag=OFF
 extra_targets=()
-if [[ ${PPR_BUILD_CLI_SERVER:-0} == 1 ]]; then
+if [[ ${PPR_BUILD_CLI_SERVER:-1} == 1 ]]; then
     cli_server_flag=ON
     extra_targets=(llama-cli llama-server)
 fi
@@ -150,4 +150,4 @@ ncpu=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
     -DLLAMA_BUILD_TOOLS="$cli_server_flag" -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER="$cli_server_flag" \
     -DLLAMA_BUILD_UI=OFF -DLLAMA_BUILD_MTMD=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_LLGUIDANCE=OFF
 
-"$cmake_bin" --build "$binary_dir" --target ppr-replay ppr-inspect ppr-train ppr-typec-probe ${extra_targets[@]+"${extra_targets[@]}"} --parallel "$ncpu"
+"$cmake_bin" --build "$binary_dir" --target llama ppr-inspect ppr-typec-probe ${extra_targets[@]+"${extra_targets[@]}"} --parallel "$ncpu"

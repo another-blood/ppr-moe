@@ -2,12 +2,14 @@
 
 #include "ppr/device_backend.hpp"
 #include "ppr/device_slot_pool.hpp"
+#include "ppr/elastic_kv_tail.hpp"
+#include "ppr/hotspot_profile.hpp"
+#include "ppr/spec_adaptive_draft.hpp"
 #include "ppr/expert_buffer.hpp"
 #include "ppr/expert_source.hpp"
-#include "ppr/router_signal.hpp"
+#include "ppr/kv_budget_broker.hpp"
 #include "ppr/runtime_config.hpp"
 #include "ppr/slot_pool.hpp"
-#include "ppr/ss_prefetch.hpp"
 #ifdef __linux__
 #include "ppr/io_uring_ring.hpp"
 #endif
@@ -122,11 +124,29 @@ enum class HeteroHsWarmerMode : std::uint8_t {
     sync = 3,
 };
 
+enum class AsyncOverlapLevel : std::uint8_t {
+    level_0_bypass = 0,         // paged_layers == 0 or async_overlap == off
+    level_1_h2d_only = 1,       // Type C dGPU where VRAM + Host HS >= 100% experts
+    level_2a_uma_storage = 2,   // Type B UMA with paged_layers > 0 (Level-A only)
+    level_2b_full_pipeline = 3, // Type C dGPU with VRAM + Host HS < 100% experts (Level-A + Level-B)
+};
+
+inline const char * async_overlap_level_name(AsyncOverlapLevel level) noexcept {
+    switch (level) {
+        case AsyncOverlapLevel::level_0_bypass: return "level_0_bypass";
+        case AsyncOverlapLevel::level_1_h2d_only: return "level_1_h2d_only";
+        case AsyncOverlapLevel::level_2a_uma_storage: return "level_2a_uma_storage";
+        case AsyncOverlapLevel::level_2b_full_pipeline: return "level_2b_full_pipeline";
+        default: return "level_0_bypass";
+    }
+}
+
 struct HeteroDeviceLedgerInput {
     std::uint64_t model_resident_non_expert_bytes = 0;
     std::uint64_t kv_and_ssm_bytes = 0;
     std::uint64_t compute_workspace_bytes = 0;
     std::uint64_t driver_misc_reserve_bytes = 0; // 0 = auto per backend/topology
+    std::uint64_t extra_vram_reserve_bytes = 0;  // additive per-device reserve (e.g. built-in MTP KV + h_nextn_dev + compute)
 };
 
 struct HeteroExpertConfig {
@@ -172,6 +192,7 @@ struct HeteroExpertConfig {
     // Enable HS Cold/Warm 2Q tiering + exclusive-leaning CS demotion/promotion hints under Cold-CPU.
     bool hs_cold_warm_tiering = true;
     // Enable heuristic L+1 lookahead pre-staging (Type 3 opt-in, default false).
+    // Deprecated in v0.6.1 (legacy L+1 heuristic prefetch removed); kept as no-op for ABI/config compat.
     bool lookahead_prefetch = false;
     // Allow Cold-CPU cooperative decode execution (set false by engine for non-SiLU / biased / amax models).
     bool allow_cold_cpu = true;
@@ -194,8 +215,6 @@ struct HeteroExpertConfig {
     // Optional route observer callback.
     HeteroRouteObserver route_observer = nullptr;
     void * route_observer_data = nullptr;
-    // Optional opt-in path to record decode router signals + pre-load tier labels ("PPRRSIG1").
-    std::string dump_router_signals_path;
     // Optional deterministic desktop probe override for unit tests.
     const DesktopEnvironmentProbe * desktop_probe_override = nullptr;
     // Maximum concurrent sequences (llama_context_params::n_seq_max; 1 = single-stream).
@@ -204,7 +223,51 @@ struct HeteroExpertConfig {
     std::optional<HeteroHsWarmerMode> hs_warmer_mode;
     // Direction 3: Bounded pinned Host HS direct-DMA cap in bytes (nullopt = env PPR_PINNED_HS_CAP_MIB or auto; 0 = off).
     std::optional<std::uint64_t> pinned_hs_cap_bytes;
+    // v0.6.0 Phase 1: Opt-in Elastic -c KV Tail-Borrowing (L2 VRAM Cache) config.
+    ElasticKvTailConfig elastic_kv{};
+    // v0.6.2 Step 1: L1<->L2 anti-pingpong eviction/demote policy (default true; env PPR_L1L2_ANTIPINGPONG).
+    bool l1l2_antipingpong = true;
+    // v0.6.2 Step 1: Opt-in lightweight hotspot expert ID profile path (env PPR_HOTSPOT_PROFILE).
+    std::string hotspot_profile_path;
+    // v0.6.2 Step 1: Pre-populate top hotspot experts into L1/L2 VRAM at startup when a profile loads.
+    bool hotspot_prefill_vram = true;
+    // v0.6.1 Phase 1.3: Native speculative decoding verification capacity (0 = disabled,
+    // else D + 1 tokens clamped to <= kMaxDecodeBatchTokens = 16, so D <= 15).
+    std::size_t spec_verify_max_tokens = 0;
+    // v0.6.1 Phase 1.3: Allow mixed-precision Cold-CPU inside explicitly marked speculative
+    // verification batches (default false = GPU-exact verification to protect draft acceptance).
+    bool spec_cold_cpu = false;
+    // v0.6.1 Phase 1.3: Extra VRAM headroom reserved on GPU 0 (e.g. -md draft model + draft KV).
+    std::uint64_t extra_vram_reserve_bytes = 0;
+    // Target device index for extra_vram_reserve_bytes (-1 = none/CPU-only draft, >= 0 = GPU device index).
+    std::int32_t extra_vram_reserve_device = 0;
+    // v0.6.2 Step 5b: dGPU Vulkan dynamic async_h2d miss_bytes threshold (default 16 MiB).
+    // 0 = always use transfer_queue; >0 = route small Host-RAM misses inline on compute_queue.
+    std::uint64_t vk_async_h2d_min_bytes = 16ULL << 20;
 };
+
+// Pure per-layer routing policy for dynamic async_h2d (v0.6.2 Step 5b).
+// HIP/CUDA have negligible stream launch overhead and always use their dedicated H2D stream
+// when global async_h2d is active. dGPU Vulkan routes a layer to transfer_queue iff:
+//   - min_bytes == 0 (explicit force), OR
+//   - the layer has at least one cold NVMe miss (disk I/O overlap pays for queue sync), OR
+//   - total demand H2D bytes for this layer >= min_bytes.
+inline bool decide_layer_async_h2d(bool global_async_h2d_active,
+                                   bool backend_uses_dynamic_threshold,
+                                   std::uint64_t layer_miss_bytes,
+                                   bool has_nvme_miss,
+                                   std::uint64_t min_bytes) noexcept {
+    if (!global_async_h2d_active) {
+        return false;
+    }
+    if (!backend_uses_dynamic_threshold) {
+        return true;
+    }
+    if (min_bytes == 0 || has_nvme_miss) {
+        return true;
+    }
+    return layer_miss_bytes >= min_bytes;
+}
 
 struct HeteroDeviceStats {
     std::int32_t device_index = 0;
@@ -227,12 +290,17 @@ struct HeteroDeviceStats {
     std::size_t vram_chunks = 0;
     std::size_t vram_slots = 0;
     double vram_residency_ratio = 0.0;
+    double effective_vram_residency_ratio = 0.0;
     std::uint64_t requests = 0;
     std::uint64_t vram_hits = 0;
     std::uint64_t vram_evictions = 0;
     std::uint64_t vram_promotions = 0;
     std::uint64_t cold_cpu_experts = 0;
     std::uint64_t cold_cpu_ns = 0;
+    std::uint64_t cold_hs_routed_to_gpu = 0;
+    std::uint64_t multi_seq_placed_to_gpu = 0;
+    bool auto_direct_io_active = false;
+    bool over_ram_disk_bound = false;
     std::uint64_t h2d_bytes = 0;
     std::uint64_t copy_ns = 0;
     std::uint64_t sync_wait_ns = 0;
@@ -281,8 +349,6 @@ struct HeteroExpertStats {
     std::size_t paged_vram_slots = 0;
     std::uint64_t host_hs_bytes = 0;
     std::size_t host_hs_slots = 0;
-    std::uint64_t bypass_ring_bytes = 0;
-    std::size_t bypass_ring_slots = 0;
     EnvClass env_class = EnvClass::type_c;
     bool env_host_hs_usable = false;
     std::string env_policy_reason;
@@ -328,6 +394,10 @@ struct HeteroExpertStats {
     std::uint64_t h2d_bytes = 0;
     std::uint64_t cold_cpu_experts = 0;
     std::uint64_t cold_cpu_ns = 0;
+    std::uint64_t cold_hs_routed_to_gpu = 0;
+    std::uint64_t multi_seq_placed_to_gpu = 0;
+    bool auto_direct_io_active = false;
+    bool over_ram_disk_bound = false;
     std::uint64_t copy_callbacks = 0;
     std::uint64_t sync_wait_ns = 0;
     std::uint64_t copy_ns = 0;
@@ -335,12 +405,6 @@ struct HeteroExpertStats {
     std::uint64_t prepare_prefill_groups = 0;
     std::uint64_t prepare_decode_ns = 0;
     std::uint64_t prepare_decode_groups = 0;
-    std::uint64_t pf_launched = 0;
-    std::uint64_t pf_completed = 0;
-    std::uint64_t pf_hits = 0;
-    std::uint64_t pf_consumed = 0;
-    std::uint64_t pf_wasted_bytes = 0;
-    std::uint64_t pf_gate_paused = 0;
     std::uint64_t groups_failed = 0;
     std::uint64_t decode_layer_steps = 0;
     std::uint64_t decode_layer_full_vram_hits = 0;
@@ -363,6 +427,59 @@ struct HeteroExpertStats {
     double pinned_hs_register_ms = 0.0;
     std::uint64_t pinned_hs_direct_hits = 0;
     std::uint64_t pinned_hs_direct_bytes = 0;
+    // v0.5.0 3-level static gate & async overlap state.
+    AsyncOverlapMode async_overlap_mode = AsyncOverlapMode::auto_select;
+    AsyncOverlapMode async_h2d_mode = AsyncOverlapMode::auto_select;
+    AsyncOverlapLevel async_overlap_level = AsyncOverlapLevel::level_0_bypass;
+    bool async_h2d_active = false;
+    std::uint64_t vk_async_h2d_min_bytes = 16ULL << 20;
+    std::uint64_t vk_async_h2d_transfer_layers = 0;
+    std::uint64_t vk_async_h2d_compute_layers = 0;
+    std::uint64_t dual_branch_layers = 0;
+    std::uint64_t dual_branch_skipped_hit = 0;
+    std::uint64_t dual_branch_skipped_full_miss = 0;
+    std::uint64_t per_role_h2d_submits = 0;
+    // v0.6.0 Elastic KV Tail-Borrowing (L2 VRAM Cache) stats.
+    bool elastic_kv_active = false;
+    std::uint32_t elastic_kv_n_ctx = 0;
+    std::uint32_t elastic_kv_floor_row = 0;
+    std::uint32_t elastic_kv_active_limit = 0;
+    std::uint32_t elastic_kv_total_slices = 0;
+    std::uint32_t elastic_kv_borrowed_slices_now = 0;
+    std::uint32_t elastic_kv_total_net_slots = 0;
+    std::uint32_t elastic_kv_borrowed_slots_now = 0;
+    std::uint64_t elastic_kv_borrowable_bytes = 0;
+    std::uint64_t elastic_l2_hits = 0;
+    std::uint64_t elastic_l2_demotes = 0;
+    std::uint64_t elastic_l2_evictions = 0;
+    std::uint64_t elastic_l2_invalidated_entries = 0;
+    std::uint64_t elastic_l2_d2d_bytes = 0;
+    std::uint64_t elastic_l2_d2d_ns = 0;
+    std::uint64_t elastic_l2_promote_bytes = 0;
+    std::uint64_t elastic_l2_demote_bytes = 0;
+    std::uint64_t elastic_l2_decode_promotes = 0;
+    std::uint64_t elastic_l2_decode_demotes = 0;
+    std::uint64_t elastic_l2_decode_promote_bytes = 0;
+    std::uint64_t elastic_l2_decode_demote_bytes = 0;
+    std::uint64_t elastic_l2_decode_promote_dev_ns = 0;
+    std::uint64_t elastic_l2_decode_demote_dev_ns = 0;
+    std::uint64_t elastic_l2_pingpong_promotes = 0;
+    std::uint64_t elastic_l2_demote_skipped_cold = 0;
+    std::uint64_t l1_cold_recycled = 0;
+    std::uint64_t hotspot_profile_loaded_entries = 0;
+    std::uint64_t hotspot_prefill_l1_experts = 0;
+    std::uint64_t hotspot_prefill_l2_experts = 0;
+    std::uint64_t elastic_yield_events = 0;
+    std::uint64_t elastic_single_slice_yields = 0;
+    std::uint64_t elastic_multi_slice_yields = 0;
+    std::uint64_t elastic_reclaim_events = 0;
+    std::uint64_t elastic_whole_buffer_reclaims = 0;
+    std::uint64_t elastic_sync_barriers = 0;
+    std::uint64_t elastic_stale_gen_rejections = 0;
+    std::uint64_t elastic_single_yield_ns_max = 0;
+    std::uint64_t elastic_multi_yield_ns_max = 0;
+    double elastic_single_yield_p95_ms = 0.0;
+    double elastic_multi_yield_p95_ms = 0.0;
 };
 
 // Backend-agnostic heterogeneous MoE coordinator (single-GPU & multi-GPU
@@ -406,6 +523,7 @@ public:
     ggml_backend_t gpu_backend_for_layer(std::size_t layer) const;
     std::size_t owner_device_for_layer(std::size_t layer) const;
     ggml_tensor * slot_map(std::size_t layer) const;
+    ggml_tensor * miss_slot_map(std::size_t layer) const;
     ggml_tensor * bank_tensor(std::size_t layer, Role role) const;
     ExpertLayout layer_layout(std::size_t layer) const;
     ggml_tensor * bank_gate_up(std::size_t layer) const;
@@ -424,13 +542,172 @@ public:
         }
         return cold_cpu_active_;
     }
+    std::uint64_t cold_cpu_topology_epoch() const noexcept { return cold_cpu_topology_epoch_; }
+    std::uint64_t cold_cpu_device_mask() const noexcept { return cold_cpu_device_mask_; }
     bool cold_cpu_enabled_for_layer(std::size_t layer) const noexcept;
+    bool async_h2d_active() const noexcept;
+    bool async_h2d_dual_branch_enabled() const noexcept;
+    bool async_h2d_dual_branch_enabled_for_layer(std::size_t layer) const noexcept;
+    ggml_tensor * merge_miss_branch(ggml_context * ctx,
+                                    ggml_tensor * hot_experts,
+                                    ggml_tensor * miss_experts) const;
+    void clear_miss_branches() noexcept { miss_branch_nodes_.clear(); }
+    void register_miss_branch_nodes(std::size_t layer, const std::vector<ggml_tensor *> & nodes) {
+        if (layer >= miss_branch_nodes_.size()) {
+            miss_branch_nodes_.resize(layer + 1);
+        }
+        miss_branch_nodes_[layer] = nodes;
+    }
     std::size_t max_cold_cpu_batch_tokens() const noexcept { return max_cold_batch_tokens_; }
     std::size_t max_decode_batch_tokens() const noexcept {
-        return config_.n_seq_max > 1
-            ? std::min<std::size_t>(config_.n_seq_max, kMaxDecodeBatchTokens)
-            : 1;
+        const std::size_t seq_lim = config_.n_seq_max > 1 ? config_.n_seq_max : 1U;
+        const std::size_t spec_lim = config_.spec_verify_max_tokens > 1 ? config_.spec_verify_max_tokens : 1U;
+        return std::min<std::size_t>(std::max(seq_lim, spec_lim), kMaxDecodeBatchTokens);
     }
+    std::size_t spec_verify_max_tokens() const noexcept {
+        return std::min<std::size_t>(config_.spec_verify_max_tokens, kMaxDecodeBatchTokens);
+    }
+    bool spec_cold_cpu_enabled() const noexcept { return config_.spec_cold_cpu; }
+    void flush_current_spec_verify_ubatch() noexcept {
+        if (!spec_verify_recording_) {
+            return;
+        }
+        if (!has_failure_ && spec_verify_ubatch_tokens_ > 0U) {
+            const std::uint64_t cur_misses = stats_.requests >= stats_.vram_hits
+                ? (stats_.requests - stats_.vram_hits) : 0U;
+            const std::uint64_t d_misses = cur_misses >= spec_verify_start_misses_
+                ? (cur_misses - spec_verify_start_misses_) : 0U;
+            const std::uint64_t d_h2d = stats_.h2d_bytes >= spec_verify_start_h2d_bytes_
+                ? (stats_.h2d_bytes - spec_verify_start_h2d_bytes_) : 0U;
+            const std::uint64_t d_nvme = stats_.nvme_reads >= spec_verify_start_nvme_reads_
+                ? (stats_.nvme_reads - spec_verify_start_nvme_reads_) : 0U;
+            const std::uint64_t d_copy_ns = stats_.copy_ns >= spec_verify_start_copy_ns_
+                ? (stats_.copy_ns - spec_verify_start_copy_ns_) : 0U;
+            const std::uint64_t now_ns = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+            const std::uint64_t d_wall_ns = now_ns >= spec_verify_start_wall_ns_
+                ? (now_ns - spec_verify_start_wall_ns_) : 0U;
+            spec_verify_acc_tokens_ += spec_verify_ubatch_tokens_;
+            spec_verify_acc_misses_ += d_misses;
+            spec_verify_acc_h2d_bytes_ += d_h2d;
+            spec_verify_acc_nvme_reads_ += d_nvme;
+            spec_verify_acc_copy_ns_ += d_copy_ns;
+            spec_verify_acc_wall_ns_ += d_wall_ns;
+        }
+        spec_verify_recording_ = false;
+        spec_verify_ubatch_tokens_ = 0U;
+    }
+    void set_spec_verify_batch(bool is_verify,
+                               const std::uint8_t * row_mask = nullptr,
+                               std::size_t row_count = 0) {
+        // P2-2: Settle any prior verify ubatch in this logical decode() before starting the next.
+        flush_current_spec_verify_ubatch();
+        spec_verify_batch_ = is_verify;
+        if (is_verify) {
+            ++spec_verify_batches_;
+            spec_verify_recording_ = true;
+            spec_verify_start_h2d_bytes_ = stats_.h2d_bytes;
+            spec_verify_start_nvme_reads_ = stats_.nvme_reads;
+            spec_verify_start_misses_ = stats_.requests >= stats_.vram_hits
+                ? (stats_.requests - stats_.vram_hits) : 0U;
+            spec_verify_start_copy_ns_ = stats_.copy_ns;
+            spec_verify_start_wall_ns_ = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+            std::size_t verify_rows = 0U;
+            if (row_mask && row_count > 0U) {
+                for (std::size_t i = 0; i < row_count; ++i) {
+                    if (row_mask[i] != 0U) {
+                        ++verify_rows;
+                    }
+                }
+            }
+            spec_verify_ubatch_tokens_ = (verify_rows > 0U) ? verify_rows : row_count;
+        }
+        spec_verify_row_mask_.clear();
+        if (row_mask && row_count > 0) {
+            spec_verify_row_mask_.assign(row_mask, row_mask + row_count);
+        }
+    }
+    void clear_spec_verify_state() noexcept {
+        flush_current_spec_verify_ubatch();
+        if (!has_failure_ && spec_verify_acc_tokens_ > 1U) {
+            const double exposed_ratio = (spec_verify_acc_wall_ns_ > 0U)
+                ? std::min(1.0, static_cast<double>(spec_verify_acc_copy_ns_) /
+                                static_cast<double>(spec_verify_acc_wall_ns_))
+                : 0.0;
+            spec_adaptive_draft_.observe_verify_batch(
+                spec_verify_acc_tokens_,
+                spec_verify_acc_misses_,
+                spec_verify_acc_h2d_bytes_,
+                spec_verify_acc_nvme_reads_,
+                exposed_ratio);
+        }
+        spec_verify_acc_tokens_ = 0U;
+        spec_verify_acc_misses_ = 0U;
+        spec_verify_acc_h2d_bytes_ = 0U;
+        spec_verify_acc_nvme_reads_ = 0U;
+        spec_verify_acc_copy_ns_ = 0U;
+        spec_verify_acc_wall_ns_ = 0U;
+        spec_verify_batch_ = false;
+        spec_verify_row_mask_.clear();
+    }
+    void observe_spec_accept(std::uint32_t n_drafted, std::uint32_t n_accepted) noexcept {
+        spec_adaptive_draft_.observe_accept(n_drafted, n_accepted);
+    }
+    void observe_slot_spec_accept(std::int32_t slot_id, std::uint32_t n_drafted, std::uint32_t n_accepted) noexcept {
+        spec_adaptive_draft_.observe_slot_accept(slot_id, n_drafted, n_accepted);
+    }
+    void observe_slot_spec_accept_bucket(std::int32_t slot_id, SpecDrafterBucket bucket, std::uint32_t n_drafted, std::uint32_t n_accepted) noexcept {
+        spec_adaptive_draft_.observe_slot_accept_bucket(slot_id, bucket, n_drafted, n_accepted);
+    }
+    void observe_slot_spec_probe_empty(std::int32_t slot_id) noexcept {
+        spec_adaptive_draft_.observe_slot_probe_empty(slot_id);
+    }
+    void observe_slot_spec_probe_empty_bucket(std::int32_t slot_id, SpecDrafterBucket bucket) noexcept {
+        spec_adaptive_draft_.observe_slot_probe_empty_bucket(slot_id, bucket);
+    }
+    void observe_slot_committed_tokens(std::int32_t slot_id, std::uint32_t n_committed) noexcept {
+        spec_adaptive_draft_.observe_slot_committed_tokens(slot_id, n_committed);
+    }
+    void reset_slot_spec_state(std::int32_t slot_id) noexcept {
+        spec_adaptive_draft_.reset_slot(slot_id);
+    }
+    SpecDraftDecision decide_slot_spec_draft(std::int32_t slot_id, std::uint32_t user_max_d) noexcept {
+        return spec_adaptive_draft_.decide_slot(slot_id, user_max_d);
+    }
+    SpecDraftDecision decide_slot_spec_draft_bucket(std::int32_t slot_id, SpecDrafterBucket bucket, std::uint32_t user_max_d) noexcept {
+        return spec_adaptive_draft_.decide_slot_bucket(slot_id, bucket, user_max_d);
+    }
+    std::uint32_t recommended_spec_draft(std::uint32_t user_max_d) const noexcept {
+        return spec_adaptive_draft_.recommended_d(user_max_d);
+    }
+    SpecAdaptiveDraftStats spec_adaptive_draft_stats() const noexcept {
+        return spec_adaptive_draft_.stats();
+    }
+    bool row_is_spec_verify(std::size_t idx) const noexcept {
+        if (!spec_verify_row_mask_.empty()) {
+            return idx < spec_verify_row_mask_.size() && spec_verify_row_mask_[idx] != 0;
+        }
+        return spec_verify_batch_;
+    }
+    std::size_t count_non_verify_rows(std::size_t n_tokens) const noexcept {
+        if (spec_verify_row_mask_.empty()) {
+            return spec_verify_batch_ ? 0U : n_tokens;
+        }
+        std::size_t cnt = 0;
+        for (std::size_t i = 0; i < n_tokens; ++i) {
+            if (!row_is_spec_verify(i)) {
+                ++cnt;
+            }
+        }
+        return cnt;
+    }
+    bool is_spec_verify_batch() const noexcept { return spec_verify_batch_; }
+    void set_spec_verify_reserve_probe(bool probing) noexcept { spec_verify_reserve_probe_ = probing; }
+    bool is_spec_verify_reserve_probe() const noexcept { return spec_verify_reserve_probe_; }
+    std::uint64_t spec_verify_batches() const noexcept { return spec_verify_batches_; }
 
     // Deferred allocation, direct-resident & adaptive microbatch APIs
     bool is_finalized() const noexcept { return finalized_; }
@@ -444,13 +721,76 @@ public:
     bool wants_resident_route_observation() const noexcept;
     void observe_resident_route(std::size_t virt_layer, const ggml_tensor * ids_tensor);
     std::size_t safe_ubatch_limit() const noexcept { return safe_ubatch_limit_; }
+    std::size_t adreno_max_ubatch_limit() const noexcept { return adreno_max_ubatch_limit_; }
+    bool has_adreno_vulkan() const noexcept { return has_adreno_vulkan_; }
     bool adaptive_ubatch_enabled() const noexcept { return config_.adaptive_ubatch; }
+    std::uint64_t host_hs_allocated_bytes() const noexcept { return stats_.host_hs_bytes; }
+    bool p0_io_active() const noexcept { return p0_active_io_.load(std::memory_order_acquire) > 0; }
+    bool over_ram_disk_bound() const noexcept { return over_ram_disk_bound_; }
+    bool auto_direct_io_active() const noexcept { return auto_direct_io_active_; }
+    bool cold_cpu_is_active() const noexcept { return cold_cpu_active_; }
+    bool async_h2d_is_active() const noexcept { return stats_.async_h2d_active; }
+    PprPresetMode resolved_ppr_preset() const noexcept { return resolved_ppr_preset_; }
+    ConfigSource resolved_cold_cpu_source() const noexcept { return resolved_cold_cpu_source_; }
+    ConfigSource resolved_async_h2d_source() const noexcept { return resolved_async_h2d_source_; }
+    std::uint64_t device_vram_net_headroom_bytes(std::size_t dev_idx) const noexcept {
+        if (dev_idx >= devices_.size()) {
+            return 0;
+        }
+        const auto & ds = devices_[dev_idx];
+        return ds.vram_budget.available_for_cs_bytes > ds.dev_stats.vram_allocated_bytes
+            ? (ds.vram_budget.available_for_cs_bytes - ds.dev_stats.vram_allocated_bytes)
+            : 0ULL;
+    }
+    std::uint64_t device_vram_free_margin_bytes(std::size_t dev_idx) const noexcept {
+        if (dev_idx >= devices_.size()) {
+            return 0;
+        }
+        const auto & ds = devices_[dev_idx];
+        const std::uint64_t reserves = capacity_add(
+            capacity_add(ds.dev_stats.compute_workspace_bytes, ds.dev_stats.driver_misc_reserve_bytes),
+            ds.vram_budget.safety_headroom_bytes);
+        std::size_t live_free = 0;
+        std::size_t live_total = 0;
+        if (ds.gpu_backend != nullptr) {
+            if (ggml_backend_dev_t dev = ggml_backend_get_device(ds.gpu_backend); dev != nullptr) {
+                ggml_backend_dev_memory(dev, &live_free, &live_total);
+            }
+        }
+        return static_cast<std::uint64_t>(live_free) > reserves
+            ? (static_cast<std::uint64_t>(live_free) - reserves)
+            : 0ULL;
+    }
+    double effective_vram_residency_ratio() const noexcept {
+        return total_model_experts_ > 0
+            ? std::min(1.0, static_cast<double>(stats_.vram_slots) / static_cast<double>(total_model_experts_))
+            : 1.0;
+    }
 
-    // Attaches the CPU cold-expert branch (ggml_custom_4d on backend_cpu) for decode (n_tokens == 1).
+    void bind_scheduler(ggml_backend_sched_t sched) noexcept { sched_ = sched; }
+    void clear_cold_branches() noexcept { cold_branch_nodes_.clear(); }
+    void register_cold_branch(std::size_t layer, ggml_tensor * cold_out, ggml_tensor * merged) {
+        if (layer >= cold_branch_nodes_.size()) {
+            cold_branch_nodes_.resize(layer + 1);
+        }
+        cold_branch_nodes_[layer] = TrackedColdNodes{cold_out, merged};
+    }
+
+    // Attaches the CPU cold-expert branch (ggml_custom_4d on backend_cpu) for decode.
     ggml_tensor * build_cold_branch(ggml_context * ctx,
                                     ggml_tensor * cur_2d,
                                     ggml_tensor * slots_2d,
                                     std::size_t layer);
+
+    // Builds and merges the CPU cold-expert branch with GPU hot experts via SchedBridge.
+    ggml_tensor * merge_cold_branch(ggml_context * ctx,
+                                    ggml_backend_sched_t sched,
+                                    ggml_backend_t backend_cpu,
+                                    ggml_tensor * cur_2d,
+                                    ggml_tensor * slots_2d,
+                                    ggml_tensor * experts,
+                                    std::size_t layer,
+                                    ggml_tensor ** out_cold_tensor = nullptr);
 
     // Called from llama_context::sched_copy_experts when ggml_backend_sched copies a host
     // slot_map[il] weight onto the GPU before GGML_OP_GET_ROWS -> ggml_mul_mat_id.
@@ -463,25 +803,33 @@ public:
     void set_batch_first_pos(std::uint64_t first_pos) noexcept { batch_first_pos_ = first_pos; }
     void set_batch_first_token(std::int32_t token_id) noexcept { batch_first_token_ = token_id; }
     void set_batch_tokens(const HeteroBatchTokenInfo * tokens, std::size_t n_tokens);
-    void reset_stream(std::int32_t seq_id) noexcept;
 
-    // Immediately drain any in-flight async prefetch / Cold-CPU NVMe wave and release pending
+    // Immediately drain any in-flight async Cold-CPU NVMe wave and release pending
     // Host HS leases when a decode/prefill call is cancelled or aborted mid-graph (e.g. llama-server
     // client disconnect or Ctrl-C). Safe to call even when no wave is active.
     void abort_pending_waves() noexcept;
 
-    // Unified router signal tap (shared by offline recorder and online predictor).
-    RouterSignalTap & router_signal_tap() noexcept { return router_signal_tap_; }
-    const RouterSignalTap & router_signal_tap() const noexcept { return router_signal_tap_; }
-    // True only when GPU router logits must actually be read back (offline recorder attached
-    // OR online predictor gate is currently active). Zero GPU D2H when gate is OFF!
-    bool wants_router_signals() const noexcept;
-    // True when lightweight CPU-only decode token begin/end hooks are needed (router observers
-    // or auto-gated predictor monitoring token/I/O metrics while OFF).
-    bool wants_decode_token_hooks() const noexcept;
-    void bind_active_router_signals(const std::vector<RouterSignalDesc> & descs);
-    void notify_decode_token_begin();
-    void notify_decode_token_end();
+    // v0.5.0 3-level static gate & model fingerprint accessors.
+    AsyncOverlapLevel async_overlap_level() const noexcept { return async_overlap_level_; }
+    AsyncOverlapMode async_overlap_mode() const noexcept { return async_overlap_mode_; }
+    AsyncOverlapMode async_h2d_mode() const noexcept { return async_h2d_mode_; }
+    const std::array<std::uint8_t, 32> & model_fingerprint() const noexcept { return model_fingerprint_; }
+
+    // v0.6.0 Phase 1: Elastic -c KV Tail-Borrowing (Same-GPU L2 VRAM Cache) lifecycle APIs.
+    int find_device_index_for_ggml_device(ggml_backend_dev_t dev) const noexcept;
+    bool attach_elastic_kv_tail(const std::vector<ElasticKvTensorDesc> & tensors,
+                                bool v_trans,
+                                std::uint32_t n_stream);
+    void detach_elastic_kv_tail() noexcept;
+    bool elastic_kv_active() const noexcept { return elastic_kv_any_active_; }
+    std::uint32_t elastic_kv_active_limit() const noexcept;
+    void elastic_kv_prepare_batch(std::uint32_t used_max_p1,
+                                  std::uint32_t batch_tokens,
+                                  std::uint32_t fa_pad = 256);
+    bool elastic_kv_expand_on_oom(std::uint32_t target_rows);
+    void elastic_kv_post_batch(std::uint32_t used_max_p1) noexcept;
+    void elastic_kv_before_whole_buffer_op();
+    void elastic_kv_after_clear();
 
     bool failed() const noexcept { return has_failure_ || !last_error_.empty(); }
     Failure last_failure() const noexcept { return last_failure_; }
@@ -506,6 +854,7 @@ private:
         std::size_t expert = 0;
         std::uint64_t last_use = 0;
         std::uint64_t grace_until_step = 0;
+        std::uint16_t reside_hits = 0;
         bool occupied = false;
         bool protected_hot = false;
     };
@@ -536,6 +885,20 @@ private:
         std::uint64_t total_bytes = 0;
     };
 
+    struct L2SlotEntry {
+        std::uint32_t slice_id = 0;
+        std::uint32_t local_slot = 0;
+        ggml_tensor * kv_tensor = nullptr;
+        unsigned char * kv_shared_ptr = nullptr;
+        std::uint64_t byte_offset = 0;
+        std::uint64_t slice_gen = 0;
+        std::size_t   layer = kMissing;
+        std::size_t   expert = 0;
+        std::uint64_t last_use = 0;
+        bool          occupied = false;
+        bool          pinned_this_layer = false;
+    };
+
     struct DeviceState {
         ggml_backend_t gpu_backend = nullptr;
         ggml_backend_buffer_type_t gpu_buft = nullptr;
@@ -545,6 +908,11 @@ private:
         DeviceSlotPoolPlan pool_plan{};
         HeteroVramPolicy effective_vram_policy = HeteroVramPolicy::lru;
         double vram_residency_ratio = 0.0;
+        double effective_vram_residency_ratio = 0.0;
+        std::size_t base_vram_slots = 0;
+        std::size_t owned_expert_count = 0;
+        double cold_auto_threshold = 0.25;
+        bool cold_cpu_capable = false;
         bool cold_cpu_active = false;
         bool is_metal_uma = false;
         std::vector<std::size_t> owned_layers;
@@ -562,6 +930,16 @@ private:
         std::vector<std::array<std::array<ggml_tensor *, 2>, 3>> paged_scalar_scales; // indexed by phys_layer
         std::vector<ClassStorage> classes;
         std::vector<SlotPool::ReadPinLease> pinned_hs_leases;
+        // v0.6.0 Phase 1: Per-device Elastic KV Tail-Borrowing L2 VRAM Cache state.
+        ElasticKvTailManager elastic_kv;
+        std::size_t elastic_l2_zero_class_id = kMissing;
+        std::size_t elastic_l2_zero_role_idx = 0;
+        std::vector<L2SlotEntry> l2_entries;
+        std::vector<unsigned char *> l2_tensor_shared_ptrs;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> l2_slice_slot_range;
+        std::vector<std::uint8_t> l2_slice_dirty;
+        std::size_t l2_occupied_count = 0;
+        std::size_t l2_cursor = 0;
         HeteroDeviceStats dev_stats{};
     };
 
@@ -574,7 +952,7 @@ private:
     struct MissPlan {
         std::size_t expert = 0;
         std::size_t victim = kMissing;
-        std::size_t prefetched_staging_slot = kMissing;
+        std::size_t l2_src_slot = kMissing;
         bool is_p2_promotion = false;
         bool retain_hs = true;
         bool prefer_warm_hs = false;
@@ -607,12 +985,6 @@ private:
         std::size_t coalesced_group_idx = kMissing; // Non-kMissing: execute wave_coalesced_groups_[idx]
     };
 
-    struct PrefetchReadyEntry {
-        std::size_t expert = 0;
-        std::size_t staging_slot = 0;
-        bool from_hs = false;
-    };
-
     static void cold_cpu_callback(ggml_tensor * output, int thread, int threads, void * userdata) noexcept;
     void evaluate_cold_cpu(ggml_tensor * output, std::size_t layer) noexcept;
 
@@ -643,15 +1015,14 @@ private:
                                     std::size_t slot, std::size_t il, std::size_t expert);
     std::size_t select_vram_victim(const DeviceState & dev, ClassStorage & cls, std::size_t il,
                                    bool allow_grace_override,
-                                   bool * out_overrode_grace = nullptr) const;
+                                   bool * out_overrode_grace = nullptr,
+                                   bool * out_cold_recycled = nullptr) const;
     std::uint16_t coldest_vram_freq(const ClassStorage & cls, std::size_t il,
                                     bool respect_grace) const noexcept;
     void decay_frequencies() noexcept;
 
     void worker_loop(std::size_t worker_idx) noexcept;
     void execute_wave_task(std::size_t worker_idx, const WaveTask & task);
-    void launch_prefetch_for_layer(std::size_t next_il);
-    void finish_prefetch_wave(bool collect_ready) noexcept;
     void stop_workers() noexcept;
     void notify_p0_idle_all() noexcept;
     void start_hs_warmer(std::uint64_t paged_expert_bytes);
@@ -660,11 +1031,68 @@ private:
     void register_pinned_hs(std::optional<std::uint64_t> mem_avail_opt) noexcept;
     bool sync_all_pinned_devices() noexcept;
     void unregister_pinned_hs() noexcept;
+    void execute_demand_miss_uploads(ggml_backend_t backend,
+                                     std::size_t il,
+                                     std::size_t dev_idx,
+                                     std::size_t cid,
+                                     bool is_decode_step,
+                                     bool roctx_is_dec,
+                                     bool use_async_h2d,
+                                     std::uint64_t t_before_miss_ns,
+                                     HeteroStageTraceBuckets & st_bkt,
+                                     bool & any_nvme_this_layer);
+    bool on_copy_miss_slot_map(ggml_backend_t backend, const ggml_tensor * src,
+                               ggml_tensor * dst, ggml_cgraph * graph);
+    void launch_cold_cpu_and_finish_layer(std::size_t virt_il,
+                                          std::size_t il,
+                                          std::size_t dev_idx,
+                                          std::size_t cid,
+                                          bool use_cold_cpu_this_layer,
+                                          bool is_decode_step,
+                                          bool is_single_tok_decode,
+                                          std::size_t n_tokens,
+                                          std::size_t n_used,
+                                          std::size_t n_ids,
+                                          std::size_t n_experts,
+                                          std::size_t layer_vram_hits,
+                                          bool layer_had_host_or_nvme_miss,
+                                          std::uint64_t hs_hits_before,
+                                          std::uint64_t nvme_reads_before,
+                                          HeteroStageTraceBuckets & st_bkt);
     void cleanup() noexcept;
+
+    // v0.6.1 Phase 1.2: Recompute per-device effective VRAM residency (Resident + L1 + active L2)
+    // and dynamically update auto Cold-CPU gating at batch boundaries without reallocating cold_executor_.
+    void update_device_effective_cold_cpu(DeviceState & ds) noexcept;
+    void recompute_agg_cold_cpu_active() noexcept;
+
+    // v0.6.0 Phase 1 / v0.6.2 Step 1: Elastic KV L2 VRAM Cache internal helpers.
+    std::size_t lookup_valid_l2_slot(DeviceState & dev, std::size_t il, std::size_t expert) noexcept;
+    std::size_t select_writable_l2_slot(DeviceState & dev,
+                                        std::uint16_t incoming_freq = 0,
+                                        bool * out_skipped_cold = nullptr) noexcept;
+    void load_hotspot_profile_if_configured() noexcept;
+    void save_hotspot_profile_if_configured() noexcept;
+    void prefill_hotspot_vram_if_configured() noexcept;
+    bool invalidate_device_l2_slice(DeviceState & dev, std::uint32_t slice_id) noexcept;
+    // Returns true if async GPU D2D copy was queued (requiring d2d_barrier), or false if
+    // completed synchronously via verified Apple Silicon unified-memory shared-pointer memcpy.
+    bool d2d_copy_expert_l1_to_l2(ggml_backend_t backend,
+                                  const DeviceState & dev,
+                                  const ClassStorage & cls,
+                                  std::size_t l1_slot,
+                                  const L2SlotEntry & l2_ent) noexcept;
+    bool d2d_copy_expert_l2_to_l1(ggml_backend_t backend,
+                                  const DeviceState & dev,
+                                  const ClassStorage & cls,
+                                  const L2SlotEntry & l2_ent,
+                                  std::size_t l1_slot) noexcept;
 
     std::shared_ptr<const ExpertSource> source_;
     HeteroExpertConfig config_{};
     bool cold_cpu_active_ = false;
+    std::uint64_t cold_cpu_device_mask_ = 0;
+    std::uint64_t cold_cpu_topology_epoch_ = 0;
     std::vector<DeviceState> devices_;
     std::vector<std::size_t> layer_owner_;     // phys_layer -> devices_ index (kMissing for dense layers)
     std::vector<std::size_t> virtual_to_phys_; // virt_layer -> phys_layer
@@ -677,17 +1105,18 @@ private:
     std::int32_t * pinned_ids_ptr_ = nullptr;
     std::size_t pinned_ids_cap_ = 0;
     std::vector<std::int32_t *> pinned_slotmap_ptrs_;          // indexed by virt_layer (optional pinned DMA mirror)
+    std::vector<std::int32_t *> pinned_miss_slotmap_ptrs_;     // indexed by virt_layer (optional Level-B miss slot_map DMA mirror)
     unsigned char * staging_base_ = nullptr;
     std::size_t staging_slot_stride_ = 0;
     std::size_t staging_slots_ = 0;
     std::size_t demand_slots_ = 0;
-    std::size_t pf_bank_slots_ = 0;
 
     // Optional per-worker 4 KiB-aligned O_DIRECT bounce buffers.
     std::shared_ptr<AllocationLedger> io_ledger_;
     std::vector<WorkerBounce> worker_bounces_;
 
     // Shared global Host HS RAM SlotPool (optional; v1.5.1 Cold/Warm 2Q tiering).
+    std::shared_ptr<PprHostBudgetBroker> host_budget_broker_;
     std::shared_ptr<AllocationLedger> host_hs_ledger_;
     std::unique_ptr<SlotPool> host_hs_pool_;
 
@@ -727,7 +1156,10 @@ private:
     int (*pinned_hs_get_dev_count_fn_)(int *) = nullptr;
     int (*pinned_hs_get_last_err_fn_)() = nullptr;
     std::vector<PinnedHsSpan> pinned_hs_spans_;
-    std::vector<std::array<PinnedHsRoleRange, 3>> pinned_hs_class_ranges_;
+    // Per-(class_id, role) sorted list of individual driver-registered host bands [begin, end).
+    // Direct H2D DMA is permitted ONLY when [ptr, ptr + role_bytes] fits wholly within ONE band
+    // (ROCm/HIP hipMemcpyAsync rejects transfers straddling two hipHostRegister bands).
+    std::vector<std::array<std::vector<PinnedHsRoleRange>, 3>> pinned_hs_class_ranges_;
 
     // Optional ColdExpertExecutor (CpuColdExecutor by default) & per-layer pending decode cold state.
     std::unique_ptr<ColdExpertExecutor> cold_executor_;
@@ -737,6 +1169,40 @@ private:
     std::size_t cold_pending_count_ = 0;
     std::size_t cold_pending_n_tokens_ = 0;
     std::size_t cold_pending_top_k_ = 0;
+
+    // Live scheduler & per-graph cold-branch node tracking for compile-time common:sched skipping.
+    struct TrackedColdNodes {
+        ggml_tensor * cold_out = nullptr;
+        ggml_tensor * merged   = nullptr;
+    };
+    ggml_backend_sched_t sched_ = nullptr;
+    std::vector<TrackedColdNodes> cold_branch_nodes_;
+    std::vector<std::vector<ggml_tensor *>> miss_branch_nodes_; // indexed by virt_layer (Level-B dual branch)
+    struct PendingDualBranchState {
+        bool active = false;
+        std::size_t virt_il = kMissing;
+        std::size_t il = kMissing;
+        std::size_t dev_idx = 0;
+        std::size_t cid = 0;
+        bool use_cold_cpu_this_layer = false;
+        bool is_decode_step = false;
+        bool is_single_tok_decode = false;
+        bool roctx_is_dec = false;
+        std::size_t n_tokens = 0;
+        std::size_t n_used = 0;
+        std::size_t n_ids = 0;
+        std::size_t n_experts = 0;
+        std::size_t layer_vram_hits = 0;
+        bool layer_had_host_or_nvme_miss = false;
+        std::uint64_t hs_hits_before = 0;
+        std::uint64_t nvme_reads_before = 0;
+        std::uint64_t t_before_miss_ns = 0;
+    };
+    PendingDualBranchState pending_dual_{};
+    std::vector<std::int32_t> hot_sm_scratch_;
+    std::vector<std::int32_t> miss_sm_scratch_;
+    std::uint64_t sched_skipped_splits_ = 0;
+    std::uint64_t sched_skipped_nodes_  = 0;
     bool cold_wave_in_flight_ = false;
     std::size_t cold_wave_layer_ = kMissing;
     std::size_t cold_wave_nvme_count_ = 0;
@@ -767,6 +1233,7 @@ private:
     };
     bool cold_wave_uring_active_ = false;
     bool cold_wave_uring_use_direct_ = false;
+    bool cold_wave_uring_force_async_ = false;
     std::size_t cold_wave_uring_next_g_ = 0;
     std::size_t cold_wave_uring_in_flight_ = 0;
     std::vector<ColdUringSlot> cold_uring_slots_;
@@ -774,33 +1241,73 @@ private:
 #endif
 
     std::vector<ggml_tensor *> slot_maps_;                     // indexed by virt_layer (nullptr for dense)
+    std::vector<ggml_tensor *> miss_slot_maps_;                // indexed by virt_layer (Level-B dual branch)
     std::vector<std::int32_t *> host_slot_map_ptrs_;           // indexed by virt_layer
+    std::vector<std::int32_t *> host_miss_slot_map_ptrs_;      // indexed by virt_layer
     std::vector<std::vector<std::int32_t>> phys_slot_maps_;    // indexed by phys_layer -> [layer_experts(phys)]
     std::unordered_map<const ggml_tensor *, std::size_t> slot_map_to_layer_; // tensor -> virt_layer
+    std::unordered_map<const ggml_tensor *, std::size_t> miss_slot_map_to_layer_; // miss tensor -> virt_layer
     std::vector<std::vector<std::size_t>> layer_slots_;
-    // Best-effort atomic VRAM residency bitmap used ONLY for background P2 prefetch
-    // deduplication (never for GPU H2D completion synchronization); lazily allocated only
-    // when ss_prefetch is configured and not explicitly disabled.
-    std::unique_ptr<std::atomic<std::uint8_t>[]> vram_resident_flags_;
-    std::size_t vram_resident_layers_ = 0;
-    std::size_t vram_resident_stride_ = 0;
-
-    void set_vram_resident_flag(std::size_t phys_layer, std::size_t expert, bool present) noexcept {
-        if (vram_resident_flags_ && phys_layer < vram_resident_layers_ && expert < vram_resident_stride_) {
-            vram_resident_flags_[phys_layer * vram_resident_stride_ + expert].store(
-                present ? 1U : 0U, std::memory_order_release);
+    std::vector<std::vector<std::size_t>> l2_layer_slots_;
+    bool elastic_kv_any_active_ = false;
+    bool l2_device_timing_enabled_ = false;
+    bool route_block_trace_enabled_ = false;
+    struct RouteBlockTrace {
+        std::vector<std::uint8_t> cur_step_l1;
+        std::vector<std::uint8_t> cur_step_vram;
+        std::size_t last_layer = static_cast<std::size_t>(-1);
+        std::uint64_t steps_flushed = 0;
+        std::array<std::uint64_t, 4> l1_block_hits{0, 0, 0, 0};   // N = 1, 2, 4, 8
+        std::array<std::uint64_t, 4> l1_block_total{0, 0, 0, 0};
+        std::array<std::uint64_t, 4> vram_block_hits{0, 0, 0, 0}; // N = 1, 2, 4, 8
+        std::array<std::uint64_t, 4> vram_block_total{0, 0, 0, 0};
+        std::uint64_t cond_l1_prev_hit = 0;
+        std::uint64_t cond_l1_both_hit = 0;
+        void flush_step() noexcept {
+            if (cur_step_l1.empty()) return;
+            ++steps_flushed;
+            const std::size_t m = cur_step_l1.size();
+            constexpr std::array<std::size_t, 4> kNs{1, 2, 4, 8};
+            for (std::size_t ni = 0; ni < kNs.size(); ++ni) {
+                const std::size_t n = kNs[ni];
+                for (std::size_t s = 0; s + n <= m; s += n) {
+                    ++l1_block_total[ni];
+                    ++vram_block_total[ni];
+                    bool ok_l1 = true;
+                    bool ok_vram = true;
+                    for (std::size_t k = 0; k < n; ++k) {
+                        if (!cur_step_l1[s + k]) ok_l1 = false;
+                        if (!cur_step_vram[s + k]) ok_vram = false;
+                    }
+                    if (ok_l1) ++l1_block_hits[ni];
+                    if (ok_vram) ++vram_block_hits[ni];
+                }
+            }
+            for (std::size_t i = 0; i + 1 < m; ++i) {
+                if (cur_step_l1[i]) {
+                    ++cond_l1_prev_hit;
+                    if (cur_step_l1[i + 1]) ++cond_l1_both_hit;
+                }
+            }
+            cur_step_l1.clear();
+            cur_step_vram.clear();
         }
-    }
-    bool is_vram_resident_atomic(std::size_t phys_layer, std::size_t expert) const noexcept {
-        if (vram_resident_flags_ && phys_layer < vram_resident_layers_ && expert < vram_resident_stride_) {
-            return vram_resident_flags_[phys_layer * vram_resident_stride_ + expert].load(
-                       std::memory_order_acquire) != 0U;
-        }
-        return false;
-    }
+    };
+    RouteBlockTrace route_block_trace_;
+    std::uint32_t elastic_kv_global_n_ctx_ = 0;
+    std::vector<double> elastic_single_yield_ms_samples_;
+    std::vector<double> elastic_multi_yield_ms_samples_;
+    std::vector<std::size_t> pinned_l2_this_layer_;
     std::vector<std::vector<std::uint16_t>> expert_freq_;
     std::vector<std::vector<std::uint64_t>> cs_cooldown_until_step_;
     std::vector<std::vector<std::int32_t>> last_routed_;
+    std::vector<std::vector<std::uint64_t>> last_l1_evict_step_;
+    bool l1l2_antipingpong_enabled_ = true;
+    std::string hotspot_profile_path_;
+    bool hotspot_prefill_vram_enabled_ = true;
+    bool hotspot_profile_loaded_ = false;
+    bool hotspot_vram_prefilled_ = false;
+    HotspotProfile hotspot_profile_{};
     std::uint64_t clock_ = 0;
     std::uint64_t decode_steps_ = 0;
 
@@ -809,6 +1316,8 @@ private:
     std::vector<std::uint32_t> seen_gen_;
     std::vector<std::uint32_t> batch_hits_scratch_;
     std::vector<std::uint8_t> batch_last_tok_scratch_;
+    std::vector<std::int32_t> batch_nonverify_first_seq_;
+    std::vector<std::uint8_t> batch_nonverify_multi_seq_;
     std::uint32_t current_gen_ = 0;
     std::vector<std::int32_t> unique_experts_;
     std::vector<MissPlan> miss_plans_;
@@ -824,7 +1333,6 @@ private:
     std::uint64_t wave_gen_ = 0;
     std::size_t wave_remaining_ = 0;
     bool workers_stop_ = false;
-    bool wave_is_prefetch_ = false;
     HeteroBatchPhase wave_phase_ = HeteroBatchPhase::unknown;
     bool wave_use_direct_ = false;
     std::size_t wave_layer_ = 0;
@@ -833,29 +1341,16 @@ private:
     std::size_t wave_item_count_ = 0;
     std::vector<WaveTask> wave_tasks_;
     std::atomic<std::size_t> wave_next_task_{0};
-    std::atomic<std::uint8_t> pf_cancel_{0};
     std::unique_ptr<std::atomic<std::uint8_t>[]> wave_ready_;
+    std::unique_ptr<std::atomic<std::uint8_t>[]> wave_role_ready_mask_;
     std::unique_ptr<std::atomic<std::uint8_t>[]> wave_roles_left_;
     std::unique_ptr<std::atomic<std::uint8_t>[]> wave_from_hs_;
     std::vector<std::uint8_t> wave_issued_;
+    std::vector<std::uint8_t> wave_role_issued_;
     std::vector<SlotPool::PrefetchLease> wave_retain_leases_;
     std::vector<std::array<unsigned char *, 3>> wave_metal_dst_ptrs_;
     bool wave_use_metal_direct_ = false;
     std::exception_ptr wave_error_;
-
-    struct PrefetchBankState {
-        ggml_backend_t upload_backend = nullptr;
-        ggml_backend_event_t upload_event = nullptr;
-        bool upload_pending = false;
-    };
-
-    bool pf_in_flight_ = false;
-    std::size_t pf_target_layer_ = kMissing;
-    std::size_t pf_active_bank_ = 0;
-    std::array<PrefetchBankState, 2> pf_banks_{};
-    std::vector<std::size_t> pf_cand_experts_;
-    std::size_t pf_ready_layer_ = kMissing;
-    std::vector<PrefetchReadyEntry> pf_ready_entries_;
 
     bool finalized_ = false;
     HeteroProbeMode probe_mode_ = HeteroProbeMode::paged_all;
@@ -867,6 +1362,8 @@ private:
     std::vector<std::uint64_t> effective_max_chunks_;
     std::vector<bool> phys_is_resident_;       // indexed by phys_layer
     std::size_t safe_ubatch_limit_ = kMissing; // kMissing = unlimited
+    bool has_adreno_vulkan_ = false;
+    std::size_t adreno_max_ubatch_limit_ = 0;  // 0 = disabled; 8 = default Adreno Vulkan safe ceiling
     bool use_io_uring_ = false;
     std::size_t uring_qd_ = 32;
 #ifdef __linux__
@@ -875,11 +1372,6 @@ private:
     std::vector<CoalescedReadGroup> wave_coalesced_groups_;
     std::vector<std::vector<unsigned char>> uring_bounces_;
     std::vector<std::int32_t> resident_obs_buf_;
-    std::uint64_t pf_window_completed_ = 0;
-    std::uint64_t pf_window_consumed_ = 0;
-    std::uint64_t pf_gate_cooldown_ = 0;
-    std::size_t pf_ready_stride_ = 0;
-    std::size_t pf_ready_consumed_count_ = 0;
 
     HeteroBatchPhase batch_phase_ = HeteroBatchPhase::unknown;
     std::uint64_t batch_first_pos_ = 0;
@@ -888,29 +1380,29 @@ private:
     std::vector<std::uint64_t> batch_positions_;
     std::vector<std::int32_t> batch_token_ids_;
     IoDirectMode direct_io_mode_ = IoDirectMode::off;
+    bool auto_direct_io_active_ = false;
+    bool over_ram_disk_bound_ = false;
+    bool multi_seq_place_enabled_ = false;
+    double desktop_vram_max_pct_ = 0.0;
 
-    RouterSignalTap router_signal_tap_;
-    std::unique_ptr<RouterSignalFileRecorder> router_signal_recorder_;
-    std::vector<float> router_signal_buf_;
-    std::vector<std::uint8_t> router_signal_tier_buf_;
-    std::vector<std::uint8_t> router_signal_rmask_buf_;
+    // v0.5.0 3-level static gate & model fingerprint (used by PPRHOT01 hotspot profiles).
+    AsyncOverlapMode async_overlap_mode_ = AsyncOverlapMode::auto_select;
+    AsyncOverlapMode async_h2d_mode_ = AsyncOverlapMode::auto_select;
+    AsyncOverlapLevel async_overlap_level_ = AsyncOverlapLevel::level_0_bypass;
+    std::uint64_t vk_async_h2d_min_bytes_ = 16ULL << 20;
+    std::string spec_adaptive_d_mode_str_ = "auto";
+    PprPresetMode resolved_ppr_preset_ = PprPresetMode::none;
+    ConfigSource resolved_cold_cpu_source_ = ConfigSource::default_value;
+    ConfigSource resolved_async_h2d_source_ = ConfigSource::default_value;
+    std::array<std::uint8_t, 32> model_fingerprint_{};
+    std::uint32_t model_n_embd_ = 0;
+    std::uint32_t max_moe_experts_ = 0;
 
-    // Cross-layer SS -> HS predictor (opt-in, zero cb_eval).
-    SsPrefetchConfig ss_prefetch_cfg_{};
-    std::unique_ptr<BypassPrefetchRing> bypass_prefetch_ring_;
-    std::unique_ptr<SsPrefetchController> ss_prefetch_controller_;
-    bool ss_prefetch_disabled_by_gate_ = false;
     std::atomic<std::uint32_t> p0_active_io_{0};
     bool cold_wave_p0_active_ = false;
     std::atomic<bool> cold_wave_p0_released_{true};
     std::uint64_t cold_wave_p0_start_ns_ = 0;
     std::atomic<std::uint64_t> cold_wave_io_done_ns_{0};
-    std::uint64_t token_begin_ns_ = 0;
-    std::uint64_t token_p0_wait_ns_ = 0;
-    std::uint64_t token_p0_io_service_ns_ = 0;
-    std::uint64_t token_p0_nvme_experts_ = 0;
-    std::uint64_t token_reqs_start_ = 0;
-    std::uint64_t token_nvme_reads_start_ = 0;
     std::uint64_t total_model_experts_ = 0;
     std::uint64_t resident_model_experts_ = 0;
     std::vector<double> p0_io_ms_samples_;
@@ -963,6 +1455,44 @@ private:
     void write_chrome_trace_if_configured() const noexcept;
 
     HeteroExpertStats stats_{};
+    bool spec_verify_batch_ = false;
+    bool spec_verify_reserve_probe_ = false;
+    std::vector<std::uint8_t> spec_verify_row_mask_;
+    std::vector<std::int32_t> observer_non_verify_ids_scratch_;
+    std::uint64_t spec_verify_batches_ = 0;
+    bool          spec_verify_recording_ = false;
+    std::size_t   spec_verify_ubatch_tokens_ = 0;
+    enum class ColdNvmeAsyncPath : std::uint8_t {
+        auto_select  = 0, // workers for buffered async cold wave; io_uring for O_DIRECT
+        workers      = 1, // always persistent I/O worker pool
+        uring_async  = 2, // io_uring with IOSQE_ASYNC
+        uring_legacy = 3, // v0.6.2 baseline (io_uring without IOSQE_ASYNC)
+    };
+    enum class ColdHsCostRouteMode : std::uint8_t {
+        off         = 0,
+        auto_select = 1,
+        always_on   = 2,
+    };
+    ColdNvmeAsyncPath cold_nvme_async_path_ = ColdNvmeAsyncPath::auto_select;
+    ColdHsCostRouteMode cold_hs_cost_route_mode_ = ColdHsCostRouteMode::off; // opt-in (PPR_COLD_HS_COST_ROUTE=auto|on); isolated 80B control showed workers-only is +3.4% faster & -23% H2D
+    bool warned_cold_workers_zero_ = false;
+    std::uint64_t cold_cpu_bytes_total_ = 0;
+    std::uint64_t spec_verify_start_h2d_bytes_ = 0;
+    std::uint64_t spec_verify_start_nvme_reads_ = 0;
+    std::uint64_t spec_verify_start_misses_ = 0;
+    std::uint64_t spec_verify_start_copy_ns_ = 0;
+    std::uint64_t spec_verify_start_wall_ns_ = 0;
+    std::size_t   spec_verify_acc_tokens_ = 0;
+    std::uint64_t spec_verify_acc_misses_ = 0;
+    std::uint64_t spec_verify_acc_h2d_bytes_ = 0;
+    std::uint64_t spec_verify_acc_nvme_reads_ = 0;
+    std::uint64_t spec_verify_acc_copy_ns_ = 0;
+    std::uint64_t spec_verify_acc_wall_ns_ = 0;
+    SpecAdaptiveDraftController spec_adaptive_draft_{};
+    void notify_route_observer_non_verify(std::size_t virt_layer,
+                                          std::size_t n_tokens,
+                                          std::size_t top_k,
+                                          const std::int32_t * ids) noexcept;
     bool has_failure_ = false;
     Failure last_failure_ = Failure::compute;
     std::string last_error_;

@@ -1,0 +1,100 @@
+diff --git a/ggml/include/ggml-vulkan.h b/ggml/include/ggml-vulkan.h
+--- a/ggml/include/ggml-vulkan.h
++++ b/ggml/include/ggml-vulkan.h
+@@ -10,6 +10,9 @@
+ #define GGML_VK_NAME "Vulkan"
+ #define GGML_VK_MAX_DEVICES 16
+ 
++// PPR optional Vulkan Adreno Q4_K/Q6_K workaround extension (ggml-ext/backends/vulkan/adreno-q4k.patch)
++#define GGML_PPR_EXT_VULKAN_ADRENO_Q4K_ABI 1
++
+ // backend API
+ GGML_BACKEND_API ggml_backend_t ggml_backend_vk_init(size_t dev_num);
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp
+@@ -5,6 +5,14 @@
+ #include "mul_mat_vec_base.glsl"
+ 
+ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
++
++vec4 manual_unpack8(uint packed) {
++    return vec4(
++        packed & 255u,
++        (packed >> 8) & 255u,
++        (packed >> 16) & 255u,
++        packed >> 24);
++}
+ 
+ FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+ 
+@@ -22,8 +30,8 @@
+ 
+         const uint32_t scale_0_4_l = (scale4_u32 << 16) | scale0_u32;
+         const uint32_t scale_0_4_h = (scale_0_4_l & 0xC0C0C0C0) >> 2;
+-        const vec4 scale_0_4_l_f = vec4(unpack8(scale_0_4_l & 0x3F3F3F3F));
+-        const vec4 scale8_f = vec4(unpack8((((scale8_u32 << 12) | scale8_u32) & 0x0F0F0F0F) | scale_0_4_h));
++        const vec4 scale_0_4_l_f = vec4(manual_unpack8(scale_0_4_l & 0x3F3F3F3F));
++        const vec4 scale8_f = vec4(manual_unpack8((((scale8_u32 << 12) | scale8_u32) & 0x0F0F0F0F) | scale_0_4_h));
+ 
+         const FLOAT_TYPE sc0 = scale_0_4_l_f.x;
+         const FLOAT_TYPE sc1 = scale_0_4_l_f.y;
+@@ -42,10 +50,10 @@
+         const uint32_t qs64_u32_lo4 = qs64_u32 & 0x0F0F0F0F;
+         const uint32_t qs64_u32_hi4 = (qs64_u32 >> 4) & 0x0F0F0F0F;
+ 
+-        const vec4 qs0_lo4 = vec4(unpack8(qs0_u32_lo4));
+-        const vec4 qs64_lo4 = vec4(unpack8(qs64_u32_lo4));
+-        const vec4 qs0_hi4 = vec4(unpack8(qs0_u32_hi4));
+-        const vec4 qs64_hi4 = vec4(unpack8(qs64_u32_hi4));
++        const vec4 qs0_lo4 = vec4(manual_unpack8(qs0_u32_lo4));
++        const vec4 qs64_lo4 = vec4(manual_unpack8(qs64_u32_lo4));
++        const vec4 qs0_hi4 = vec4(manual_unpack8(qs0_u32_hi4));
++        const vec4 qs64_hi4 = vec4(manual_unpack8(qs64_u32_hi4));
+ 
+         const FLOAT_TYPE q4_0  = qs0_lo4.x;
+         const FLOAT_TYPE q4_1  = qs0_lo4.y;
+@@ -64,7 +72,8 @@
+         const FLOAT_TYPE q4_14 = qs64_hi4.z;
+         const FLOAT_TYPE q4_15 = qs64_hi4.w;
+ 
+-        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
++        const uint n_cols = min(NUM_COLS, p.ncols);
++        [[dont_unroll]] for (uint j = 0; j < n_cols; ++j) {
+             vec4 by10 =  vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y1_idx) / 4    ]);
+             vec4 by132 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y1_idx) / 4 + 8]);
+             vec4 by20 =  vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y2_idx) / 4    ]);
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k.comp
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k.comp
+@@ -7,6 +7,14 @@
+ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+ 
+ shared FLOAT_TYPE sccache[2][BLOCK_SIZE/16][16];
++
++vec4 manual_unpack8(uint packed) {
++    return vec4(
++        packed & 255u,
++        (packed >> 8) & 255u,
++        (packed >> 16) & 255u,
++        packed >> 24);
++}
+ 
+ FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+ uint csel = 0;
+@@ -46,10 +54,10 @@
+         const uint32_t q2_u32 = ql0_u32_hi4  | qh4_u32;
+         const uint32_t q3_u32 = ql32_u32_hi4 | qh6_u32;
+ 
+-        const vec4 q0 = vec4(unpack8(q0_u32)) - 32;
+-        const vec4 q1 = vec4(unpack8(q1_u32)) - 32;
+-        const vec4 q2 = vec4(unpack8(q2_u32)) - 32;
+-        const vec4 q3 = vec4(unpack8(q3_u32)) - 32;
++        const vec4 q0 = vec4(manual_unpack8(q0_u32)) - 32;
++        const vec4 q1 = vec4(manual_unpack8(q1_u32)) - 32;
++        const vec4 q2 = vec4(manual_unpack8(q2_u32)) - 32;
++        const vec4 q3 = vec4(manual_unpack8(q3_u32)) - 32;
+ 
+         if (all_threads) {
+             sccache[csel][ix][itid] = FLOAT_TYPE(data_a[ib0 + i].scales[itid]);

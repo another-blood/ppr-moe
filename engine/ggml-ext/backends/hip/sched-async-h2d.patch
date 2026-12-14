@@ -1,0 +1,460 @@
+diff --git a/ggml/include/ggml-cuda.h b/ggml/include/ggml-cuda.h
+index 1cd81ee..3163840 100644
+--- a/ggml/include/ggml-cuda.h
++++ b/ggml/include/ggml-cuda.h
+@@ -41,6 +41,14 @@ GGML_BACKEND_API bool ggml_backend_cuda_register_host_buffer(void * buffer, size
+ GGML_BACKEND_API void ggml_backend_cuda_unregister_host_buffer(void * buffer);
+ 
+ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cuda_reg(void);
++// PPR optional HIP dual-stream async H2D + pinned epoch sync extension (ggml-ext/backends/hip/sched-async-h2d.patch)
++#define GGML_PPR_EXT_HIP_ASYNC_H2D_ABI 3
++GGML_BACKEND_API void ggml_backend_cuda_ppr_wait_compute_for_h2d(ggml_backend_t backend);
++GGML_BACKEND_API void ggml_backend_cuda_ppr_set_tensor_h2d_async(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size);
++GGML_BACKEND_API void ggml_backend_cuda_ppr_sync_h2d_to_compute(ggml_backend_t backend);
++GGML_BACKEND_API void ggml_backend_cuda_ppr_get_tensor_compute_sync(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size, const struct ggml_tensor * aux_tensor, void * aux_data, size_t aux_size);
++GGML_BACKEND_API void ggml_backend_cuda_ppr_event_timing_begin(ggml_backend_t backend);
++GGML_BACKEND_API uint64_t ggml_backend_cuda_ppr_event_timing_end_ns(ggml_backend_t backend);
+ 
+ #ifdef  __cplusplus
+ }
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index 08b0d07..6f7679f 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -1443,6 +1443,27 @@ struct ggml_backend_cuda_context {
+     int device;
+     std::string name;
+     cudaEvent_t copy_event = nullptr;
++    cudaStream_t ppr_h2d_stream = nullptr;
++    cudaEvent_t  ppr_h2d_done_event = nullptr;
++    cudaEvent_t  ppr_compute_ready_event = nullptr;
++    bool         ppr_h2d_pending = false;
++    uint64_t *   ppr_sync_flag_host = nullptr;
++    uint64_t *   ppr_sync_flag_dev = nullptr;
++    uint8_t *    ppr_d2h_staging_host = nullptr;
++    uint8_t *    ppr_d2h_staging_dev = nullptr;
++    size_t       ppr_d2h_staging_bytes = 0;
++    uint64_t     ppr_sync_epoch = 0;
++    bool         ppr_pinned_sync_init_attempted = false;
++    uint64_t     ppr_pinned_sync_calls = 0;
++    uint64_t     ppr_pinned_sync_bypassed = 0;
++    uint64_t     ppr_pinned_sync_fallbacks = 0;
++    cudaEvent_t  ppr_timing_start_event = nullptr;
++    cudaEvent_t  ppr_timing_stop_event = nullptr;
++    uint64_t     ppr_graph_calls = 0;
++    uint64_t     ppr_graph_captures = 0;
++    uint64_t     ppr_graph_replays = 0;
++    uint64_t     ppr_graph_resets = 0;
++    uint64_t     ppr_graph_incompat = 0;
+ 
+     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
+     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index fbac41f..b576041 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -78,6 +78,8 @@
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
++#include <chrono>
++#include <thread>
+ #include <charconv>
+ #include <cinttypes>
+ #include <condition_variable>
+@@ -999,6 +1001,46 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+     if (copy_event != nullptr) {
+         CUDA_CHECK(cudaEventDestroy(copy_event));
+     }
++    const char * ppr_stats_env = getenv("PPR_HIP_GRAPH_STATS");
++    if (ppr_stats_env == nullptr || ppr_stats_env[0] == '\0') {
++        ppr_stats_env = getenv("PPR_CUDA_GRAPH_STATS");
++    }
++    const bool ppr_log_ext_stats = (ppr_stats_env != nullptr && ppr_stats_env[0] != '\0' && ppr_stats_env[0] != '0');
++    if (ppr_log_ext_stats || ppr_pinned_sync_calls > 0 || ppr_pinned_sync_bypassed > 0) {
++#ifdef GGML_USE_HIP
++        const char * ppr_ext_tag = "[ppr-hip-ext]";
++#else
++        const char * ppr_ext_tag = "[ppr-cuda-ext]";
++#endif
++        fprintf(stderr, "%s dev=%d pinned_sync_calls=%" PRIu64 " bypassed=%" PRIu64 " fallbacks=%" PRIu64 " graph_calls=%" PRIu64 " captures=%" PRIu64 " replays=%" PRIu64 " resets=%" PRIu64 " incompat=%" PRIu64 "\n",
++                ppr_ext_tag, device, ppr_pinned_sync_calls, ppr_pinned_sync_bypassed, ppr_pinned_sync_fallbacks,
++                ppr_graph_calls, ppr_graph_captures, ppr_graph_replays, ppr_graph_resets, ppr_graph_incompat);
++    }
++    if (ppr_timing_start_event != nullptr) {
++        CUDA_CHECK(cudaEventDestroy(ppr_timing_start_event));
++    }
++    if (ppr_timing_stop_event != nullptr) {
++        CUDA_CHECK(cudaEventDestroy(ppr_timing_stop_event));
++    }
++    if (ppr_d2h_staging_host != nullptr) {
++        CUDA_CHECK(cudaFreeHost(ppr_d2h_staging_host));
++        ppr_d2h_staging_host = nullptr;
++        ppr_d2h_staging_dev = nullptr;
++    }
++    if (ppr_sync_flag_host != nullptr) {
++        CUDA_CHECK(cudaFreeHost(ppr_sync_flag_host));
++        ppr_sync_flag_host = nullptr;
++        ppr_sync_flag_dev = nullptr;
++    }
++    if (ppr_h2d_done_event != nullptr) {
++        CUDA_CHECK(cudaEventDestroy(ppr_h2d_done_event));
++    }
++    if (ppr_compute_ready_event != nullptr) {
++        CUDA_CHECK(cudaEventDestroy(ppr_compute_ready_event));
++    }
++    if (ppr_h2d_stream != nullptr) {
++        CUDA_CHECK(cudaStreamDestroy(ppr_h2d_stream));
++    }
+     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
+         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
+             if (streams[i][j] != nullptr) {
+@@ -3086,10 +3128,316 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
+ 
+     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
++    if (cuda_ctx->ppr_h2d_stream != nullptr) {
++        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->ppr_h2d_stream));
++        cuda_ctx->ppr_h2d_pending = false;
++    }
+ 
+     GGML_UNUSED(backend);
+ }
+ 
++// Single-kernel D2H copy into mapped coherent host staging + system-scope epoch release.
++// Eliminates the SDMA-vs-CU PCIe coherency race of issuing cudaMemcpyAsync(D2H) before a CU flag kernel.
++static __global__ void ppr_copy_and_write_epoch_kernel(
++        uint8_t * __restrict__ stage_dev,
++        const uint8_t * __restrict__ src0, size_t size0,
++        const uint8_t * __restrict__ src1, size_t aux_off, size_t size1,
++        uint64_t * __restrict__ flag_dev, uint64_t epoch) {
++    const unsigned int tid = threadIdx.x;
++    const unsigned int stride = blockDim.x;
++    if ((((uintptr_t) src0 | (uintptr_t) stage_dev) & 3u) == 0 && (size0 & 3u) == 0) {
++        const uint32_t * s32 = (const uint32_t *) src0;
++        uint32_t * d32 = (uint32_t *) stage_dev;
++        const size_t n32 = size0 >> 2;
++        for (size_t i = tid; i < n32; i += stride) {
++            d32[i] = s32[i];
++        }
++    } else {
++        for (size_t i = tid; i < size0; i += stride) {
++            stage_dev[i] = src0[i];
++        }
++    }
++    if (src1 != nullptr && size1 > 0) {
++        uint8_t * dst1 = stage_dev + aux_off;
++        if ((((uintptr_t) src1 | (uintptr_t) dst1) & 3u) == 0 && (size1 & 3u) == 0) {
++            const uint32_t * s32 = (const uint32_t *) src1;
++            uint32_t * d32 = (uint32_t *) dst1;
++            const size_t n32 = size1 >> 2;
++            for (size_t i = tid; i < n32; i += stride) {
++                d32[i] = s32[i];
++            }
++        } else {
++            for (size_t i = tid; i < size1; i += stride) {
++                dst1[i] = src1[i];
++            }
++        }
++    }
++    __threadfence_system();
++    __syncthreads();
++    if (tid == 0) {
++        __threadfence_system();
++#if defined(__HIP_DEVICE_COMPILE__)
++        __hip_atomic_store(flag_dev, epoch, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
++#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL
++        atomicExch_system((unsigned long long *) flag_dev, (unsigned long long) epoch);
++#else
++        atomicExch((unsigned long long *) flag_dev, (unsigned long long) epoch);
++#endif
++    }
++}
++
++static bool ggml_backend_cuda_ppr_pinned_sync_enabled() {
++    static const bool enabled = []() {
++        const char * e = getenv("PPR_HIP_PINNED_SYNC");
++        if (e == nullptr || e[0] == '\0') {
++            e = getenv("PPR_CUDA_PINNED_SYNC");
++        }
++        if (e == nullptr || e[0] == '\0') {
++            return false;
++        }
++        return strcmp(e, "1") == 0 || strcmp(e, "on") == 0 || strcmp(e, "ON") == 0 || strcmp(e, "true") == 0;
++    }();
++    return enabled;
++}
++
++static bool ggml_backend_cuda_ppr_ensure_pinned_sync(ggml_backend_cuda_context * cuda_ctx) {
++    if (cuda_ctx->ppr_sync_flag_host != nullptr && cuda_ctx->ppr_sync_flag_dev != nullptr &&
++        cuda_ctx->ppr_d2h_staging_host != nullptr && cuda_ctx->ppr_d2h_staging_dev != nullptr) {
++        return true;
++    }
++    if (cuda_ctx->ppr_pinned_sync_init_attempted) {
++        return false;
++    }
++    cuda_ctx->ppr_pinned_sync_init_attempted = true;
++    ggml_cuda_set_device(cuda_ctx->device);
++#ifdef GGML_USE_HIP
++    int can_map = 0;
++    if (hipDeviceGetAttribute(&can_map, hipDeviceAttributeCanMapHostMemory, cuda_ctx->device) != hipSuccess || can_map == 0) {
++        (void) cudaGetLastError();
++        return false;
++    }
++    const unsigned int alloc_flags = hipHostMallocMapped | hipHostMallocCoherent;
++#else
++    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
++    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_PASCAL) {
++        return false;
++    }
++    int can_map = 0;
++    if (cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, cuda_ctx->device) != cudaSuccess || can_map == 0) {
++        (void) cudaGetLastError();
++        return false;
++    }
++    const unsigned int alloc_flags = cudaHostAllocMapped;
++#endif
++    void * flag_h = nullptr;
++    void * flag_d = nullptr;
++    void * stage_h = nullptr;
++    void * stage_d = nullptr;
++    const size_t stage_bytes = 65536;
++    if (cudaHostAlloc(&flag_h, 64, alloc_flags) != cudaSuccess || flag_h == nullptr) {
++        (void) cudaGetLastError();
++        return false;
++    }
++    memset(flag_h, 0, 64);
++    if (cudaHostGetDevicePointer(&flag_d, flag_h, 0) != cudaSuccess || flag_d == nullptr) {
++        (void) cudaGetLastError();
++        (void) cudaFreeHost(flag_h);
++        return false;
++    }
++    if (cudaHostAlloc(&stage_h, stage_bytes, alloc_flags) != cudaSuccess || stage_h == nullptr) {
++        (void) cudaGetLastError();
++        (void) cudaFreeHost(flag_h);
++        return false;
++    }
++    if (cudaHostGetDevicePointer(&stage_d, stage_h, 0) != cudaSuccess || stage_d == nullptr) {
++        (void) cudaGetLastError();
++        (void) cudaFreeHost(stage_h);
++        (void) cudaFreeHost(flag_h);
++        return false;
++    }
++    cuda_ctx->ppr_sync_flag_host = (uint64_t *) flag_h;
++    cuda_ctx->ppr_sync_flag_dev = (uint64_t *) flag_d;
++    cuda_ctx->ppr_d2h_staging_host = (uint8_t *) stage_h;
++    cuda_ctx->ppr_d2h_staging_dev = (uint8_t *) stage_d;
++    cuda_ctx->ppr_d2h_staging_bytes = stage_bytes;
++    return true;
++}
++
++static inline void ggml_backend_cuda_ppr_cpu_pause() {
++#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
++    __builtin_ia32_pause();
++#elif defined(__aarch64__)
++    asm volatile("yield" ::: "memory");
++#endif
++}
++
++static cudaStream_t ggml_backend_cuda_ppr_ensure_h2d_stream(ggml_backend_cuda_context * cuda_ctx) {
++    if (cuda_ctx->ppr_h2d_stream == nullptr) {
++        ggml_cuda_set_device(cuda_ctx->device);
++        CUDA_CHECK(cudaStreamCreateWithFlags(&cuda_ctx->ppr_h2d_stream, cudaStreamNonBlocking));
++    }
++    return cuda_ctx->ppr_h2d_stream;
++}
++
++void ggml_backend_cuda_ppr_wait_compute_for_h2d(ggml_backend_t backend) {
++    if (backend == nullptr || !ggml_backend_is_cuda(backend)) {
++        return;
++    }
++    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    ggml_cuda_set_device(cuda_ctx->device);
++    cudaStream_t h2d_stream = ggml_backend_cuda_ppr_ensure_h2d_stream(cuda_ctx);
++    if (cuda_ctx->ppr_compute_ready_event == nullptr) {
++        CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->ppr_compute_ready_event, cudaEventDisableTiming));
++    }
++    CUDA_CHECK(cudaEventRecord(cuda_ctx->ppr_compute_ready_event, cuda_ctx->stream()));
++    CUDA_CHECK(cudaStreamWaitEvent(h2d_stream, cuda_ctx->ppr_compute_ready_event, 0));
++}
++
++void ggml_backend_cuda_ppr_set_tensor_h2d_async(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
++    if (backend == nullptr || tensor == nullptr || size == 0) {
++        return;
++    }
++    if (!ggml_backend_is_cuda(backend)) {
++        ggml_backend_tensor_set_async(backend, tensor, data, offset, size);
++        return;
++    }
++    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
++    GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
++    ggml_cuda_set_device(cuda_ctx->device);
++    cudaStream_t h2d_stream = ggml_backend_cuda_ppr_ensure_h2d_stream(cuda_ctx);
++    CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, h2d_stream));
++    cuda_ctx->ppr_h2d_pending = true;
++}
++
++void ggml_backend_cuda_ppr_sync_h2d_to_compute(ggml_backend_t backend) {
++    if (backend == nullptr || !ggml_backend_is_cuda(backend)) {
++        return;
++    }
++    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    if (!cuda_ctx->ppr_h2d_pending || cuda_ctx->ppr_h2d_stream == nullptr) {
++        return;
++    }
++    ggml_cuda_set_device(cuda_ctx->device);
++    if (cuda_ctx->ppr_h2d_done_event == nullptr) {
++        CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->ppr_h2d_done_event, cudaEventDisableTiming));
++    }
++    CUDA_CHECK(cudaEventRecord(cuda_ctx->ppr_h2d_done_event, cuda_ctx->ppr_h2d_stream));
++    CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->ppr_h2d_done_event, 0));
++    cuda_ctx->ppr_h2d_pending = false;
++}
++
++void ggml_backend_cuda_ppr_get_tensor_compute_sync(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size, const struct ggml_tensor * aux_tensor, void * aux_data, size_t aux_size) {
++    if (backend == nullptr || tensor == nullptr || size == 0) {
++        return;
++    }
++    if (!ggml_backend_is_cuda(backend)) {
++        ggml_backend_tensor_get_async(backend, tensor, data, offset, size);
++        if (aux_tensor != nullptr && aux_data != nullptr && aux_size > 0) {
++            ggml_backend_tensor_get_async(backend, aux_tensor, aux_data, 0, aux_size);
++        }
++        ggml_backend_synchronize(backend);
++        return;
++    }
++    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    ggml_cuda_set_device(cuda_ctx->device);
++    cudaStream_t stream = cuda_ctx->stream();
++    const bool has_aux = (aux_tensor != nullptr && aux_data != nullptr && aux_size > 0);
++    const size_t aux_off = (size + 63u) & ~size_t(63u);
++    const size_t total_staged = has_aux ? (aux_off + aux_size) : size;
++    const bool pinned_sync_req = ggml_backend_cuda_ppr_pinned_sync_enabled();
++    if (pinned_sync_req && ggml_backend_cuda_ppr_ensure_pinned_sync(cuda_ctx) && total_staged <= cuda_ctx->ppr_d2h_staging_bytes) {
++        uint8_t * stage = cuda_ctx->ppr_d2h_staging_host;
++        const uint64_t epoch = ++cuda_ctx->ppr_sync_epoch;
++        ppr_copy_and_write_epoch_kernel<<<1, 256, 0, stream>>>(
++            cuda_ctx->ppr_d2h_staging_dev,
++            (const uint8_t *) tensor->data + offset, size,
++            has_aux ? (const uint8_t *) aux_tensor->data : nullptr,
++            aux_off, has_aux ? aux_size : 0,
++            cuda_ctx->ppr_sync_flag_dev, epoch);
++        const cudaError_t launch_err = cudaGetLastError();
++        ++cuda_ctx->ppr_pinned_sync_calls;
++        bool fallback = (launch_err != cudaSuccess);
++        if (!fallback) {
++            bool done = false;
++            for (int i = 0; i < 2048; ++i) {
++                if (__atomic_load_n(cuda_ctx->ppr_sync_flag_host, __ATOMIC_ACQUIRE) >= epoch) {
++                    done = true;
++                    break;
++                }
++                ggml_backend_cuda_ppr_cpu_pause();
++            }
++            if (!done) {
++                const auto t0 = std::chrono::steady_clock::now();
++                while (__atomic_load_n(cuda_ctx->ppr_sync_flag_host, __ATOMIC_ACQUIRE) < epoch) {
++                    const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
++                    if (elapsed_us >= 20000) {
++                        fallback = true;
++                        break;
++                    }
++                    if (elapsed_us < 200) {
++                        ggml_backend_cuda_ppr_cpu_pause();
++                    } else {
++                        std::this_thread::yield();
++                    }
++                }
++            }
++        }
++        if (fallback) {
++            ++cuda_ctx->ppr_pinned_sync_fallbacks;
++            CUDA_CHECK(cudaStreamSynchronize(stream));
++        }
++        memcpy(data, stage, size);
++        if (has_aux) {
++            memcpy(aux_data, stage + aux_off, aux_size);
++        }
++        return;
++    }
++    if (pinned_sync_req) {
++        ++cuda_ctx->ppr_pinned_sync_bypassed;
++    }
++    CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, stream));
++    if (has_aux) {
++        CUDA_CHECK(cudaMemcpyAsync(aux_data, (const char *) aux_tensor->data, aux_size, cudaMemcpyDeviceToHost, stream));
++    }
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++}
++
++void ggml_backend_cuda_ppr_event_timing_begin(ggml_backend_t backend) {
++    if (backend == nullptr || !ggml_backend_is_cuda(backend)) {
++        return;
++    }
++    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    ggml_cuda_set_device(cuda_ctx->device);
++    if (cuda_ctx->ppr_timing_start_event == nullptr) {
++        CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->ppr_timing_start_event, 0));
++    }
++    if (cuda_ctx->ppr_timing_stop_event == nullptr) {
++        CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->ppr_timing_stop_event, 0));
++    }
++    CUDA_CHECK(cudaEventRecord(cuda_ctx->ppr_timing_start_event, cuda_ctx->stream()));
++}
++
++uint64_t ggml_backend_cuda_ppr_event_timing_end_ns(ggml_backend_t backend) {
++    if (backend == nullptr || !ggml_backend_is_cuda(backend)) {
++        return 0;
++    }
++    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    if (cuda_ctx->ppr_timing_start_event == nullptr || cuda_ctx->ppr_timing_stop_event == nullptr) {
++        return 0;
++    }
++    ggml_cuda_set_device(cuda_ctx->device);
++    CUDA_CHECK(cudaEventRecord(cuda_ctx->ppr_timing_stop_event, cuda_ctx->stream()));
++    CUDA_CHECK(cudaEventSynchronize(cuda_ctx->ppr_timing_stop_event));
++    float ms = 0.0f;
++#ifdef GGML_USE_HIP
++    CUDA_CHECK(hipEventElapsedTime(&ms, cuda_ctx->ppr_timing_start_event, cuda_ctx->ppr_timing_stop_event));
++#else
++    CUDA_CHECK(cudaEventElapsedTime(&ms, cuda_ctx->ppr_timing_start_event, cuda_ctx->ppr_timing_stop_event));
++#endif
++    return ms > 0.0f ? (uint64_t) (ms * 1000000.0) : 0;
++}
++
+ #ifdef USE_CUDA_GRAPH
+ static bool ggml_cuda_graph_debug_enabled() {
+     static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_GRAPH_DEBUG");
+@@ -3536,6 +3884,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+     const void * graph_key = nullptr;
+ 
+ #ifdef USE_CUDA_GRAPH
++    ++cuda_ctx->ppr_graph_calls;
+     graph_key = ggml_cuda_graph_get_key(cgraph);
+ 
+     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+@@ -3564,6 +3913,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+                 if (properties_changed) {
+                     // Properties changed - reset warmup, execute directly until stable again
+                     graph->warmup_complete = false;
++                    ++cuda_ctx->ppr_graph_resets;
+                     if (ggml_cuda_graph_debug_enabled()) {
+                         GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
+                     }
+@@ -3572,6 +3922,15 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+                     cuda_graph_update_required = graph->instances.empty();
+                 }
+             }
++        } else {
++            ++cuda_ctx->ppr_graph_incompat;
++        }
++    }
++    if (use_cuda_graph) {
++        if (cuda_graph_update_required) {
++            ++cuda_ctx->ppr_graph_captures;
++        } else {
++            ++cuda_ctx->ppr_graph_replays;
+         }
+     }
+ #endif // USE_CUDA_GRAPH

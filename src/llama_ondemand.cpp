@@ -61,16 +61,6 @@ RuntimeOptions merge_runtime_options(const RuntimeOptions & base, const RuntimeO
     merge_opt(out.slot_pool.class_weights, override_opts.slot_pool.class_weights);
     merge_opt(out.slot_pool.stats_out, override_opts.slot_pool.stats_out);
     merge_opt(out.prefetch_direct, override_opts.prefetch_direct);
-    merge_opt(out.linear_predictor, override_opts.linear_predictor);
-    merge_opt(out.linear_predictor_tau, override_opts.linear_predictor_tau);
-    merge_opt(out.linear_predictor_max_per_layer, override_opts.linear_predictor_max_per_layer);
-    merge_opt(out.linear_predictor_gate, override_opts.linear_predictor_gate);
-    merge_opt(out.linear_predictor_min_ctx, override_opts.linear_predictor_min_ctx);
-    merge_opt(out.linear_predictor_window_ratio, override_opts.linear_predictor_window_ratio);
-    merge_opt(out.linear_predictor_min_io_share, override_opts.linear_predictor_min_io_share);
-    merge_opt(out.linear_predictor_eval_steps, override_opts.linear_predictor_eval_steps);
-    merge_opt(out.linear_predictor_min_hit_rate, override_opts.linear_predictor_min_hit_rate);
-    merge_opt(out.linear_predictor_stats_out, override_opts.linear_predictor_stats_out);
     merge_opt(out.desktop_vram_guard, override_opts.desktop_vram_guard);
     merge_opt(out.hetero_io_threads, override_opts.hetero_io_threads);
     merge_opt(out.hetero_vram_policy, override_opts.hetero_vram_policy);
@@ -83,9 +73,6 @@ RuntimeOptions merge_runtime_options(const RuntimeOptions & base, const RuntimeO
     merge_opt(out.hetero_promo_grace, override_opts.hetero_promo_grace);
     merge_opt(out.hetero_evict_cooldown, override_opts.hetero_evict_cooldown);
     merge_opt(out.hetero_uma_host_hs, override_opts.hetero_uma_host_hs);
-    merge_opt(out.store_recovery_ms, override_opts.store_recovery_ms);
-    merge_opt(out.store_recovery_scan_limit, override_opts.store_recovery_scan_limit);
-    merge_opt(out.capture_queue_shards, override_opts.capture_queue_shards);
     return out;
 }
 

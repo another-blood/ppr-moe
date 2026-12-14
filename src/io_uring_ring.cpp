@@ -208,7 +208,8 @@ void IoUringRing::cleanup() noexcept {
 bool IoUringRing::try_queue_read(int fd, std::uint64_t user_data, std::uint64_t offset,
                                  void * destination, std::size_t bytes,
                                  bool * used_fixed_buf,
-                                 std::uint16_t ioprio) {
+                                 std::uint16_t ioprio,
+                                 bool force_async) {
     if (sq_tail_local_ - sq_head_cached_ >= sq_entries_) {
         sq_head_cached_ = __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
         if (sq_tail_local_ - sq_head_cached_ >= sq_entries_) {
@@ -235,6 +236,15 @@ bool IoUringRing::try_queue_read(int fd, std::uint64_t user_data, std::uint64_t 
 
     sqe.opcode = use_fixed_buf ? IORING_OP_READ_FIXED : IORING_OP_READ;
     sqe.flags = fixed_slot >= 0 ? IOSQE_FIXED_FILE : 0;
+#ifdef IOSQE_ASYNC
+    if (force_async) {
+        sqe.flags |= IOSQE_ASYNC;
+        ++total_async_sqes_;
+    }
+#else
+    (void) force_async;
+#endif
+    ++total_queued_sqes_;
     sqe.ioprio = ioprio;
     sqe.fd = fixed_slot >= 0 ? fixed_slot : fd;
     sqe.off = offset;
@@ -338,7 +348,7 @@ IoUringRing::IoUringRing(std::uint32_t, const std::vector<int> &, bool) {
 IoUringRing::~IoUringRing() = default;
 bool IoUringRing::register_buffer(void *, std::size_t) { return false; }
 void IoUringRing::cleanup() noexcept {}
-bool IoUringRing::try_queue_read(int, std::uint64_t, std::uint64_t, void *, std::size_t, bool *, std::uint16_t) { return false; }
+bool IoUringRing::try_queue_read(int, std::uint64_t, std::uint64_t, void *, std::size_t, bool *, std::uint16_t, bool) { return false; }
 std::uint32_t IoUringRing::submit_and_wait(std::uint32_t) { return 0; }
 bool IoUringRing::pop_cqe(IoUringCompletion &) { return false; }
 } // namespace ppr

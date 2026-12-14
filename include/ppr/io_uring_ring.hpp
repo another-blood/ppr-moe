@@ -31,6 +31,8 @@ public:
 
     std::uint32_t capacity() const { return sq_entries_; }
     std::uint32_t pending_sqes() const { return pending_sqes_; }
+    std::uint64_t total_queued_sqes() const { return total_queued_sqes_; }
+    std::uint64_t total_async_sqes() const { return total_async_sqes_; }
     bool fixed_file_registered() const { return !registered_fds_.empty(); }
     bool fixed_buffer_registered() const { return fixed_buf_registered_; }
 
@@ -41,10 +43,13 @@ public:
 
     // Queues one IORING_OP_READ (or IORING_OP_READ_FIXED when destination lies strictly inside
     // the registered buffer) without entering the kernel yet. Returns false if SQ ring is full.
+    // When force_async == true, sets IOSQE_ASYNC so buffered reads do not block the caller thread
+    // inside io_uring_enter(to_submit, 0) on page-cache copy_to_user / folio setup.
     bool try_queue_read(int fd, std::uint64_t user_data, std::uint64_t offset,
                         void * destination, std::size_t bytes,
                         bool * used_fixed_buf = nullptr,
-                        std::uint16_t ioprio = 0);
+                        std::uint16_t ioprio = 0,
+                        bool force_async = false);
 
     // Publishes all queued SQEs and calls io_uring_enter(). When min_complete > 0,
     // waits until at least min_complete CQEs are available. Retries EINTR.
@@ -78,6 +83,8 @@ private:
     std::uint32_t sq_tail_local_ = 0;
     std::uint32_t sq_head_cached_ = 0;
     std::uint32_t pending_sqes_ = 0;
+    std::uint64_t total_queued_sqes_ = 0;
+    std::uint64_t total_async_sqes_ = 0;
 
     std::uint32_t * cq_head_ = nullptr;
     std::uint32_t * cq_tail_ = nullptr;

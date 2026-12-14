@@ -5,7 +5,7 @@ if [[ $# -lt 1 || $# -gt 4 || ( $1 != reference && $1 != ondemand ) ]]; then
     echo "Usage: $0 reference|ondemand [cpu|vulkan] [build-root] [llama.cpp checkout or URL]" >&2
     echo "Env overrides: ANDROID_NDK_HOME, PPR_ANDROID_ABI (arm64-v8a), PPR_ANDROID_PLATFORM (android-31)," >&2
     echo "               PPR_ANDROID_ARM_ARCH (armv8-a; set armv8.2-a+dotprod+fp16 for modern SoCs)," >&2
-    echo "               PPR_SQLITE_DIR, PPR_ALLOW_UNVERIFIED_SQLITE=0|1, PPR_BUILD_CLI_SERVER=0|1" >&2
+    echo "               PPR_BUILD_CLI_SERVER=1|0, PPR_GGML_EXT (e.g. vulkan:adreno_q4k)" >&2
     exit 2
 fi
 
@@ -24,6 +24,9 @@ fi
 
 # shellcheck source=llama-pin.env
 source "$project/scripts/llama-pin.env"
+# shellcheck source=ggml-ext.sh
+source "$project/scripts/ggml-ext.sh"
+ppr_resolve_ggml_ext "$project" "$mode" "$backend"
 trace_patch="$project/engine/router-trace.patch"
 source_dir="$build_root/$mode/source"
 binary_dir="$build_root/$mode/cmake"
@@ -62,6 +65,9 @@ if [[ ! -d $source_dir ]]; then
     test "$(git -C "$staging" write-tree)" = "$reference_tree"
     if [[ $mode == ondemand ]]; then
         git -C "$staging" apply --index "$project/engine/llama-cpu-ondemand.patch"
+        for ext_p in "${ggml_ext_patches[@]}"; do
+            git -C "$staging" apply --index "$ext_p"
+        done
     fi
     mv -- "$staging" "$source_dir"
     trap - EXIT
@@ -81,65 +87,17 @@ else
     trap 'rm -f -- "$staged_index" "$staged_index.lock"' EXIT
     GIT_INDEX_FILE="$staged_index" git -C "$source_dir" read-tree "$reference_tree"
     GIT_INDEX_FILE="$staged_index" git -C "$source_dir" apply --cached "$project/engine/llama-cpu-ondemand.patch"
+    for ext_p in "${ggml_ext_patches[@]}"; do
+        GIT_INDEX_FILE="$staged_index" git -C "$source_dir" apply --cached "$ext_p"
+    done
     if [[ $tree != "$(GIT_INDEX_FILE="$staged_index" git -C "$source_dir" write-tree)" ]]; then
         echo "Engine patch changed. Choose a new build root or remove the generated $source_dir checkout." >&2
         exit 1
     fi
-    if [[ "$(git -C "$source_dir" rev-parse "$reference_tree:ggml")" != "$(git -C "$source_dir" rev-parse "$tree:ggml")" ]]; then
-        echo "Forbidden ggml/ modification detected in engine tree (0 ggml/ diff invariant violated)." >&2
-        exit 1
-    fi
+    ppr_verify_ggml_ext_tree "$source_dir" "$reference_tree" "$tree"
 fi
 
-# 3. Resolve pinned SQLite 3.50.3 amalgamation (standalone)
-sqlite_ver=3500300
-sqlite_url="https://www.sqlite.org/2025/sqlite-amalgamation-${sqlite_ver}.zip"
-sqlite_zip_sha256="9ad6d16cbc1df7cd55c8b55127c82a9bca5e9f287818de6dc87e04e73599d754"
-sqlite_c_sha256="4946267f79081e3abbca035ec48a6ad95edab6a59c3c300224226e2689b852fe"
-sqlite_h_sha256="cca50ac4a1326697f34a4f99835374d326db17b5890cfab7cf5704d46ca6cc87"
-
-sqlite_dir=${PPR_SQLITE_DIR:-}
-if [[ -z $sqlite_dir ]]; then
-    deps_root="$project/build/.deps"
-    mkdir -p -- "$deps_root"
-    sqlite_dir="$deps_root/sqlite-${sqlite_ver}"
-    (
-        exec 8>"$deps_root/sqlite.lock"
-        flock 8
-        if [[ ! -f "$sqlite_dir/sqlite3.c" || ! -f "$sqlite_dir/sqlite3.h" ]]; then
-            tmp_dir=$(mktemp -d "$deps_root/sqlite-${sqlite_ver}.XXXXXXXX")
-            trap 'rm -rf -- "$tmp_dir"' EXIT
-            tmp_zip="$tmp_dir/sqlite.zip"
-            curl -fLsS "$sqlite_url" -o "$tmp_zip"
-            printf '%s  %s\n' "$sqlite_zip_sha256" "$tmp_zip" | sha256sum --check
-            python3 - "$tmp_zip" "$tmp_dir" <<'PY'
-import sys, zipfile
-from pathlib import Path
-zpath, outdir = Path(sys.argv[1]), Path(sys.argv[2])
-with zipfile.ZipFile(zpath) as zf:
-    for name in zf.namelist():
-        base = Path(name).name
-        if base in ("sqlite3.c", "sqlite3.h"):
-            (outdir / base).write_bytes(zf.read(name))
-PY
-            rm -f -- "$tmp_zip"
-            printf '%s  %s\n%s  %s\n' \
-                "$sqlite_c_sha256" "$tmp_dir/sqlite3.c" \
-                "$sqlite_h_sha256" "$tmp_dir/sqlite3.h" | sha256sum --check
-            rm -rf -- "$sqlite_dir"
-            mv -- "$tmp_dir" "$sqlite_dir"
-            trap - EXIT
-        fi
-    )
-fi
-sqlite_dir=$(realpath -- "$sqlite_dir")
-if [[ ${PPR_ALLOW_UNVERIFIED_SQLITE:-0} != 1 ]]; then
-    printf '%s  %s\n%s  %s\n' \
-        "$sqlite_c_sha256" "$sqlite_dir/sqlite3.c" \
-        "$sqlite_h_sha256" "$sqlite_dir/sqlite3.h" | sha256sum --check
-fi
-
-# 4. Backend-specific flags (CPU vs Adreno/Mali Vulkan UMA)
+# 3. Backend-specific flags (CPU vs Adreno/Mali Vulkan UMA)
 vk_flags=(-DPPR_VULKAN=OFF -DGGML_VULKAN=OFF)
 if [[ $backend == vulkan ]]; then
     glslc_bin=${Vulkan_GLSLC_EXECUTABLE:-}
@@ -210,7 +168,7 @@ fi
 
 cli_server_flag=OFF
 extra_targets=()
-if [[ ${PPR_BUILD_CLI_SERVER:-0} == 1 ]]; then
+if [[ ${PPR_BUILD_CLI_SERVER:-1} == 1 ]]; then
     cli_server_flag=ON
     extra_targets=(llama-cli llama-server)
 fi
@@ -223,7 +181,7 @@ cmake -S "$project" -B "$binary_dir" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DPPR_LLAMA_SOURCE="$source_dir" -DPPR_ENGINE_COMMIT="$commit" -DPPR_ENGINE_TREE="$tree" \
     -DPPR_ADAPTER_PATCH_SHA256="$adapter_patch_sha256" -DPPR_ON_DEMAND="$ondemand" \
-    -DPPR_PORTABLE_DEPS=ON -DPPR_SQLITE_DIR="$sqlite_dir" \
+    "${ggml_ext_cmake_flags[@]}" \
     -DPPR_HIP=OFF -DPPR_CUDA=OFF \
     "${vk_flags[@]}" \
     -DBUILD_SHARED_LIBS=ON -DLLAMA_USE_SYSTEM_GGML=OFF -DGGML_CPU=ON \
@@ -235,4 +193,4 @@ cmake -S "$project" -B "$binary_dir" -G Ninja \
     -DLLAMA_BUILD_TOOLS="$cli_server_flag" -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER="$cli_server_flag" \
     -DLLAMA_BUILD_UI=OFF -DLLAMA_BUILD_MTMD=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_LLGUIDANCE=OFF
 
-cmake --build "$binary_dir" --target ppr-replay ppr-inspect ppr-train ppr-typec-probe "${extra_targets[@]}" --parallel "$(nproc)"
+cmake --build "$binary_dir" --target llama ppr-inspect ppr-typec-probe "${extra_targets[@]}" --parallel "$(nproc)"

@@ -87,20 +87,34 @@ bool resolve_fadv_dontneed() {
     return env_flag_enabled("PPR_EXPERT_FADV_DONTNEED");
 }
 
-IoDirectMode resolve_requested_direct_io_mode() {
+std::optional<IoDirectMode> resolve_explicit_direct_io_mode() {
     if (const auto * opts = active_local_runtime_options(); opts && opts->io_uring_direct.has_value()) {
         return *opts->io_uring_direct;
+    }
+    const char * value = std::getenv("PPR_DIRECT_IO");
+    if (!value || *value == '\0') {
+        value = std::getenv("PPR_IO_URING_DIRECT");
+    }
+    if (!value || *value == '\0') {
+        return std::nullopt;
     }
     return env_io_direct_mode_requested();
 }
 
-DirectOpenMode resolve_direct_open_mode(IoDirectMode requested) {
+DirectOpenMode resolve_direct_open_mode(std::optional<IoDirectMode> explicit_requested) {
     DirectOpenMode mode = DirectOpenMode::off;
-    switch (requested) {
-        case IoDirectMode::off: mode = DirectOpenMode::off; break;
-        case IoDirectMode::all:
-        case IoDirectMode::prefill_only: mode = DirectOpenMode::strict; break;
-        case IoDirectMode::auto_select: mode = DirectOpenMode::auto_probe; break;
+    if (!explicit_requested.has_value()) {
+        // Unset by user: non-fatally probe O_DIRECT fd so HeteroExperts auto-preset
+        // can engage O_DIRECT on true over-RAM Disk-Bound models (v0.6.4 Probe 3A),
+        // while keeping ExpertSource::direct_io_mode() == off unless activated.
+        mode = DirectOpenMode::auto_probe;
+    } else {
+        switch (*explicit_requested) {
+            case IoDirectMode::off: mode = DirectOpenMode::off; break;
+            case IoDirectMode::all:
+            case IoDirectMode::prefill_only: mode = DirectOpenMode::strict; break;
+            case IoDirectMode::auto_select: mode = DirectOpenMode::auto_probe; break;
+        }
     }
     bool prefetch_direct = false;
     if (const auto * opts = active_local_runtime_options(); opts && opts->prefetch_direct.has_value()) {
@@ -863,8 +877,9 @@ bool FileIdentity::operator==(const FileIdentity & other) const {
 
 std::shared_ptr<const ExpertSource> ExpertSource::open(const char * path) {
     const bool fadv_random = resolve_fadv_random();
-    const IoDirectMode requested_direct = resolve_requested_direct_io_mode();
-    const DirectOpenMode direct_mode = resolve_direct_open_mode(requested_direct);
+    const auto explicit_direct = resolve_explicit_direct_io_mode();
+    const IoDirectMode requested_direct = explicit_direct.value_or(IoDirectMode::off);
+    const DirectOpenMode direct_mode = resolve_direct_open_mode(explicit_direct);
 
     std::vector<OwnedShard> owned;
     owned.push_back(open_shard_path(path, fadv_random, direct_mode));
@@ -903,8 +918,9 @@ std::shared_ptr<const ExpertSource> ExpertSource::open(const std::vector<std::st
         return open(paths[0].c_str());
     }
     const bool fadv_random = resolve_fadv_random();
-    const IoDirectMode requested_direct = resolve_requested_direct_io_mode();
-    const DirectOpenMode direct_mode = resolve_direct_open_mode(requested_direct);
+    const auto explicit_direct = resolve_explicit_direct_io_mode();
+    const IoDirectMode requested_direct = explicit_direct.value_or(IoDirectMode::off);
+    const DirectOpenMode direct_mode = resolve_direct_open_mode(explicit_direct);
     std::vector<OwnedShard> owned;
     owned.reserve(paths.size());
     for (const auto & p : paths) {
@@ -928,8 +944,9 @@ std::shared_ptr<const ExpertSource> ExpertSource::open(const std::vector<FILE *>
         throw Error(Failure::invalid_metadata, "expected at least one GGUF FILE* handle");
     }
     const bool fadv_random = resolve_fadv_random();
-    const IoDirectMode requested_direct = resolve_requested_direct_io_mode();
-    const DirectOpenMode direct_mode = resolve_direct_open_mode(requested_direct);
+    const auto explicit_direct = resolve_explicit_direct_io_mode();
+    const IoDirectMode requested_direct = explicit_direct.value_or(IoDirectMode::off);
+    const DirectOpenMode direct_mode = resolve_direct_open_mode(explicit_direct);
     std::vector<OwnedShard> owned;
     owned.reserve(files.size());
     for (FILE * f : files) {

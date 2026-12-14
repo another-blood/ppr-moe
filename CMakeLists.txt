@@ -15,8 +15,32 @@ option(PPR_ON_DEMAND "Enable the Qwen3 CPU on-demand adapter" OFF)
 option(PPR_HIP "Enable AMD ROCm/HIP DeviceSlotBackend" OFF)
 option(PPR_VULKAN "Enable Vulkan DeviceSlotBackend" OFF)
 option(PPR_CUDA "Enable NVIDIA CUDA DeviceSlotBackend" OFF)
-option(PPR_PORTABLE_DEPS "Use portable SHA-256 and SQLite amalgamation instead of system OpenSSL/SQLite3" ${ANDROID})
-set(PPR_SQLITE_DIR "" CACHE PATH "Directory containing sqlite3.c and sqlite3.h when PPR_PORTABLE_DEPS=ON")
+
+# Optional compile-time ggml extension flags (all OFF by default = strict 0 ggml/ diff mainline).
+# Primary axis: common vs per-backend; secondary axis: sched_mem vs ops (common ops forbidden).
+option(PPR_GGML_EXT_COMMON_SCHED "Enable optional ggml common scheduler hooks (ggml-ext/common, sched_mem)" OFF)
+option(PPR_GGML_EXT_HIP_ASYNC_H2D "Enable optional HIP dual-stream async H2D (ggml-ext/backends/hip, sched_mem)" OFF)
+option(PPR_GGML_EXT_CUDA_ASYNC_H2D "Enable optional CUDA dual-stream async H2D (ggml-ext/backends/cuda, sched_mem)" OFF)
+option(PPR_GGML_EXT_VULKAN_ASYNC_H2D "Enable optional Vulkan transfer-queue async H2D (ggml-ext/backends/vulkan, sched_mem)" OFF)
+option(PPR_GGML_EXT_METAL_SHARED_MEM "Enable optional Metal native shared-buffer handle (ggml-ext/backends/metal, sched_mem)" OFF)
+option(PPR_GGML_EXT_METAL_F8_MMID "Enable optional Metal paged F8_E4M3 MUL_MAT_ID kernel (ggml-ext/backends/metal, ops)" OFF)
+option(PPR_GGML_EXT_VULKAN_ADRENO_Q4K "Enable optional Vulkan Adreno Q4_K workaround (ggml-ext/backends/vulkan, ops)" OFF)
+
+if(PPR_GGML_EXT_HIP_ASYNC_H2D AND NOT PPR_HIP)
+    message(FATAL_ERROR "PPR_GGML_EXT_HIP_ASYNC_H2D=ON requires PPR_HIP=ON")
+endif()
+if(PPR_GGML_EXT_CUDA_ASYNC_H2D AND NOT PPR_CUDA)
+    message(FATAL_ERROR "PPR_GGML_EXT_CUDA_ASYNC_H2D=ON requires PPR_CUDA=ON")
+endif()
+if(PPR_GGML_EXT_VULKAN_ASYNC_H2D AND NOT PPR_VULKAN)
+    message(FATAL_ERROR "PPR_GGML_EXT_VULKAN_ASYNC_H2D=ON requires PPR_VULKAN=ON")
+endif()
+if((PPR_GGML_EXT_METAL_SHARED_MEM OR PPR_GGML_EXT_METAL_F8_MMID) AND NOT APPLE)
+    message(FATAL_ERROR "PPR_GGML_EXT_METAL_* extensions require macOS/Apple Silicon (APPLE)")
+endif()
+if(PPR_GGML_EXT_VULKAN_ADRENO_Q4K AND NOT PPR_VULKAN)
+    message(FATAL_ERROR "PPR_GGML_EXT_VULKAN_ADRENO_Q4K=ON requires PPR_VULKAN=ON")
+endif()
 
 if(NOT EXISTS "${PPR_LLAMA_SOURCE}/src/ppr-trace.cpp" OR NOT PPR_ENGINE_COMMIT OR NOT PPR_ENGINE_TREE)
     message(FATAL_ERROR "Use scripts/build-linux-*, scripts/build-macos, or scripts/build-android to prepare the engine and configure the build")
@@ -27,13 +51,25 @@ add_subdirectory("${PPR_LLAMA_SOURCE}" llama)
 find_package(Threads REQUIRED)
 add_library(ppr-source STATIC src/expert_source.cpp src/expert_buffer.cpp src/expert_prefetch.cpp
     src/expert_residency.cpp src/slot_pool.cpp src/runtime_config.cpp src/startup_capacity.cpp
-    src/router_signal.cpp src/linear_predictor.cpp src/ss_prefetch.cpp
     src/io_uring_ring.cpp src/batch_io_uring.cpp
     src/device_backend.cpp src/pinned_ring.cpp src/device_slot_pool.cpp
-    src/hip_device_backend.cpp src/vulkan_device_backend.cpp src/cuda_device_backend.cpp)
+    src/hip_device_backend.cpp src/vulkan_device_backend.cpp src/cuda_device_backend.cpp
+    src/kv_budget_broker.cpp src/kv_spill_arena.cpp src/kv_prefix_index.cpp src/kv_paged_pool.cpp src/kv_page_swap.cpp src/kv_b3_codec.cpp src/elastic_kv_tail.cpp src/hotspot_profile.cpp src/spec_adaptive_draft.cpp src/slot_microbatch_sched.cpp src/sha256_port.cpp)
 set_target_properties(ppr-source PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(ppr-source PUBLIC include)
 target_compile_options(ppr-source PRIVATE -Wall -Wextra -Wpedantic)
+# Route 1: Single portable binary — NEVER pass -mavx2/-mf16c at compile time (prevents SIGILL on
+# Ivy Bridge & restricted KVM/cloud VMs). Hot SIMD kernels in kv_b3_codec.cpp use per-function
+# __attribute__((target(...))) + std::call_once runtime dispatch via __builtin_cpu_supports().
+set_source_files_properties(src/kv_b3_codec.cpp PROPERTIES COMPILE_OPTIONS "-O3")
+target_compile_definitions(ppr-source PUBLIC
+    PPR_GGML_EXT_COMMON_SCHED=$<BOOL:${PPR_GGML_EXT_COMMON_SCHED}>
+    PPR_GGML_EXT_HIP_ASYNC_H2D=$<BOOL:${PPR_GGML_EXT_HIP_ASYNC_H2D}>
+    PPR_GGML_EXT_CUDA_ASYNC_H2D=$<BOOL:${PPR_GGML_EXT_CUDA_ASYNC_H2D}>
+    PPR_GGML_EXT_VULKAN_ASYNC_H2D=$<BOOL:${PPR_GGML_EXT_VULKAN_ASYNC_H2D}>
+    PPR_GGML_EXT_METAL_SHARED_MEM=$<BOOL:${PPR_GGML_EXT_METAL_SHARED_MEM}>
+    PPR_GGML_EXT_METAL_F8_MMID=$<BOOL:${PPR_GGML_EXT_METAL_F8_MMID}>
+    PPR_GGML_EXT_VULKAN_ADRENO_Q4K=$<BOOL:${PPR_GGML_EXT_VULKAN_ADRENO_Q4K}>)
 target_link_libraries(ppr-source PUBLIC ggml-base Threads::Threads)
 
 if(PPR_HIP)
@@ -66,9 +102,27 @@ endif()
 
 if(PPR_ON_DEMAND)
     target_sources(llama PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/ggml_ext_bridge.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/llama_ondemand.cpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/llama_hetero.cpp")
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/llama_hetero.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/llama_hetero_dispatch.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/llama_hetero_io.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/llama_hetero_cold_cpu.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/llama_hetero_elastic.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/llama_hetero_stats.cpp")
     target_link_libraries(llama PRIVATE ppr-source ggml-cpu ${CMAKE_DL_LIBS})
+    if(TARGET server-context)
+        target_link_libraries(server-context PRIVATE ppr-source)
+        target_compile_definitions(server-context PRIVATE PPR_ON_DEMAND=1)
+    endif()
+    if(TARGET llama-server-impl)
+        target_link_libraries(llama-server-impl PRIVATE ppr-source)
+        target_compile_definitions(llama-server-impl PRIVATE PPR_ON_DEMAND=1)
+    endif()
+    if(TARGET llama-cli-impl)
+        target_link_libraries(llama-cli-impl PRIVATE ppr-source)
+        target_compile_definitions(llama-cli-impl PRIVATE PPR_ON_DEMAND=1)
+    endif()
 endif()
 
 add_executable(ppr-inspect src/inspect.cpp)
@@ -78,64 +132,3 @@ target_compile_options(ppr-inspect PRIVATE -Wall -Wextra -Wpedantic)
 add_executable(ppr-typec-probe src/typec_probe.cpp)
 target_link_libraries(ppr-typec-probe PRIVATE ppr-source)
 target_compile_options(ppr-typec-probe PRIVATE -Wall -Wextra -Wpedantic)
-
-if(PPR_PORTABLE_DEPS)
-    set(_ppr_sqlite_dir "${PPR_SQLITE_DIR}")
-    if(NOT _ppr_sqlite_dir AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite/sqlite3.c")
-        set(_ppr_sqlite_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite")
-    endif()
-    if(NOT EXISTS "${_ppr_sqlite_dir}/sqlite3.c" OR NOT EXISTS "${_ppr_sqlite_dir}/sqlite3.h")
-        message(FATAL_ERROR "PPR_PORTABLE_DEPS=ON requires sqlite3.c and sqlite3.h in PPR_SQLITE_DIR (use scripts/build-android)")
-    endif()
-    add_library(ppr-sqlite STATIC "${_ppr_sqlite_dir}/sqlite3.c")
-    set_target_properties(ppr-sqlite PROPERTIES POSITION_INDEPENDENT_CODE ON)
-    target_include_directories(ppr-sqlite PUBLIC "${_ppr_sqlite_dir}")
-    target_compile_definitions(ppr-sqlite PRIVATE SQLITE_THREADSAFE=1 SQLITE_OMIT_LOAD_EXTENSION=1
-        SQLITE_OMIT_DEPRECATED=1 SQLITE_DEFAULT_SYNCHRONOUS=3)
-    target_compile_options(ppr-sqlite PRIVATE -w)
-    set(PPR_RUNTIME_LIBS ppr-sqlite)
-    set(_ppr_use_portable_sha256 ON)
-elseif(APPLE)
-    find_package(SQLite3 REQUIRED)
-    set(PPR_RUNTIME_LIBS SQLite::SQLite3)
-    set(_ppr_use_portable_sha256 ON)
-else()
-    find_package(OpenSSL QUIET COMPONENTS Crypto)
-    find_package(SQLite3 REQUIRED)
-    if(OpenSSL_FOUND)
-        set(PPR_RUNTIME_LIBS OpenSSL::Crypto SQLite::SQLite3)
-        set(_ppr_use_portable_sha256 OFF)
-    else()
-        message(STATUS "OpenSSL Crypto not found; using built-in portable SHA-256")
-        set(PPR_RUNTIME_LIBS SQLite::SQLite3)
-        set(_ppr_use_portable_sha256 ON)
-    endif()
-endif()
-add_library(ppr-runtime STATIC src/recovery.cpp src/route_history.cpp src/prediction.cpp src/tiny_gru.cpp src/gru_artifact.cpp src/route_predictor.cpp
-    src/training.cpp src/training_control.cpp src/training_files.cpp)
-set_target_properties(ppr-runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_include_directories(ppr-runtime PUBLIC include)
-if(_ppr_use_portable_sha256)
-    target_sources(ppr-runtime PRIVATE src/sha256_port.cpp)
-    target_compile_definitions(ppr-runtime PUBLIC PPR_PORTABLE_SHA256=1)
-endif()
-target_link_libraries(ppr-runtime PUBLIC ppr-source ${PPR_RUNTIME_LIBS})
-target_compile_options(ppr-runtime PRIVATE -Wall -Wextra -Wpedantic)
-
-add_executable(ppr-replay src/replay.cpp)
-if(PPR_ON_DEMAND)
-    target_sources(ppr-replay PRIVATE src/replay_candidates.cpp)
-    target_link_libraries(ppr-replay PRIVATE ggml-cpu)
-endif()
-target_link_libraries(ppr-replay PRIVATE ppr-source ppr-runtime llama ${CMAKE_DL_LIBS})
-target_compile_options(ppr-replay PRIVATE -Wall -Wextra -Wpedantic)
-target_compile_definitions(ppr-replay PRIVATE
-    PPR_ENGINE_COMMIT="${PPR_ENGINE_COMMIT}"
-    PPR_ENGINE_TREE="${PPR_ENGINE_TREE}"
-    PPR_ADAPTER_PATCH_SHA256="${PPR_ADAPTER_PATCH_SHA256}"
-    PPR_COMPILER="${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}"
-    PPR_ON_DEMAND=$<BOOL:${PPR_ON_DEMAND}>)
-
-add_executable(ppr-train src/train_cli.cpp)
-target_link_libraries(ppr-train PRIVATE ppr-source ppr-runtime)
-target_compile_options(ppr-train PRIVATE -Wall -Wextra -Wpedantic)

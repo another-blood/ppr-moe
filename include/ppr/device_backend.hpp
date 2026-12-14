@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -63,6 +64,39 @@ ResolvedDesktopVramGuard resolve_desktop_vram_guard(
     DesktopVramGuardMode mode,
     const DesktopEnvironmentProbe & probe,
     std::uint64_t custom_headroom_bytes = 0);
+
+// Parses optional PPR_DESKTOP_VRAM_MAX_PCT (valid range [50.0, 99.5]; 0.0 if unset/invalid).
+inline double parse_desktop_vram_max_pct_env() noexcept {
+    if (const char * pct_env = std::getenv("PPR_DESKTOP_VRAM_MAX_PCT"); pct_env && *pct_env) {
+        char * end = nullptr;
+        const double pv = std::strtod(pct_env, &end);
+        if (end != pct_env && pv >= 50.0 && pv <= 99.5) {
+            return pv;
+        }
+    }
+    return 0.0;
+}
+
+// Single source of truth for per-device effective GUI VRAM headroom used by pre-KV planning,
+// post-KV expert pool settlement (VramPlacementPlanner::settle_post_kv), and diagnostics.
+inline std::uint64_t compute_effective_desktop_headroom(
+    const ResolvedDesktopVramGuard & guard,
+    std::uint64_t total_vram_bytes,
+    double max_pct_override = 0.0) noexcept {
+    std::uint64_t eff = guard.safety_headroom_bytes;
+    const double pct = (max_pct_override >= 50.0 && max_pct_override <= 99.5)
+        ? max_pct_override
+        : parse_desktop_vram_max_pct_env();
+    if (guard.guard_active && pct >= 50.0 && pct <= 99.5 && total_vram_bytes > 0) {
+        const double reserve_frac = (100.0 - pct) / 100.0;
+        const auto pct_headroom = static_cast<std::uint64_t>(
+            static_cast<double>(total_vram_bytes) * reserve_frac);
+        if (pct_headroom > eff) {
+            eff = pct_headroom;
+        }
+    }
+    return eff;
+}
 
 enum class DeviceStreamKind : std::uint8_t {
     compute = 0,

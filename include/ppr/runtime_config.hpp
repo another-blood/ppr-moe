@@ -2,6 +2,7 @@
 
 #include "ppr/batch_io.hpp"
 #include "ppr/device_backend.hpp"
+#include "ppr/elastic_kv_tail.hpp"
 #include "ppr/slot_pool.hpp"
 
 #include <cstddef>
@@ -24,12 +25,6 @@ enum class PrefillCsRetain : std::uint8_t {
     all = 0,
     skip = 1,
     last_token = 2,
-};
-
-enum class LinearPredictorGateMode : std::uint8_t {
-    auto_gate = 0,
-    always_on = 1,
-    always_off = 2,
 };
 
 enum class AutoOptMode : std::uint8_t {
@@ -77,6 +72,46 @@ enum class HeteroHsTieringMode : std::uint8_t {
     off = 2,         // Disable HS Cold/Warm tiering
 };
 
+enum class KvOffloadMode : std::uint8_t {
+    off = 0,         // Disable PPR KV offload governance
+    tier_a = 1,      // Granularity A: sequence/prefix-level tiered KV offload (default, 0 ggml diff)
+    b1_hybrid = 2,   // Granularity B1: per-layer hybrid CPU/GPU KV+Attn keep-alive (Milestone 1)
+    b2_paged = 3,    // Granularity B2: paged KV pool & sparse retrieval (Milestone 2, opt-in)
+    auto_select = 4, // Auto tier planner: L0(tier_a) -> L2(M3-1 q4_0) -> L3(M3-2 q3_ppr) -> L4(q2_ppr) / B1 fallback (opt-in)
+};
+
+enum class KvB2ExecMode : std::uint8_t {
+    auto_select = 0,    // Prefer native ggml_flash_attn_ext_rows when device-resident & supported, else scratch_gather
+    ext_rows = 1,       // Device-resident zero-copy baseline via b12992 ggml_flash_attn_ext_rows
+    scratch_gather = 2, // Per-layer Scratch Gather ("Method 2": ggml_get_rows + cast + ggml_flash_attn_ext)
+};
+
+enum class KvB3ColdDtype : std::uint8_t {
+    off = 0,    // Unified single-precision paged pool (default, exact M2 behavior)
+    q4_0 = 1,   // M3-1: Hot F16/Q8_0 (Sink+Recent+Tail) + Cold GPU Q4_0 rotated sealed middle pages (4.50 bpe, 3.56x)
+    q3_ppr = 2, // M3-2: Hot F16/Q8_0 + Cold Host Hadamard 3-bit K / 3-bit V codec (3.50 bpe, 4.57x, 0 GPU cold VRAM)
+    q2_ppr = 3, // M3-2: Hot F16/Q8_0 + Cold Host Hadamard 2-bit K / 2-bit V codec (2.50 bpe, 6.40x, 0 GPU cold VRAM)
+    q3_k = 4,   // Route 3: Hot F16/Q8_0 + Cold native GPU Q3_K (3.4375 bpe, 4.65x, zero splits; requires n_embd % 256 == 0)
+};
+
+enum class KvB3SummaryDtype : std::uint8_t {
+    f16 = 0,  // Default GPU-resident F16 [k_mid, k_rad] summaries
+    q8_0 = 1, // Compact Q8_0 GPU-resident summaries (-47% summary VRAM, native ggml_mul_mat)
+};
+
+enum class AsyncOverlapMode : std::uint8_t {
+    auto_select = 0,
+    on = 1,
+    off = 2,
+};
+
+enum class PprPresetMode : std::uint8_t {
+    none = 0,       // Unset (standard v0.6.x defaults)
+    exact = 1,      // Bit-exact / lossless safety (no approximate KV, Cold-CPU off, elastic off)
+    balanced = 2,   // Recommended production default (controlled Step 3 auto gates, adaptive D)
+    throughput = 3, // Max throughput (balanced + aggressive async overlap, slot sched on, pinned sync)
+};
+
 enum class ConfigSource : std::uint8_t {
     default_value = 0,
     auto_preset = 1,
@@ -90,7 +125,6 @@ const char * config_source_name(ConfigSource source) noexcept;
 const char * io_engine_name(IoEngine engine) noexcept;
 const char * io_direct_mode_name(IoDirectMode mode) noexcept;
 const char * prefill_cs_retain_name(PrefillCsRetain retain) noexcept;
-const char * linear_predictor_gate_name(LinearPredictorGateMode mode) noexcept;
 const char * auto_opt_mode_name(AutoOptMode mode) noexcept;
 const char * env_class_name(EnvClass env_class) noexcept;
 const char * backend_preference_name(BackendPreference backend) noexcept;
@@ -98,6 +132,19 @@ const char * flash_attn_mode_name(FlashAttnMode mode) noexcept;
 const char * hetero_vram_policy_name(HeteroVramPolicy policy) noexcept;
 const char * hetero_cold_cpu_mode_name(HeteroColdCpuMode mode) noexcept;
 const char * hetero_hs_tiering_mode_name(HeteroHsTieringMode mode) noexcept;
+const char * kv_offload_mode_name(KvOffloadMode mode) noexcept;
+const char * kv_b2_exec_mode_name(KvB2ExecMode mode) noexcept;
+const char * kv_b3_cold_dtype_name(KvB3ColdDtype dtype) noexcept;
+const char * kv_b3_summary_dtype_name(KvB3SummaryDtype dtype) noexcept;
+const char * async_overlap_mode_name(AsyncOverlapMode mode) noexcept;
+const char * ppr_preset_mode_name(PprPresetMode mode) noexcept;
+
+// v0.6.4 Option A fail-closed migration guards for retired linear SS->HS predictor
+// and router signal capture options / environment variables.
+bool is_retired_runtime_option(std::string_view key) noexcept;
+void reject_retired_runtime_option(std::string_view key);
+void reject_retired_runtime_cli_args(int argc, const char * const * argv);
+void reject_retired_runtime_env();
 
 // Normalizes alias CLI/config keys to their canonical leading-"--" form
 // (e.g. "--io-uring-direct" -> "--direct-io", "-fa" -> "--flash-attn",
@@ -111,12 +158,14 @@ void reject_config_placeholder(std::string_view key, std::string_view value);
 bool parse_config_bool(std::string_view key, std::string_view value);
 std::uint64_t parse_config_u64(std::string_view key, std::string_view value,
                                std::uint64_t min_val, std::uint64_t max_val);
+std::uint64_t parse_config_byte_size(std::string_view key, std::string_view value,
+                                     std::uint64_t min_val, std::uint64_t max_val);
 double parse_config_double(std::string_view key, std::string_view value,
                            double min_val, double max_val);
 IoEngine parse_config_io_engine(std::string_view key, std::string_view value);
 IoDirectMode parse_config_io_direct_mode(std::string_view key, std::string_view value);
 PrefillCsRetain parse_config_prefill_cs_retain(std::string_view key, std::string_view value);
-LinearPredictorGateMode parse_config_gate_mode(std::string_view key, std::string_view value);
+PprPresetMode parse_config_ppr_preset(std::string_view key, std::string_view value);
 AutoOptMode parse_config_auto_opt(std::string_view key, std::string_view value);
 EnvClass parse_config_env_class(std::string_view key, std::string_view value);
 BackendPreference parse_config_backend_preference(std::string_view key, std::string_view value,
@@ -128,6 +177,11 @@ std::vector<float> parse_config_tensor_split(std::string_view key, std::string_v
 HeteroVramPolicy parse_config_hetero_vram_policy(std::string_view key, std::string_view value);
 HeteroColdCpuMode parse_config_hetero_cold_cpu(std::string_view key, std::string_view value);
 HeteroHsTieringMode parse_config_hetero_hs_tiering(std::string_view key, std::string_view value);
+KvOffloadMode parse_config_kv_offload_mode(std::string_view key, std::string_view value);
+KvB2ExecMode parse_config_kv_b2_exec_mode(std::string_view key, std::string_view value);
+KvB3ColdDtype parse_config_kv_b3_cold_dtype(std::string_view key, std::string_view value);
+KvB3SummaryDtype parse_config_kv_b3_summary_dtype(std::string_view key, std::string_view value);
+AsyncOverlapMode parse_config_async_overlap_mode(std::string_view key, std::string_view value);
 
 struct MultiGpuCandidate {
     int device_index = 0;
@@ -240,21 +294,8 @@ struct RuntimeOptions {
     // Stage B1 BankClass unified SlotPool
     SlotPoolOptions slot_pool;
 
-    // Stage C O_DIRECT prefetch + F12_g12e_lin linear predictor + dynamic auto-gating (Type 3 opt-in)
+    // Stage C O_DIRECT prefetch (Type 3 opt-in)
     std::optional<bool> prefetch_direct;
-    std::optional<std::string> linear_predictor;
-    std::optional<double> linear_predictor_tau;
-    std::optional<std::size_t> linear_predictor_max_per_layer;
-    std::optional<LinearPredictorGateMode> linear_predictor_gate;
-    std::optional<std::size_t> linear_predictor_min_ctx;
-    std::optional<double> linear_predictor_window_ratio;
-    std::optional<double> linear_predictor_min_io_share;
-    std::optional<std::size_t> linear_predictor_eval_steps;
-    std::optional<double> linear_predictor_min_hit_rate;
-    std::optional<std::string> linear_predictor_stats_out;
-    // Heterogeneous SS -> HS prefetch bounds (opt-in)
-    std::optional<std::size_t> ss_prefetch_max_inflight_mib; // 4..128 (default 24)
-    std::optional<std::size_t> ss_prefetch_threads;          // 0=auto(1), 1..4
 
     // Type C heterogeneous desktop VRAM avoidance (Type 2b safety guard: auto/on/off)
     std::optional<DesktopVramGuardMode> desktop_vram_guard;
@@ -276,10 +317,46 @@ struct RuntimeOptions {
     std::optional<bool> hetero_adaptive_ubatch;            // Adaptive safe microbatch clamp: 1|0 (on|off), default true
     std::optional<std::uint64_t> hetero_driver_reserve;    // Per-GPU driver/misc VRAM reserve: 0 = auto, else explicit bytes
 
-    // DATA16 optional store recovery budgets & OBS02 capture pool cap
-    std::optional<std::uint64_t> store_recovery_ms;
-    std::optional<std::size_t> store_recovery_scan_limit;
-    std::optional<std::size_t> capture_queue_shards;
+    // Tiered KV cache offload & spill configuration (single-source consolidated from PPR_KV_*)
+    std::optional<KvOffloadMode> kv_offload_mode;
+    std::optional<bool> kv_auto_exact; // Restrict auto planner to exact tiers only (L0 -> B1; no sparse/low-bit)
+    std::optional<std::uint64_t> kv_ram_budget;
+    std::optional<std::string> kv_disk_dir;
+    std::optional<std::uint64_t> kv_disk_budget;
+    std::optional<std::size_t> kv_disk_coalesce_mib;
+    std::optional<std::size_t> kv_disk_min_tokens;
+    std::optional<bool> kv_disk_flush_on_exit;
+    std::optional<std::size_t> kv_b1_cpu_layers;
+    std::optional<KvB2ExecMode> kv_b2_exec_mode;
+    std::optional<std::uint32_t> kv_b2_page_tokens;
+    std::optional<std::size_t> kv_b2_bypass_tokens;
+    std::optional<bool> kv_b2_sparse;
+    std::optional<std::uint32_t> kv_b2_topk_pages;
+    std::optional<std::uint32_t> kv_b2_sink_pages;
+    std::optional<std::uint32_t> kv_b2_recent_pages;
+    std::optional<KvB3ColdDtype> kv_b3_cold_dtype;
+    std::optional<std::uint32_t> kv_b3_hot_pages;
+    std::optional<KvB3SummaryDtype> kv_b3_summary_dtype;
+    std::optional<std::uint32_t> kv_b3_warm_pages;
+    std::optional<bool> kv_b3_warm_lag1;
+
+    // v0.6.0 Elastic KV Tail-Borrowing (Phase 1 Opt-In: percentage config -> startup integer row boundary table)
+    std::optional<ElasticKvBorrowMode> kv_elastic_borrow;
+    std::optional<std::uint32_t> kv_elastic_floor_pct;
+    std::optional<std::uint32_t> kv_elastic_step_pct;
+    std::optional<std::uint32_t> kv_elastic_headroom_pct;
+    std::optional<std::uint32_t> kv_elastic_reclaim_hyst_pct;
+    std::optional<std::uint32_t> kv_elastic_reclaim_hold_ms;
+
+    std::optional<AsyncOverlapMode> async_overlap;
+    std::optional<AsyncOverlapMode> async_h2d;
+    // v0.6.2 Step 6: High-level one-shot presets (CLI > --config > --config-dir > env > preset > default)
+    std::optional<PprPresetMode> ppr_preset;
+    std::optional<bool> l1l2_antipingpong;
+    std::optional<std::string> spec_adaptive_d;         // "auto" | "on" | "off"
+    std::optional<std::string> spec_auto;               // v0.6.6: "off" | "auto" | "on" (startup auto speculative selection/chaining)
+    std::optional<std::string> slot_sched_expert_aware; // "auto" | "on" | "off"
+    std::optional<bool> pinned_sync;                    // HIP / verified CUDA ABI 3 pinned epoch sync
 
     // Parses one runtime option key (with leading "--", e.g. "--io-engine").
     // Returns true if key was recognized, false otherwise. Throws ppr::Error on invalid values.
@@ -390,18 +467,6 @@ struct ResolvedRuntimeConfig {
     std::string slot_pool_stats_out;
 
     bool prefetch_direct = false;
-    std::string linear_predictor;
-    double linear_predictor_tau = 0.80;
-    std::size_t linear_predictor_max_per_layer = 6;
-    LinearPredictorGateMode linear_predictor_gate = LinearPredictorGateMode::auto_gate;
-    std::size_t linear_predictor_min_ctx = 1024;
-    double linear_predictor_window_ratio = 2.2;
-    double linear_predictor_min_io_share = 0.10;
-    std::size_t linear_predictor_eval_steps = 64;
-    double linear_predictor_min_hit_rate = 0.55;
-    std::string linear_predictor_stats_out;
-    std::size_t ss_prefetch_max_inflight_mib = 24;
-    std::size_t ss_prefetch_threads = 0;
 
     DesktopVramGuardMode desktop_vram_guard = DesktopVramGuardMode::auto_detect;
 
@@ -421,9 +486,45 @@ struct ResolvedRuntimeConfig {
     bool hetero_adaptive_ubatch = true;
     std::uint64_t hetero_driver_reserve = 0;
 
-    std::uint64_t store_recovery_ms = 500;
-    std::size_t store_recovery_scan_limit = 4096;
-    std::size_t capture_queue_shards = 8;
+    KvOffloadMode kv_offload_mode = KvOffloadMode::tier_a;
+    bool kv_auto_exact = false; // Restrict --kv-offload-mode auto to exact tiers (L0 -> B1)
+    std::optional<std::uint64_t> kv_ram_budget;
+    std::string kv_disk_dir;
+    std::uint64_t kv_disk_budget = 4ULL << 30;
+    bool kv_disk_share_with_prompt_cache = false; // P2-3: set by llama-server when prompt_cache also uses disk arena
+    std::size_t kv_disk_coalesce_mib = 64;
+    std::size_t kv_disk_min_tokens = 256;
+    bool kv_disk_flush_on_exit = false;
+    std::optional<std::size_t> kv_b1_cpu_layers; // nullopt = auto via VramPlacementPlanner
+    KvB2ExecMode kv_b2_exec_mode = KvB2ExecMode::auto_select;
+    std::uint32_t kv_b2_page_tokens = 64;
+    std::size_t kv_b2_bypass_tokens = 0; // 0 = auto clamp(16384..32768)
+    bool kv_b2_sparse = false;           // Opt-in per §1.2.5 (default off = exact all-pages)
+    std::uint32_t kv_b2_topk_pages = 32; // Middle sealed pages selected per layer in sparse decode
+    std::uint32_t kv_b2_sink_pages = 2;  // Always-kept initial Attention Sink pages
+    std::uint32_t kv_b2_recent_pages = 4; // Always-kept recent sealed pages (+ writable tail)
+    KvB3ColdDtype kv_b3_cold_dtype = KvB3ColdDtype::off; // Opt-in M3 mixed-precision cold pool
+    std::uint32_t kv_b3_hot_pages = 0;   // 0 = auto (sink + recent + ceil(n_batch/page_tokens) + 4)
+    KvB3SummaryDtype kv_b3_summary_dtype = KvB3SummaryDtype::f16; // f16 | q8_0 compact GPU summaries
+    std::uint32_t kv_b3_warm_pages = 0;  // Route 2 (Opt-in, 0 = off): per-layer M3-2 Warm LRU capacity (recommended 32)
+    bool kv_b3_warm_lag1 = false;        // Route 2 Stage 2B (Opt-in, default off): Step-0 sync + Step-1+ zero-split GPU Lag-1 Warm Cache
+
+    // v0.6.0 Elastic KV Tail-Borrowing (Phase 1 Opt-In, default off)
+    ElasticKvBorrowMode kv_elastic_borrow = ElasticKvBorrowMode::off;
+    std::uint32_t kv_elastic_floor_pct = 20;
+    std::uint32_t kv_elastic_step_pct = 5;
+    std::uint32_t kv_elastic_headroom_pct = 5;
+    std::uint32_t kv_elastic_reclaim_hyst_pct = 15;
+    std::uint32_t kv_elastic_reclaim_hold_ms = 30000;
+
+    AsyncOverlapMode async_overlap = AsyncOverlapMode::auto_select; // Master switch for v0.5.0 async overlap (off forces sync)
+    AsyncOverlapMode async_h2d = AsyncOverlapMode::auto_select;     // Level-B deterministic async H2D (requires compile-time ggml-ext)
+    PprPresetMode ppr_preset = PprPresetMode::none;                 // One-shot preset: none | exact | balanced | throughput
+    bool l1l2_antipingpong = true;                                  // Step 1: L1<->L2 S3-FIFO anti-pingpong
+    std::string spec_adaptive_d = "auto";                           // Step 4: auto | on | off
+    std::string spec_auto = "off";                                  // v0.6.6: off | auto | on (balanced/throughput -> auto; exact -> off)
+    std::string slot_sched_expert_aware = "auto";                   // Step 5c: auto | on | off
+    bool pinned_sync = false;                                       // HIP / CUDA ABI 3 pinned epoch sync
 
     // Provenance source per logical key (for O09 effective_config audit output).
     struct Sources {
@@ -458,18 +559,6 @@ struct ResolvedRuntimeConfig {
         ConfigSource slot_class_weights = ConfigSource::default_value;
         ConfigSource slot_pool_stats_out = ConfigSource::default_value;
         ConfigSource prefetch_direct = ConfigSource::default_value;
-        ConfigSource linear_predictor = ConfigSource::default_value;
-        ConfigSource linear_predictor_tau = ConfigSource::default_value;
-        ConfigSource linear_predictor_max_per_layer = ConfigSource::default_value;
-        ConfigSource linear_predictor_gate = ConfigSource::default_value;
-        ConfigSource linear_predictor_min_ctx = ConfigSource::default_value;
-        ConfigSource linear_predictor_window_ratio = ConfigSource::default_value;
-        ConfigSource linear_predictor_min_io_share = ConfigSource::default_value;
-        ConfigSource linear_predictor_eval_steps = ConfigSource::default_value;
-        ConfigSource linear_predictor_min_hit_rate = ConfigSource::default_value;
-        ConfigSource linear_predictor_stats_out = ConfigSource::default_value;
-        ConfigSource ss_prefetch_max_inflight_mib = ConfigSource::default_value;
-        ConfigSource ss_prefetch_threads = ConfigSource::default_value;
         ConfigSource desktop_vram_guard = ConfigSource::default_value;
         ConfigSource hetero_io_threads = ConfigSource::default_value;
         ConfigSource hetero_vram_policy = ConfigSource::default_value;
@@ -486,9 +575,41 @@ struct ResolvedRuntimeConfig {
         ConfigSource hetero_resident_routes = ConfigSource::default_value;
         ConfigSource hetero_adaptive_ubatch = ConfigSource::default_value;
         ConfigSource hetero_driver_reserve = ConfigSource::default_value;
-        ConfigSource store_recovery_ms = ConfigSource::default_value;
-        ConfigSource store_recovery_scan_limit = ConfigSource::default_value;
-        ConfigSource capture_queue_shards = ConfigSource::default_value;
+        ConfigSource kv_offload_mode = ConfigSource::default_value;
+        ConfigSource kv_auto_exact = ConfigSource::default_value;
+        ConfigSource kv_ram_budget = ConfigSource::default_value;
+        ConfigSource kv_disk_dir = ConfigSource::default_value;
+        ConfigSource kv_disk_budget = ConfigSource::default_value;
+        ConfigSource kv_disk_coalesce_mib = ConfigSource::default_value;
+        ConfigSource kv_disk_min_tokens = ConfigSource::default_value;
+        ConfigSource kv_disk_flush_on_exit = ConfigSource::default_value;
+        ConfigSource kv_b1_cpu_layers = ConfigSource::default_value;
+        ConfigSource kv_b2_exec_mode = ConfigSource::default_value;
+        ConfigSource kv_b2_page_tokens = ConfigSource::default_value;
+        ConfigSource kv_b2_bypass_tokens = ConfigSource::default_value;
+        ConfigSource kv_b2_sparse = ConfigSource::default_value;
+        ConfigSource kv_b2_topk_pages = ConfigSource::default_value;
+        ConfigSource kv_b2_sink_pages = ConfigSource::default_value;
+        ConfigSource kv_b2_recent_pages = ConfigSource::default_value;
+        ConfigSource kv_b3_cold_dtype = ConfigSource::default_value;
+        ConfigSource kv_b3_hot_pages = ConfigSource::default_value;
+        ConfigSource kv_b3_summary_dtype = ConfigSource::default_value;
+        ConfigSource kv_b3_warm_pages = ConfigSource::default_value;
+        ConfigSource kv_b3_warm_lag1 = ConfigSource::default_value;
+        ConfigSource kv_elastic_borrow = ConfigSource::default_value;
+        ConfigSource kv_elastic_floor_pct = ConfigSource::default_value;
+        ConfigSource kv_elastic_step_pct = ConfigSource::default_value;
+        ConfigSource kv_elastic_headroom_pct = ConfigSource::default_value;
+        ConfigSource kv_elastic_reclaim_hyst_pct = ConfigSource::default_value;
+        ConfigSource kv_elastic_reclaim_hold_ms = ConfigSource::default_value;
+        ConfigSource async_overlap = ConfigSource::default_value;
+        ConfigSource async_h2d = ConfigSource::default_value;
+        ConfigSource ppr_preset = ConfigSource::default_value;
+        ConfigSource l1l2_antipingpong = ConfigSource::default_value;
+        ConfigSource spec_adaptive_d = ConfigSource::default_value;
+        ConfigSource spec_auto = ConfigSource::default_value;
+        ConfigSource slot_sched_expert_aware = ConfigSource::default_value;
+        ConfigSource pinned_sync = ConfigSource::default_value;
     } sources;
 
     // Optional per-key winning file path (populated when source is config_dir or file).
@@ -506,6 +627,18 @@ struct ResolvedRuntimeConfig {
     void write_json(std::ostream & out) const;
 };
 
+// Unified minimum KV disk spill budget across CLI, env, config files, and KvSpillArena factory (P2-6).
+inline constexpr std::uint64_t kMinKvDiskBudgetBytes = 16ULL << 20; // 16 MiB
+
+// P2-2: Shared predicate for both plan_kv_auto and M3-2 KvB3ColdPageStore constructor
+// so planner never assumes a disk backing that runtime will not create.
+inline bool is_kv_b3_cold_disk_spill_active(const ResolvedRuntimeConfig & rt,
+                                            std::uint64_t cold_ram_cap_bytes) noexcept {
+    return !rt.kv_disk_dir.empty() &&
+           cold_ram_cap_bytes > 0ULL &&
+           rt.kv_disk_budget >= kMinKvDiskBudgetBytes;
+}
+
 // Resolves runtime options with strict 6-layer precedence:
 //   CLI > file (--config) > config_dir (--config-dir) > env > auto_preset (--auto-opt) > default
 // Validates all cross-field invariants fail-closed, and resolves io_engine=auto.
@@ -521,6 +654,21 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeOptions & cli_opts,
 // Convenience resolver for a single explicit RuntimeOptions layer over env + defaults.
 ResolvedRuntimeConfig resolve_runtime_config(const RuntimeOptions & explicit_opts,
                                              bool resolve_io_backend = true);
+
+// P2-3 (Option A): Process-level runtime config layers populated by llama-server CLI pre-parser
+// so server-context.cpp resolves the exact same 6-layer precedence:
+//   CLI > --config > --config-dir > env > --ppr-preset > default.
+void set_server_runtime_layers(const RuntimeConfigLayers & layers);
+void clear_server_runtime_layers();
+ResolvedRuntimeConfig resolve_server_runtime_config(bool resolve_io_backend = false);
+ResolvedRuntimeConfig resolve_server_runtime_config(const AutoPresetContext & auto_ctx,
+                                                    bool resolve_io_backend = true);
+
+// P2-4 (Option A): Canonicalize PPR_HIP_PINNED_SYNC / PPR_CUDA_PINNED_SYNC to "1" / "0"
+// from a resolved config before backend initialization so optional ggml-ext HIP/CUDA
+// patches (which latch a process-wide boolean on first call) observe the exact resolved value
+// regardless of case/spelling (e.g. TRUE/yes/on) or CLI/config/preset override.
+void normalize_pinned_sync_env(const ResolvedRuntimeConfig & rt) noexcept;
 
 // Thread-local scoped runtime options for the current linkage unit (ppr-source).
 class ScopedLocalRuntimeOptions {

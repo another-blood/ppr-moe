@@ -1,6 +1,6 @@
 # 测试与验证结果
 
-本文档汇总当前主线（基于 `llama.cpp b12992`，严格 `0 ggml/` diff）及相邻同架构基线（`b12865`，已逐项标注版本）在多平台硬件配置上的数值一致性、多架构兼容、并发稳定性与吞吐实测结果。说明中仅保留无品牌的硬件芯片型号、内存/显存容量及操作系统类型与版本，已剥离整机/厂商/平台品牌、设备标识、网络地址与本地路径。
+本文档汇总当前主线 `v0.6.6`（基于 `llama.cpp b12992`，默认主线严格 `0 ggml/` diff；标注可选 `ggml-ext` 扩展处均严守 `0 ggml/include/ggml.h` diff）在多平台硬件配置上的数值一致性、长上下文召回（NIAH）、并发稳定性与吞吐实测结果。说明中仅保留无品牌的硬件芯片型号、内存/显存容量及操作系统类型与版本，已剥离整机/厂商/平台品牌、设备标识、网络地址与本地路径。
 
 ---
 
@@ -8,86 +8,90 @@
 
 | 环境编号 | 内存域分类 | 硬件规格（CPU / GPU / 显存与内存） | 操作系统与运行后端 |
 |---|---|---|---|
-| **Env-1** | Type B（高带宽 UMA） / 纯 CPU | Ryzen AI Max+ 395 / Radeon 8060S / 128 GiB 统一内存 | `Ubuntu 26.04.1 LTS`（x86_64，CPU + Vulkan） |
-| **Env-2** | Type C（独显 + 大主存） | Ryzen 9 7950X3D / RX 7900 XT（20 GiB VRAM）/ 96 GiB RAM | `Ubuntu 26.04.1 LTS`（x86_64，ROCm 7.1 / HIP） |
-| **Env-3** | 多卡独显（`-sm layer`） | 4 vCPU / 2 × T4（16 GiB × 2 VRAM）/ 30 GiB RAM | `Linux x86_64`（CUDA 13.0） |
-| **Env-4** | Type B（ARM64 桌面 UMA） | M2（8 核 CPU / 10 核 GPU）/ 16 GiB 统一内存 | `macOS 15.8`（`arm64`，CPU + Metal） |
-| **Env-5** | Type B（移动端紧内存 UMA） | Snapdragon 8s Gen 3 / Adreno 735 / 12 GiB RAM（可用约 11 GiB） | `Android 16`（API 36，`arm64-v8a`，CPU + Vulkan） |
+| **Env-1** | Type B（高带宽 UMA） / 纯 CPU | Ryzen AI Max+ 395 / Radeon 8060S / 128 GiB 统一内存 | `Ubuntu 26.04.1 LTS`（x86_64，CPU + Vulkan `core-0diff`） |
+| **Env-2** | Type C（独显 + 大主存） | Ryzen 9 7950X3D / RX 7900 XT（20 GiB VRAM）/ 96 GiB RAM | `Ubuntu 26.04.1 LTS`（x86_64，ROCm 7.1 / HIP `ABI 3` + dGPU Vulkan） |
+| **Env-3** | 多卡独显（`-sm layer`） | 4 vCPU / 2 × T4（16 GiB × 2 VRAM）/ 30 GiB RAM | `Linux x86_64`（CUDA 13.0 `sm_75` `ABI 3`） |
+| **Env-4** | Type B（ARM64 桌面 UMA） | M2（8 核 CPU / 10 核 GPU）/ 16 GiB 统一内存 | `macOS 15.8`（`arm64`，CPU + Metal `core-0diff`） |
+| **Env-5** | Type B（移动端紧内存 UMA） | Snapdragon 8s Gen 3 / Adreno 735 / 12 GiB RAM（可用约 11 GiB） | `Android 16`（API 36，`arm64-v8a`，CPU + Vulkan `vulkan:adreno_q4k`） |
 
 ---
 
 ## 2. 验证口径与门禁标准
 
-1. **构建与内存安全门禁**：
-   - 全部平台构建均通过 `reference_tree:ggml == tree:ggml` 校验（**`0 ggml/` diff**）。
-   - 核心单元与并发压测在 `Ubuntu 26.04.1 LTS`（4 KiB 页）与 `macOS 15.8`（16 KiB 页）均通过 **Normal**、**ASan + UBSan (+ LSan)** 与 **TSan** 三档检查，零数据竞争、零越界访问、零内存泄漏。
-2. **两档可审计数值合同**：
-   - **同后端精确档**（CPU / Type A / Type B UMA / Type C 关闭 Cold-CPU）：在相同有效 `n_ubatch` 下，输出 logits 与原生 `llama.cpp` 参考基线达成 **100% 原始 SHA-256 逐字节一致**（`max_abs_diff = 0.0`）。
-   - **Type C 低覆盖 Cold-CPU 协作档**：CPU/GPU 浮点归约顺序不同，不做舍入后“达标”表述，直接如实报告未舍入 `min_cosine`、argmax 一致数与非有限值计数（0 non-finite）。
+1. **构建、差异与内存安全门禁**：
+   - 默认构建在全部平台均通过 `reference_tree:ggml == tree:ggml` 校验（严格 **`0 ggml/` diff**）；全部可选 `ggml-ext` 扩展均通过 **`0 ggml/include/ggml.h` diff** 校验。
+   - 核心单元、并发、满盘/慢盘换页与弹性 KV 压测在 `Ubuntu 26.04.1 LTS`（4 KiB 页）与 `macOS 15.8`（16 KiB 页）通过 **Normal**、**ASan + UBSan (+ LSan)** 与 **TSan** 三档检查（全套三模回归 + 521/521 编解码几何黄金单测全绿），零数据竞争、零越界访问、零内存泄漏。
+2. **可审计数值合同（`[ppr-numeric]`）**：
+   - **同后端精确档**（`--ppr-preset exact` / CPU / Type A / Type B UMA / Type C 关闭 Cold-CPU）：在相同有效 `n_ubatch` 下，全词表原始 logits 与原生 `llama.cpp` 参考基线达成 **100% 原始 SHA-256 逐字节一致**（`bit_diffs = 0`, `max_abs_diff = 0.0`, `cos = 1.0`）。
+   - **Type C 低覆盖 Cold-CPU 协作档**：不做舍入后“达标”表述，直接如实报告未舍入 `min_cosine`、argmax 一致数与非有限值计数（`0 non-finite`）。
 3. **系统与桌面安全护航**：
-   - 桌面端测试均在默认 `PPR_DESKTOP_VRAM_GUARD=auto` 下完成，确保显存/统一内存受限于安全余量内，进程退出后 100% 归还系统资源。
+   - 全部桌面端测试均在 `PPR_DESKTOP_VRAM_GUARD=auto` 下完成（Env-2 20 GiB 独显全程 100ms DRM 采样严格 `< 94%` / `< 19,200 MiB`），进程退出后 100% 归还系统资源。
 
 ---
 
 ## 3. 跨平台功能与数值一致性矩阵
 
-| 环境与后端 | 实测基线 | `0 ggml/` diff | 缩放专家（`NVFP4` / `F8_E4M3`） | 多架构 MoE 矩阵（`qwen3` / `qwen2` / `glm4` / `gpt-oss MXFP4` / `olmoe`） | 大模型实测与多并发验证 |
-|---|---|---|---|---|---|
-| **Env-1 CPU**（`Ubuntu 26.04.1 LTS`，Ryzen AI Max+ 395，含 `-ngl 0`） | `b12992` | 通过 | **5/5** 100% SHA-256 | **4/4** 100% SHA-256（`gpt-oss MXFP4` 纯 CPU 干净 fail-closed） | 30B-A3B `-np 1`（`b12992`）与 `-np 4`（`b12865`）均与原生参考 **100% SHA-256 逐字节一致** |
-| **Env-1 Vulkan UMA**（`Ubuntu 26.04.1 LTS`，Radeon 8060S，128 GiB） | `b12992` | 通过 | **5/5 常驻 + 5/5 分页** 100% SHA-256 + 3/3 故障注入 fail-closed | **5/5 常驻 + 5/5 分页** 100% SHA-256 | 30B-A3B 原生参考 == `auto` == `4 GiB` 分页（5,252 次驱逐）**100% SHA-256**；`llama-server -np 4` 单路取消隔离与内存 100% 回收通过 |
-| **Env-2 HIP**（`Ubuntu 26.04.1 LTS`，RX 7900 XT 20 GiB + 96 GiB RAM） | `b12992` | 通过 | **5/5 常驻 + 5/5 分页** 100% SHA-256（含 3 组故障注入全通过） | **5/5 常驻 + 5/5 分页** 100% SHA-256 | 30B / 80B 精确档 100% SHA-256；80B `llama-server -np 4` 单路取消隔离通过；235B Cold-CPU 协作运行稳定，全程显存未触及安全上限且退出完全归还 |
-| **Env-3 CUDA 多卡**（`Linux x86_64`，2 × T4 16 GiB × 2，`-sm layer`） | `b12865`（历史实测） | 通过 | `b12865` 非 NVFP4 多架构验证通过 | 7 个多架构模型按层切分验证通过 | 30B-A3B 单/双卡与强制分页均与原生参考同后端 **100% 逐字节一致**（`b12992` 尚未在 CUDA 2×T4 复跑） |
-| **Env-4 Metal UMA**（`macOS 15.8`，M2，16 GiB 统一内存） | `b12992` | 通过 | `NVFP4` **3/3 常驻+分页** & `F8_E4M3` **2/2 常驻** 100% SHA-256（`F8_E4M3` 分页干净 fail-closed） | **5/5 常驻 + 5/5 分页** 100% SHA-256 | 超物理内存 30B-A3B（18.56 GB > 16 GiB）`auto == 4 GiB` 分页 **100% SHA-256**；`llama-server -np 4` 取消隔离与优雅退出通过 |
-| **Env-5 CPU + Vulkan UMA**（`Android 16`，Snapdragon 8s Gen 3 / Adreno 735，12 GiB） | `b12992` | 通过 | Adreno 735 Vulkan `NVFP4` & `F8_E4M3` **常驻+分页 100% SHA-256** | Adreno 735 Vulkan `gpt-oss MXFP4` **常驻+分页 100% SHA-256** | 17.3 GiB 30B 纯 CPU 3/3 **100% SHA-256**；Adreno 735 Vulkan + `UnifiedCsTarget` 5/5 **100% SHA-256**，全程温控平稳（峰值 ≤ 36.3 °C） |
-
-> 注：在强制紧分页触发多 `BankClass` 导致 `safe_ubatch_limit = 1` 的混合缩放用例中，经在 `b12992` 下于 Radeon 8060S Vulkan、RX 7900 XT HIP 与 M2 Metal 上对齐相同有效 `ubatch=1` 复核，参考与分页输出均达到 **100% 原始 SHA-256 逐字节一致**。
+| 环境与后端 | `0 ggml/` diff | 缩放专家（`NVFP4` / `F8_E4M3`）与多架构矩阵 | 分级 KV / 弹性 KV / 投机协同核验 |
+|---|---|---|---|
+| **Env-1 CPU**（`Ubuntu 26.04.1 LTS`，Ryzen AI Max+ 395） | 通过 | `NVFP4`/`F8_E4M3` **5/5** 与多架构 **4/4** 100% SHA-256 | 空目录干净构建 `0 ggml/` diff，全套编解码与换页单测通过 |
+| **Env-1 Vulkan UMA**（Radeon 8060S，128 GiB） | 通过 | 缩放专家与多架构常驻/分页均 **5/5** 100% SHA-256 | 强制 4 GiB 分页弹性 KV 全词表 **`bit_diffs=0`**；`-np 2 --kv-unified` + `KvSpillArena` + `ngram-mod` 恢复零串扰、`rc=0`、0 `.arena` 残留；4K/16K/32K NIAH **3/3 PASS** |
+| **Env-2 HIP / dGPU Vulkan**（RX 7900 XT 20 GiB + 96 GiB RAM） | 默认通过（可选 `ABI 3` / `ABI 2` `0 ggml.h` diff） | 多架构与 Hybrid DeltaNet 9/9 对抗检查点、弹性 KV 13/13 检查点与投机回滚全词表 **`byte_exact=true, max_abs_diff=0`** | 6 款模型（30B / 35B / 80B / 68G MoE / 235B / 30B Mamba-2 Hybrid）13 组实测 **100ms DRM 峰值 `89.8%–92.3%`（`< 94%`）**；全部长上下文 NIAH **100% 命中**；`PPR_DESKTOP_VRAM_MAX_PCT=50` 精准压至 `49.29%` |
+| **Env-3 CUDA 多卡**（2 × T4 16 GiB × 2，`-sm layer`） | 默认通过（可选 `ABI 3` `0 ggml.h` diff） | 单/双卡 prefill、decode、弹性 KV `auto`、Cold-CPU 与投机回滚全词表 **`byte_exact=true, max_abs_diff=0, cos=1.0`** | CUDA `ABI 3` 单核页锁定同步 `bypassed=0, fallbacks=0, cuda_errors=0`，单卡提速 `+5.55%`（`11.71 → 12.36 tok/s`），支持 320K `auto` 分级 KV |
+| **Env-4 Metal UMA**（`macOS 15.8`，M2，16 GiB） | 通过 | `NVFP4` **3/3**、多架构 **5/5** 常驻/分页 100% SHA-256（`F8_E4M3` 分页自动 fail-closed） | 低内存分页 UMA 弹性 KV + 共享内存直拷 `17 × 151,936` 全词表 **`bit_diffs=0`**；超主存 25.78 GiB 模型 `pageouts` 仅 `46–114` 页、NIAH 精确命中 |
+| **Env-5 CPU + Vulkan UMA**（`Android 16`，Snapdragon 8s Gen 3 / Adreno 735，12 GiB） | 默认通过（可选 `vulkan:adreno_q4k` `0 ggml.h` diff） | Adreno 735 默认 F16/MMVQ 下算子数值探针 **`Q4_K` 80/80（`<= 6.33e-6`）、`Q6_K` 32/32（`2.55e-6`）、`Q4_0` 32/32（`2.70e-6`）** 全通 | 17.3 GiB 30B 模型零手工参数跑通 `4K balanced`（`NUM_COLS=5/6/7` + `auto ngram-mod` `12/12`）与 `16K 773-tok (96×8+5) NIAH` 精确召回，峰温 `37.0 °C`、0 LMK |
 
 ---
 
-## 4. 实测吞吐基线
+## 4. `v0.6.6` 跨平台实测吞吐基线
 
-以下数据按实际测试引擎基线分别标明版本、运行入口与代表性实测值（均使用开源 `Q4_K_M` 量化模型，默认开启桌面显存安全护航）：
+以下均在 `llama-server` 生产入口与统一推荐预设 `--ppr-preset balanced`（零手工 KV/投机参数，除非显式注明）下实测：
 
-### 4.1 Env-2：RX 7900 XT（20 GiB VRAM）+ Ryzen 9 7950X3D + 96 GiB RAM（`Ubuntu 26.04.1 LTS`，HIP）
+### 4.1 Env-1：Ryzen AI Max+ 395 / Radeon 8060S + 128 GiB UMA（`Ubuntu 26.04.1 LTS`，Vulkan `core-0diff`）
 
-| 模型规模（Q4_K_M） | 引擎基线与入口 | 场景与配置 | 实测吞吐 | 关键指标与数值核验 |
-|---|---|---|---|---|
-| **80B-A3B Hybrid MoE**（~46 GiB） | `b12992`（`ppr-replay`） | Pinned-HS + `sync` 预热精确档（`128p+64d`） | **`109.27 pf / 51.55 dc tok/s`** | 峰值 VRAM `17.83 GiB`，100% SHA-256 精确档 |
-| **80B-A3B Hybrid MoE**（~46 GiB） | `b12992`（`llama-server`） | 交互式 `-c 32768 -np 2`（Pinned-HS + `sync` 预热 + 纯 GPU 精确档） | 首轮 100 tokens **`55.06 tok/s`** | 峰值 VRAM `18.00 GiB`；`-np 4` 并发取消隔离通过 |
-| **80B-A3B Hybrid MoE**（~46 GiB） | `b12865`（`ppr-replay`） | 精确热态 `-np 1`（`512p+256d`，全量锁页直连 DMA） | **`59.52 tok/s`**（稳态后半程 **`61.27 tok/s`**） | 相对关闭锁页 `hs_copy` 降 **99.4%**，达 GPU 算力上限约 `98.7%`，100% SHA-256 一致 |
-| **80B-A3B Hybrid MoE**（~46 GiB） | `b12865`（`ppr-replay`） | 冷启动 `PPR_HS_WARMER=sync` 预热 vs 冷盘（`128p+128d`） | **`48.66`** vs `24.61 tok/s`（**`1.98×`**） | NVMe 随机读盘字节降 **95.0%**，100% SHA-256 一致；`auto` 对活跃推理零干扰（`0.99×`） |
-| **80B-A3B Hybrid MoE**（~46 GiB） | `b12865`（`ppr-replay`） | 全自动开箱多并发 `-np 4 / -np 8` | **`64.18`** / **`155.35 agg tok/s`** | 并发联动 Cold-CPU + 锁页 DMA 相对基线默认提升 **`1.99× / 2.27×`** |
-| **235B-A22B MoE**（~133 GiB，3 分片） | `b12992` / `b12865` | 三级分页 + Cold-CPU 协作：`b12992` `bs=1` / `b12865` `bs=1`, `-np 2`, `-np 4` | `3.06`（`b12992`）；`3.85` / `1.47` / `1.93 agg tok/s`（`b12865`） | `-np 2 / -np 4` 相对全 GPU 搬运提速 **`+54.3% / +31.2%`**，H2D 降约 **70%**；`-np 4` 未舍入 `min_cosine = 0.988971`、`67/68` argmax 一致、`0` 非有限值 |
-| **235B-A22B MoE**（受限 32 GiB RAM） | `b12865`（`ppr-replay`） | `-np 4` 可选跨层预测器 `auto` vs `off` | **`1.079`** vs `1.007 agg tok/s`（**`+7.15%`**） | 独立 **12 槽** `BypassPrefetchRing` 跨流去重命中率 `85.0%`，**0 次 Host HS 驱逐反噬** |
+| 模型规模（Q4_K_M） | 场景与配置 | Auto 规划与投机 | Prefill (`tok/s`) | Decode (`tok/s`) | NIAH / 备注 |
+|---|---|---|---:|---:|---|
+| **30B-A3B MoE**（18.56 GB） | `8K balanced`（`prose` / `code`） | `L0 F16`, `ngram-mod` | `129.3` / `452.0` | **`78.58`** / **`76.87`** | 100% 常驻 `level_0_bypass` |
+| **30B-A3B MoE** | `8K / 32K / 64K balanced`（`4K / 16K / 32K ctx`） | `L0 F16`, `ngram-mod` | **`509.6` / `319.4` / `219.1`** | **`61.96` / `46.87` / `31.76`** | **3/3 NIAH PASS** |
+| **30B-A3B MoE** | `32K -np 4` 混跑（含 1 路 2.2K 长 prompt + 3 路短请求） | `L0 F16`, `ngram-mod` | `425.5`（2K 路） | 端到端含 prefill `41.05` agg（纯 decode 窗口约 `~70+` agg；结构重复路 `45/45`） | 纯短 prompt `-np 4 / -np 8` 历史基线 `85.04 / 103.80 agg tok/s` |
 
-- **显存安全验证（`b12992`）**：桌面常驻基线约 `2.46 GiB` → 80B `-np 4` 峰值 `18.03 GiB` → 235B 峰值 `17.83 GiB` → 进程退出后回落至 `2.47 GiB`（全程低于安全警戒线，显存 100% 归还）。
+### 4.2 Env-2：RX 7900 XT（20 GiB VRAM）+ Ryzen 9 7950X3D + 96 GiB RAM（`Ubuntu 26.04.1 LTS`，HIP `ABI 3`）
 
-### 4.2 Env-1：Ryzen AI Max+ 395 / Radeon 8060S + 128 GiB 统一内存（`Ubuntu 26.04.1 LTS`，Vulkan UMA）
+| 模型规模 | 上下文与配置 | `v0.6.6` Auto 实际规划 / 弹性借槽 / 投机 | Prefill (`tok/s`) | Decode (`tok/s`) | NIAH / 100ms DRM 峰值 |
+|---|---|---|---:|---:|---|
+| **30B-A3B MoE**（17.3 GiB，Q4_K_M） | `8K balanced`（`prose` / `code`） | `L0 F16`, `ngram-mod` | `80.8` / **`773.1`** | **`77.16`** / **`72.64`** | DRM `90.6%` |
+| **30B-A3B MoE** | `128K balanced`（`2K / 32K ctx`） | `L0 auto q8_0` + Elastic 借 `1,536` 槽（`5.21 GiB`）, `ngram-mod` | **`874.9` / `786.0`** | **`44.24` / `29.92`** | **2/2 NIAH PASS** / DRM `90.6%` |
+| **35B-A3B MoE**（29.84 GiB，IQ4_XS，内置 NextN） | `8K balanced`（`prose` / `code`） | `L0 F16`, **`ngram-mod,draft-mtp`** | `26.5` / `262.1` | **`50.49`** / **`102.51`**（`109/109`） | DRM `91.2%` |
+| **35B-A3B MoE**（内置 NextN） | `216K -ctk q4_0 -ctv q4_0 balanced`（`2K / 32K / 137K ctx`） | `L0 q4_0`, **`ngram-mod,draft-mtp`** | **`857.4` / `1,375.2` / `687.1`** | **`61.40` / `41.58` / `40.00`**（`137K` `20/20`） | **3/3 NIAH PASS** / DRM `91.8%` |
+| **80B-A3B Hybrid MoE**（45.2 GiB，Q4_K_M） | `8K balanced`（HS 温热态）/ `64K`（`34K ctx`） | `L0 F16`, `ngram-mod` | `113.3` / **`822.9`** | **`68.88`**（热态） / **`12.30`**（`34K`） | **`34K` NIAH PASS** / DRM `90.2–90.5%` |
+| **68 GiB MoE**（Q4_K_M，内置 NextN） | `48K balanced`（`prose` / `code` / `1K ctx`） | `L0 auto q8_0` + Elastic 借 `276` 槽 + **`ngram-mod,draft-mtp`**, `cold_cpu=1` | `2.2` / `7.1` / `9.1` | **`6.23`** / **`5.56`**（`34/34`） / **`4.52`** | **`1K` NIAH PASS** / DRM `92.3%` |
+| **68 GiB MoE**（内置 NextN） | **`128K balanced`**（`prose` / `1K ctx`） | **两阶段自动退让投机 → `L3 M3-2 (q3_ppr)`**（GPU KV 仅 `555.6 MiB`，保 `814` 槽） | `3.1` / **`38.7`**（较 48K `4.25×`） | **`3.51`** / `2.47` | **`1K` NIAH PASS** / DRM **`89.8%`** |
+| **235B-A22B MoE**（133 GiB，Q4_K_M） | `8K balanced`（`prose` / `code`） | `L0 F16`, `ngram-mod`, `cold_cpu=1` | `1.3` / `7.4` | **`1.77`** / **`1.63`**（`8/8`） | DRM `90.5%` |
+| **235B-A22B MoE**（133 GiB） | **`128K balanced`**（`1.4K ctx`） | **两阶段自动退让投机 → `L3 M3-2 (q3_ppr)`**（GPU KV 仅 `571.3 MiB`，保 `838` 槽） | **`18.65`** | `0.58`（短答） | **`1.4K` NIAH PASS** / DRM **`90.5%`** |
+| **30B-A3B Mamba-2 Hybrid**（16.9 GiB，IQ4_NL） | `32K balanced`（`prose` / `code` / `22.7K ctx`） | `L0 F16`（KV 仅 `192 MiB`）, `ngram-mod` | `62.6` / `310.1` / **`1,078.5`** | **`35.86`** / **`41.61`** / **`43.11`** | **`22.7K` NIAH PASS** / DRM `90.4%` |
 
-| 模型规模（Q4_K_M） | 引擎基线与入口 | 场景与配置 | 实测吞吐 | 关键指标与对比结论 |
-|---|---|---|---|---|
-| **30B-A3B MoE**（~18.6 GB） | `b12992`（`ppr-replay`） | `auto` 全常驻直通（`128p+64d`） | **`115.5 pf / 80.3 dc tok/s`** | 100% 原始 SHA-256 一致，与原生参考性能齐平 |
-| **30B-A3B MoE**（~18.6 GB） | `b12865`（`llama-server`） | `-c 32768` 多并发 `-np 4` / `-np 8` | **`85.04`** / **`103.80 agg tok/s`** | 6 波次长上下文总计 `74,774` prompt tokens 稳定无抖动，单路中途取消零误伤，退出后内存 100% 回收（`b12992` 亦复验 `-np 4` 取消隔离与退出回收通过） |
+### 4.3 Env-4：M2 + 16 GiB 统一内存（`macOS 15.8`，Metal `core-0diff`）
 
-### 4.3 Env-4：M2 + 16 GiB 统一内存（`macOS 15.8`，Metal UMA）
-
-| 模型规模（Q4_K_M） | 引擎基线与入口 | 场景与配置 | 实测吞吐 | 关键指标与对比结论 |
-|---|---|---|---|---|
-| **30B-A3B MoE**（18.56 GB > 16 GiB 物理内存） | `b12992`（`ppr-replay`） | `auto` 混合常驻+分页（`128p+64d`，`F_NOCACHE` + 零拷贝） | **`35.62 pf / 8.96 dc tok/s`** | `swapouts = 0`，100% SHA-256 一致 |
-| **30B-A3B MoE**（18.56 GB > 16 GiB 物理内存） | `b12865`（`ppr-replay`） | `4 GiB` 全 48 层分页 / `auto` 零拷贝对比（`128p+64d`） | **`29.48 pf / 6.92 dc`** · **`36.83 pf / 9.27 dc tok/s`** | 零拷贝相对同步写入提速 **`+14.0%..+20.0%`**，`h2d_submit` 降至 `0.1 ms`，`swapouts = 0`，`pageouts` 较缓冲读取降 17–80× |
-| **30B-A3B MoE**（18.56 GB > 16 GiB 物理内存） | `b12992`（`llama-server`） | `-c 4096 -np 4`（含单路中途取消） | 4 路总耗时 **`16.37 s`** | 单路取消完全隔离，服务退出 `rc=0` |
+| 模型规模 | 上下文与配置 | Auto 实际规划 | Prefill (`tok/s`) | Decode (`tok/s`) | NIAH / `pageouts` |
+|---|---|---|---:|---:|---|
+| **30B-A3B MoE**（17.3 GiB，超 16 GiB 内存） | `4K balanced` / `64K balanced`（`8.6K ctx`） | `64K` 自动 `auto q8_0` + Elastic 借 `768` 槽（`2.60 GiB`）+ 共享内存直拷 | `14.4 / 70.4`；`8.6K`: **`185.1`** | **`10.61` / `9.14`**；`8.6K`: `4.59` | `pageouts` 仅 `148–240` 页 |
+| **35B-A3B MoE**（**25.78 GiB Q2_K_XL，远超 16 GiB 内存**，内置 NextN） | `4K balanced`（`prose` / `code`） / `32K`（`4.3K ctx`） | `L0 F16`, **`ngram-mod,draft-mtp`** | `22.5` / `60.3` / **`91.2`** | **`12.87`** / **`22.56`**（`49/49`） / **`11.60`** | **`4.3K` NIAH PASS** / `pageouts` 仅 `46–114` 页 |
 
 ### 4.4 Env-5：Snapdragon 8s Gen 3 / Adreno 735 + 12 GiB RAM（`Android 16`，`arm64-v8a`）
 
-| 模型 / 场景 | 引擎基线与后端 | 实测效果 | 关键指标与对比结论 |
-|---|---|---|---|
-| **30B-A3B MoE**（~17.3 GiB） | `b12992`（纯 CPU `SlotPool` 分页） | 相对原生参考提速 **`6–7×`**（紧内存小槽最高 **`17–19×`**，`b12865`） | `VmSwap = 0`，100% 原始 SHA-256 一致；叠加线性预测器进一步提速最高 **`+24%`** |
-| **紧凑 MoE**（`Q4_0 + Q6_K`） | `b12992`（Adreno 735 Vulkan UMA + `UnifiedCsTarget`） | **`5.34 → 6.14 (+15.0%) → 6.52 tok/s (+22.1%)`** | 5/5 与原生 Vulkan 100% SHA-256 逐字节一致，**0 次统一内存 CS 驱逐反噬**，电池峰温 `30.5 °C` |
+模型：`30B-A3B MoE Q4_K_M`（17.3 GiB，远超 12 GiB 机身总内存），零手工参数 `--ppr-preset balanced`：
+
+| 后端与场景 | 输入长度 | Prefill (`tok/s`) | Decode (`tok/s`) | 投机接受 / 温控与稳定 |
+|---|---|---:|---:|---|
+| **ARM64 CPU**（`-ngl 0`，`4K balanced`） | `18` / `132 tok` | `1.31` / **`5.67`** | `0.62` / `0.60` | `1/1`，0 LMK |
+| **Adreno 735 Vulkan**（`vulkan:adreno_q4k`，`4K balanced`） | `22` (`2×8+6`) / `183` (`22×8+7`) | `2.09` / **`2.53`** | **`0.78`** / **`1.02`** | **`auto ngram-mod 12/12 (100%)`**（较无投机 `+70%`），`30.0–32.0 °C`，0 LMK |
+| **Adreno 735 Vulkan**（`vulkan:adreno_q4k`，`16K balanced`） | **`773 tok`**（`96×8+5`） | **`2.19`** | **`0.63`** | **NIAH 精确召回**，`37.0 °C`，0 LMK |
 
 ---
 
 ## 5. 已知平台与算子边界
 
-- **Metal 分页 `F8_E4M3`**：常驻模式已通过 100% SHA-256 验证；分页模式受上游 Metal 分页 `MUL_MAT_ID` 算子支持度限制，当前自动 fail-closed 拦截。
-- **部分移动端闭源 Vulkan 驱动**：个别旧版 Adreno 私有驱动执行 `Q4_K` 矩阵向量着色器可能返回 `VK_ERROR_UNKNOWN`；此类设备可通过同二进制传 `--ngl 0` 走纯 CPU 精确模式，或在 Vulkan 下选用 `Q4_0` / `Q6_K` / `Q8_0` / `NVFP4` / `F8_E4M3` / `MXFP4`。
-- **并行与覆盖限制**：多卡支持按层切分（`-sm layer`）；`-sm tensor`（`LLAMA_SPLIT_MODE_TENSOR`）、自定义 `-ot` tensor override 与 `--override-kv` 会显式 fail-closed 拒绝；`-sm row` 不在支持范围内。
+- **Metal 分页 `F8_E4M3`**：常驻模式已通过 100% SHA-256 验证；分页模式受上游 Metal 分页 `MUL_MAT_ID` 算子限制自动 fail-closed 拦截。
+- **Adreno 735 闭源 Vulkan 驱动**：
+  - 需保持默认 `safe_ubatch = 8` 与 `-fa auto` F16 FA 护栏（`n_tokens > 8` 会切入含 22 处 `unpack8` 的 `mul_mm_funcs.glsl` 及易编译失败的 `mul_mm.comp`）；
+  - 默认 `core-0diff` 下 `Q4_0` / `IQ4_NL` / `F16` / `F32` 可直跑 Vulkan；运行 `Q4_K` / `Q6_K` 请启用可选 `PPR_GGML_EXT=vulkan:adreno_q4k`（完整闭合 `NUM_COLS=1..8`）；`Q8_0` / `Q2_K` / `Q3_K` / `Q5_K` / `IQ4_XS` 在该驱动上存在 GLSL `unpack8` 静默数值损坏，启动时会显式告警，请改用 `-ngl 0` ARM64 CPU。
+- **并行与覆盖限制**：多卡支持按层切分（`-sm layer`）；`-sm tensor` / `-sm row`、自定义 `-ot` 与 `--override-kv` 会显式 fail-closed 拒绝。

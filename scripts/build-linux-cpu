@@ -15,6 +15,9 @@ if [[ -d $repository ]]; then
 fi
 # shellcheck source=llama-pin.env
 source "$project/scripts/llama-pin.env"
+# shellcheck source=ggml-ext.sh
+source "$project/scripts/ggml-ext.sh"
+ppr_resolve_ggml_ext "$project" "$mode" cpu
 trace_patch="$project/engine/router-trace.patch"
 source_dir="$build_root/$mode/source"
 binary_dir="$build_root/$mode/cmake"
@@ -34,6 +37,9 @@ if [[ ! -d $source_dir ]]; then
     test "$(git -C "$staging" write-tree)" = "$reference_tree"
     if [[ $mode == ondemand ]]; then
         git -C "$staging" apply --index "$project/engine/llama-cpu-ondemand.patch"
+        for ext_p in "${ggml_ext_patches[@]}"; do
+            git -C "$staging" apply --index "$ext_p"
+        done
     fi
     mv -- "$staging" "$source_dir"
     trap - EXIT
@@ -54,19 +60,19 @@ else
     trap 'rm -f -- "$staged_index" "$staged_index.lock"' EXIT
     GIT_INDEX_FILE="$staged_index" git -C "$source_dir" read-tree "$reference_tree"
     GIT_INDEX_FILE="$staged_index" git -C "$source_dir" apply --cached "$project/engine/llama-cpu-ondemand.patch"
+    for ext_p in "${ggml_ext_patches[@]}"; do
+        GIT_INDEX_FILE="$staged_index" git -C "$source_dir" apply --cached "$ext_p"
+    done
     if [[ $tree != "$(GIT_INDEX_FILE="$staged_index" git -C "$source_dir" write-tree)" ]]; then
         echo "Engine patch changed. Choose a new build root or remove the generated $source_dir checkout." >&2
         exit 1
     fi
-    if [[ "$(git -C "$source_dir" rev-parse "$reference_tree:ggml")" != "$(git -C "$source_dir" rev-parse "$tree:ggml")" ]]; then
-        echo "Forbidden ggml/ modification detected in engine tree (0 ggml/ diff invariant violated)." >&2
-        exit 1
-    fi
+    ppr_verify_ggml_ext_tree "$source_dir" "$reference_tree" "$tree"
 fi
 
 cli_server_flag=OFF
 extra_targets=()
-if [[ ${PPR_BUILD_CLI_SERVER:-0} == 1 ]]; then
+if [[ ${PPR_BUILD_CLI_SERVER:-1} == 1 ]]; then
     cli_server_flag=ON
     extra_targets=(llama-cli llama-server)
 fi
@@ -75,10 +81,11 @@ cmake -S "$project" -B "$binary_dir" -G Ninja \
     -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_COMPILER=/usr/bin/cc -DCMAKE_CXX_COMPILER=/usr/bin/c++ \
     -DPPR_LLAMA_SOURCE="$source_dir" -DPPR_ENGINE_COMMIT="$commit" -DPPR_ENGINE_TREE="$tree" \
     -DPPR_ADAPTER_PATCH_SHA256="$adapter_patch_sha256" -DPPR_ON_DEMAND="$ondemand" \
+    "${ggml_ext_cmake_flags[@]}" \
     -DBUILD_SHARED_LIBS=ON -DLLAMA_USE_SYSTEM_GGML=OFF -DGGML_CPU=ON -DGGML_NATIVE=ON \
     -DGGML_OPENMP=OFF -DGGML_BLAS=OFF -DGGML_BACKEND_DL=OFF -DGGML_CCACHE=OFF \
     -DGGML_CPU_REPACK=ON -DGGML_CUDA=OFF -DGGML_VULKAN=OFF \
     -DLLAMA_BUILD_COMMON="$cli_server_flag" -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_TESTS=OFF \
     -DLLAMA_BUILD_TOOLS="$cli_server_flag" -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER="$cli_server_flag" \
     -DLLAMA_BUILD_UI=OFF -DLLAMA_BUILD_MTMD=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_LLGUIDANCE=OFF
-cmake --build "$binary_dir" --target ppr-replay ppr-inspect ppr-train "${extra_targets[@]}" --parallel "$(nproc)"
+cmake --build "$binary_dir" --target llama ppr-inspect ppr-typec-probe "${extra_targets[@]}" --parallel "$(nproc)"
