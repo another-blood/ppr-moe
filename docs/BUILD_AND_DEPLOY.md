@@ -182,7 +182,7 @@ PPR_EXPERTS=1 PPR_AUTO_OPT=on PPR_PRESET=balanced \
   -ngl 99 -fit off -fa on \
   -c 32768 \
   -p "请简要介绍稀疏混合专家模型的推理特点：" \
-  -n 128 --no-display-prompt
+  -n 128 --no-display-prompt --single-turn
 ```
 
 ---

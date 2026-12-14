@@ -153,6 +153,10 @@ struct KvSpillArenaConfig {
     std::uint64_t max_batch_bytes = 16ULL << 20;           // 16 MiB cap per background pwritev batch (0 = unlimited)
     std::uint64_t max_device_inflight_bytes = 32ULL << 20; // 32 MiB shared in-flight cap per physical disk (0 = unlimited)
     bool share_device_budget = true;
+    // P1-02: Time-bounded recovery probe interval after write_fault_halted_ (default 2s; 0 = disable).
+    // Prevents permanent lockout if the very first spill fails with ENOSPC (0 committed pages on disk)
+    // while keeping worst-case retry rate strictly bounded to <= 1 probe per interval.
+    std::uint64_t fault_recovery_probe_ms = 2000;
 };
 
 // Resolves a filesystem path to its underlying physical block-device identifier (e.g. "nvme2n1", "nvme0n1",
@@ -350,6 +354,7 @@ private:
     bool write_fault_halted_ = false;
     std::uint32_t consecutive_write_failures_ = 0;
     std::chrono::steady_clock::time_point next_write_retry_at_{};
+    std::chrono::steady_clock::time_point next_fault_probe_at_{};
     std::atomic<std::uint32_t> active_reads_{0};
     std::atomic<bool> writer_waiting_for_read_{false};
 

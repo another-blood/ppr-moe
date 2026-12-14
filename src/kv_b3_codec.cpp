@@ -2311,7 +2311,7 @@ bool KvB3ColdPageStore::store_page(std::int32_t il,
         ls.v_pages[cold_slot].resize(ls.v_page_bytes);
         kv_b3_encode_rows(v_f32, page_tokens_, ls.n_embd_v_gqa, ls.v_spec, ls.v_pages[cold_slot].data());
     } else {
-        ls.v_pages[cold_slot].clear();
+        std::vector<std::uint8_t>().swap(ls.v_pages[cold_slot]);
     }
     ls.valid[cold_slot] = 1u;
     ls.in_ram[cold_slot] = 1u;
@@ -2394,7 +2394,7 @@ bool KvB3ColdPageStore::store_page_k(std::int32_t il,
     reap_committed_async_locked();
     ls.k_pages[cold_slot].resize(ls.k_page_bytes);
     kv_b3_encode_rows(k_f32, page_tokens_, ls.n_embd_k_gqa, ls.k_spec, ls.k_pages[cold_slot].data());
-    ls.v_pages[cold_slot].clear();
+    std::vector<std::uint8_t>().swap(ls.v_pages[cold_slot]);
     ls.valid[cold_slot] = 1u;
     ls.in_ram[cold_slot] = 1u;
     if (host_warm_pages_ > 0) {
@@ -2503,7 +2503,7 @@ bool KvB3ColdPageStore::store_page_v(std::int32_t il,
         ls.v_pages[cold_slot].resize(ls.v_page_bytes);
         kv_b3_encode_rows(v_f32, page_tokens_, ls.n_embd_v_gqa, ls.v_spec, ls.v_pages[cold_slot].data());
     } else {
-        ls.v_pages[cold_slot].clear();
+        std::vector<std::uint8_t>().swap(ls.v_pages[cold_slot]);
     }
     if (host_warm_pages_ > 0) {
         std::lock_guard<std::mutex> wlock(ls.warm_mu);
@@ -2941,8 +2941,8 @@ bool KvB3ColdPageStore::load_page_blob(std::int32_t il,
     reap_committed_async_locked();
     if (!parse_slot_blob_impl(ls, k_bits_, v_bits_, page_tokens_, cold_slot, blob, blob_size)) {
         ls.valid[cold_slot] = 0u;
-        ls.k_pages[cold_slot].clear();
-        ls.v_pages[cold_slot].clear();
+        std::vector<std::uint8_t>().swap(ls.k_pages[cold_slot]);
+        std::vector<std::uint8_t>().swap(ls.v_pages[cold_slot]);
         return false;
     }
     ls.valid[cold_slot] = 1u;
@@ -2991,6 +2991,18 @@ std::uint64_t KvB3ColdPageStore::resident_ram_bytes() const noexcept {
     return resident_ram_bytes_;
 }
 
+std::uint64_t KvB3ColdPageStore::resident_capacity_bytes() const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::uint64_t cap = 0ULL;
+    for (const auto & kv : layers_) {
+        const auto & ls = *kv.second;
+        for (std::uint32_t s = 0; s < total_pages_; ++s) {
+            cap += ls.k_pages[s].capacity() + ls.v_pages[s].capacity();
+        }
+    }
+    return cap;
+}
+
 void KvB3ColdPageStore::clear_slot_all_layers(std::uint32_t cold_slot) {
     if (cold_slot >= total_pages_) {
         return;
@@ -3010,8 +3022,10 @@ void KvB3ColdPageStore::clear_slot_all_layers(std::uint32_t cold_slot) {
         ls.valid[cold_slot] = 0u;
         ls.disk_committed_once[cold_slot] = 0u;
         ls.slot_gen[cold_slot] += 1ULL;
-        ls.k_pages[cold_slot].clear();
-        ls.v_pages[cold_slot].clear();
+        // P2-01: Release underlying heap capacity (not just .clear()) so freed slots cannot retain
+        // unbounded memory past ram_cap_bytes_ across long-running clear/reallocate cycles.
+        std::vector<std::uint8_t>().swap(ls.k_pages[cold_slot]);
+        std::vector<std::uint8_t>().swap(ls.v_pages[cold_slot]);
         if (host_warm_pages_ > 0) {
             std::lock_guard<std::mutex> wlock(ls.warm_mu);
             ls.warm_lru.invalidate_cold_slot(cold_slot);
@@ -3030,8 +3044,8 @@ void KvB3ColdPageStore::clear() {
             }
             ls.disk_committed_once[s] = 0u;
             ls.slot_gen[s] += 1ULL;
-            ls.k_pages[s].clear();
-            ls.v_pages[s].clear();
+            std::vector<std::uint8_t>().swap(ls.k_pages[s]);
+            std::vector<std::uint8_t>().swap(ls.v_pages[s]);
         }
         std::fill(ls.valid.begin(), ls.valid.end(), 0u);
         std::fill(ls.in_ram.begin(), ls.in_ram.end(), 0u);

@@ -979,6 +979,42 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
         return out;
     };
 
+    // P1-01: Unified geometry compatibility helper across ALL cold KV dtypes:
+    //   - q4_0 / q3_ppr / q2_ppr: K > 0, K % 32 == 0, and (V == 0 || V % 32 == 0)
+    //   - q3_k:                   K > 0, K % 256 == 0, and (V == 0 || V % 256 == 0)
+    // Empty `geoms` (synthetic tests without per-layer geometry) returns true for compatibility.
+    auto cold_dtype_geoms_supported = [](KvB3ColdDtype cold,
+                                         const std::vector<KvLayerGeometry> & geoms,
+                                         std::string * err_out = nullptr) -> bool {
+        const std::uint32_t align = (cold == KvB3ColdDtype::q3_k) ? 256u : 32u;
+        for (std::size_t gi = 0; gi < geoms.size(); ++gi) {
+            const auto & g = geoms[gi];
+            if (g.n_embd_k_gqa == 0u && g.n_embd_v_gqa == 0u) {
+                continue;
+            }
+            const bool ok = (cold == KvB3ColdDtype::q3_k)
+                ? (g.n_embd_k_gqa > 0u && (g.n_embd_k_gqa % 256u) == 0u &&
+                   (g.n_embd_v_gqa == 0u || (g.n_embd_v_gqa % 256u) == 0u))
+                : kv_b3_layer_geometry_supported(g.n_embd_k_gqa, g.n_embd_v_gqa);
+            if (!ok) {
+                if (err_out) {
+                    *err_out = std::string("Cold KV dtype (") + kv_b3_cold_dtype_name(cold) +
+                               ") incompatible with layer " + std::to_string(gi) +
+                               " geometry (n_embd_k_gqa=" + std::to_string(g.n_embd_k_gqa) +
+                               ", n_embd_v_gqa=" + std::to_string(g.n_embd_v_gqa) +
+                               "; requires K > 0 and K/V divisible by " + std::to_string(align) + ")";
+                }
+                return false;
+            }
+        }
+        return true;
+    };
+
+    std::string single_q4_geom_err;
+    const bool q4_0_eligible = cold_dtype_geoms_supported(KvB3ColdDtype::q4_0, in.layer_kv_geoms, &single_q4_geom_err);
+    const bool q3_k_eligible_eff =
+        in.q3_k_eligible && cold_dtype_geoms_supported(KvB3ColdDtype::q3_k, in.layer_kv_geoms);
+
     struct ColdCandidatePlan {
         bool feasible = true;
         bool failed_geometry = false;            // A1: Layer K/V width incompatible with q3_ppr/q2_ppr (not 32-aligned)
@@ -1460,6 +1496,8 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
             std::uint64_t est_m3_2_gpu = 0;
             std::uint64_t cold_q3 = 0;
             std::uint64_t cold_q2 = 0;
+            bool q4_0_eligible = true;
+            bool q3_k_eligible = false;
             KvB3ColdDtype chosen_cold = KvB3ColdDtype::off;
             KvAutoTier chosen_tier = KvAutoTier::l0_tier_a;
             std::string why;
@@ -1476,7 +1514,9 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
         bool all_fit_q8_tight = true;
         bool all_fit_q8_hard = true;
         bool any_dev_paged = false;
+        bool all_q4_eligible = true;
         bool all_q3k_eligible = true;
+        std::string multi_q4_geom_err;
         std::uint32_t total_gpu_kv_layers = 0;
 
         for (std::size_t d = 0; d < in.per_gpu.size(); ++d) {
@@ -1542,7 +1582,17 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
             if (ev.q8_0_kv > ev.kv_comfort)        all_fit_q8_comfort = false;
             if (ev.q8_0_kv > ev.kv_tight)          all_fit_q8_tight = false;
             if (ev.q8_0_kv > ev.kv_hard)           all_fit_q8_hard = false;
-            if (dev.full_kv_bytes > 0 && !dev.q3_k_eligible) all_q3k_eligible = false;
+            std::string dev_q4_err;
+            ev.q4_0_eligible = cold_dtype_geoms_supported(KvB3ColdDtype::q4_0, dev.layer_kv_geoms, &dev_q4_err);
+            ev.q3_k_eligible =
+                dev.q3_k_eligible && cold_dtype_geoms_supported(KvB3ColdDtype::q3_k, dev.layer_kv_geoms);
+            if (dev.full_kv_bytes > 0 && !ev.q4_0_eligible) {
+                all_q4_eligible = false;
+                if (multi_q4_geom_err.empty()) {
+                    multi_q4_geom_err = dev_q4_err;
+                }
+            }
+            if (dev.full_kv_bytes > 0 && !ev.q3_k_eligible) all_q3k_eligible = false;
         }
 
         res.vram_avail_bytes = (min_v_avail == std::numeric_limits<std::uint64_t>::max()) ? 0ULL : min_v_avail;
@@ -1621,6 +1671,12 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                     "explicit_cold_dtype_ineligible");
             }
             const KvB3ColdDtype req = *in.explicit_cold_dtype;
+            if (req == KvB3ColdDtype::q4_0 && !all_q4_eligible) {
+                return make_fail_result(
+                    "multi_gpu_explicit_cold_incompatible_geometry",
+                    multi_q4_geom_err,
+                    "explicit_cold_q4_0_ineligible");
+            }
             if (req == KvB3ColdDtype::q3_k && !all_q3k_eligible) {
                 return make_fail_result(
                     "auto_explicit_cold_q3_k_ineligible",
@@ -1781,10 +1837,10 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
 
         // Per-GPU independent optimal cold tier selection (Regime A vs Regime B)
         for (auto & ev : evals) {
-            if (ev.dev->full_kv_bytes == 0 || ev.est_q4_gpu <= ev.kv_tight) {
+            if (ev.dev->full_kv_bytes == 0 || (ev.q4_0_eligible && ev.est_q4_gpu <= ev.kv_tight)) {
                 ev.chosen_cold = KvB3ColdDtype::q4_0;
                 ev.why = "gpu_l2_m3_1_q4_zero_splits";
-            } else if (ev.dev->q3_k_eligible && ev.est_q3k_gpu <= ev.kv_tight) {
+            } else if (ev.q3_k_eligible && ev.est_q3k_gpu <= ev.kv_tight) {
                 ev.chosen_cold = KvB3ColdDtype::q3_k;
                 ev.why = "gpu_l2_m3_1_q3k_zero_splits";
             } else if (ev.est_m3_2_gpu <= ev.kv_hard) {
@@ -1806,6 +1862,9 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                 if (cold_rank(ev.chosen_cold) > cold_rank(bottleneck)) {
                     bottleneck = ev.chosen_cold;
                 }
+            }
+            if (bottleneck == KvB3ColdDtype::q4_0 && !all_q4_eligible) {
+                bottleneck = KvB3ColdDtype::q3_ppr;
             }
             if (bottleneck == KvB3ColdDtype::q3_k && !all_q3k_eligible) {
                 bottleneck = KvB3ColdDtype::q3_ppr;
@@ -1944,10 +2003,16 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
         }
         const KvB3ColdDtype req = *in.explicit_cold_dtype;
         if (req == KvB3ColdDtype::q4_0) {
+            if (!q4_0_eligible) {
+                return make_fail_result(
+                    "auto_explicit_cold_incompatible_geometry",
+                    single_q4_geom_err,
+                    can_auto_q8_0 ? "skipped_explicit_cold" : q8_0_block_reason);
+            }
             return apply_b2_tier(KvAutoTier::l2_m3_1_q4, req, est_m3_1_gpu, 0ULL, "auto_explicit_cold_q4_0");
         }
         if (req == KvB3ColdDtype::q3_k) {
-            if (!in.q3_k_eligible) {
+            if (!q3_k_eligible_eff) {
                 return make_fail_result(
                     "auto_explicit_cold_q3_k_ineligible",
                     "explicit --kv-b3-cold-dtype=q3_k requires n_embd_k_gqa and n_embd_v_gqa divisible by 256 (QK_K)",
@@ -2059,10 +2124,10 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
         if (b2_can_run) {
             bool cpu_m3_2_geom_failed = false;
             std::string cpu_m3_2_geom_error;
-            if (est_m3_1_gpu <= cpu_tight) {
+            if (q4_0_eligible && est_m3_1_gpu <= cpu_tight) {
                 return apply_b2_tier(KvAutoTier::l2_m3_1_q4, KvB3ColdDtype::q4_0, 0ULL, est_m3_1_gpu, "cpu_tight_ram_l2_m3_1_q4");
             }
-            if (in.q3_k_eligible && est_m3_q3k_gpu <= cpu_tight) {
+            if (q3_k_eligible_eff && est_m3_q3k_gpu <= cpu_tight) {
                 return apply_b2_tier(KvAutoTier::l2_m3_1_q3k, KvB3ColdDtype::q3_k, 0ULL, est_m3_q3k_gpu, "cpu_tight_ram_l2_m3_1_q3k");
             }
             if (est_m3_2_gpu <= cpu_tight) {
@@ -2200,11 +2265,11 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                 "UMA KV auto planner fail-closed: KV exceeds safe unified RAM and B2/M3 is ineligible (try -fa on, -np 1, or -ctk q8_0)",
                 can_auto_q8_0 ? "q8_0_exceeds_uma_tight" : q8_0_block_reason);
         }
-        if (est_m3_1_gpu <= uma_tight) {
+        if (q4_0_eligible && est_m3_1_gpu <= uma_tight) {
             return apply_b2_tier(KvAutoTier::l2_m3_1_q4, KvB3ColdDtype::q4_0, est_m3_1_gpu, 0ULL,
                                  "uma_sweetspot_l2_m3_1_q4_zero_splits");
         }
-        if (in.q3_k_eligible && est_m3_q3k_gpu <= uma_tight) {
+        if (q3_k_eligible_eff && est_m3_q3k_gpu <= uma_tight) {
             return apply_b2_tier(KvAutoTier::l2_m3_1_q3k, KvB3ColdDtype::q3_k, est_m3_q3k_gpu, 0ULL,
                                  "uma_sweetspot_l2_m3_1_q3k_zero_splits");
         }
@@ -2252,17 +2317,27 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                                      sp2.disk_spill_bytes, sp2.disk_arena_req_bytes,
                                      sp2.cold_ram_cap_bytes, sp2.staging_bytes);
             }
-            const char * fail_reason = sp2.failed_geometry
-                ? "uma_cold_kv_incompatible_geometry"
-                : (sp2.failed_ram_workspace
-                       ? "uma_insufficient_unified_ram"
-                       : "uma_disk_spill_insufficient_disk_budget");
-            return make_fail_result(
-                fail_reason,
-                sp2.error,
-                can_auto_q8_0 ? "routed_to_paged_tiered" : q8_0_block_reason);
+            if (sp2.failed_geometry) {
+                uma_m3_2_geom_failed = true;
+                uma_m3_2_geom_error = sp2.error;
+            } else {
+                return make_fail_result(
+                    sp2.failed_ram_workspace
+                        ? "uma_insufficient_unified_ram"
+                        : "uma_disk_spill_insufficient_disk_budget",
+                    sp2.error,
+                    can_auto_q8_0 ? "routed_to_paged_tiered" : q8_0_block_reason);
+            }
         }
         if (uma_m3_2_geom_failed) {
+            if (can_auto_q8_0 && q8_0_kv_bytes <= uma_tight) {
+                return make_exact_result(true, q8_0_kv_bytes, 0ULL,
+                                         "uma_m3_geom_fallback_auto_q8_0_tight", "auto_q8_0_m3_geom_fallback");
+            }
+            if (in.full_kv_bytes <= uma_tight) {
+                return make_exact_result(false, in.full_kv_bytes, 0ULL, "uma_m3_geom_fallback_tight_l0",
+                                         can_auto_q8_0 ? "q8_0_exceeds_tight_cap" : q8_0_block_reason);
+            }
             return make_fail_result(
                 "uma_cold_kv_incompatible_geometry",
                 uma_m3_2_geom_error,
@@ -2342,11 +2417,11 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
     }
 
     // L2: M3-1 GPU Q4_0 / Q3_K + Q8_0 summaries (preferred compressed tiers: pure GPU zero splits)
-    if (est_m3_1_gpu <= kv_tight) {
+    if (q4_0_eligible && est_m3_1_gpu <= kv_tight) {
         return apply_b2_tier(KvAutoTier::l2_m3_1_q4, KvB3ColdDtype::q4_0, est_m3_1_gpu, 0ULL,
                              "dgpu_l2_m3_1_q4_zero_splits");
     }
-    if (in.q3_k_eligible && est_m3_q3k_gpu <= kv_tight) {
+    if (q3_k_eligible_eff && est_m3_q3k_gpu <= kv_tight) {
         return apply_b2_tier(KvAutoTier::l2_m3_1_q3k, KvB3ColdDtype::q3_k, est_m3_q3k_gpu, 0ULL,
                              "dgpu_l2_m3_1_q3k_zero_splits");
     }

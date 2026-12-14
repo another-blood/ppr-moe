@@ -1349,12 +1349,30 @@ std::uint64_t KvSpillArena::submit(KvSegmentedRecord && record) {
 
     // 3. Enforce max_staged_bytes budget (staged + in_flight) by dropping oldest staged ephemeral_cache.
     // NEVER drop pinned_live or in_flight entries!
-    // A3: When background writer is halted due to a persistent write fault (e.g. ENOSPC / repeated EIO),
+    // A3 / P1-02: When background writer is halted due to a persistent write fault (e.g. ENOSPC / repeated EIO),
     // reject new pinned_live submissions cleanly so callers keep old RAM pages readable and fail closed
     // on new admissions instead of accumulating unbounded staged buffers.
+    // Once staged_queue_ is empty and the cooldown window (fault_recovery_probe_ms) has elapsed, allow ONE
+    // time-bounded recovery probe so first-spill ENOSPC (0 committed pages on disk) can recover automatically
+    // after disk space is freed without reintroducing high-frequency retries.
     if (is_pinned && write_fault_halted_) {
-        ++stats_.entries_dropped_pressure;
-        return 0;
+        const auto now_tp = std::chrono::steady_clock::now();
+        const bool probe_due = (cfg_.fault_recovery_probe_ms > 0) &&
+                               staged_queue_.empty() &&
+                               !writer_busy_ &&
+                               (next_fault_probe_at_ != std::chrono::steady_clock::time_point{}) &&
+                               (now_tp >= next_fault_probe_at_);
+        if (probe_due) {
+            write_fault_halted_ = false;
+            stats_.write_fault_halted = false;
+            pinned_disk_full_ = false;
+            consecutive_write_failures_ = 0;
+            next_write_retry_at_ = {};
+            next_fault_probe_at_ = now_tp + std::chrono::milliseconds(cfg_.fault_recovery_probe_ms);
+        } else {
+            ++stats_.entries_dropped_pressure;
+            return 0;
+        }
     }
     if (!is_pinned) {
         while (!staged_queue_.empty() &&
@@ -1711,6 +1729,7 @@ bool KvSpillArena::unpin_and_erase(std::uint64_t entry_id) {
         pinned_disk_full_ = false;
         consecutive_write_failures_ = 0;
         next_write_retry_at_ = {};
+        next_fault_probe_at_ = {};
     }
     if (!pinned_disk_full_ && !write_fault_halted_ && !staged_queue_.empty()) {
         cv_.notify_one();
@@ -1735,6 +1754,7 @@ void KvSpillArena::flush_sync() {
         pinned_disk_full_ = false;
         consecutive_write_failures_ = 0;
         next_write_retry_at_ = {};
+        next_fault_probe_at_ = {};
         return;
     }
     flush_requested_ = true;
@@ -2072,6 +2092,7 @@ void KvSpillArena::writer_loop() {
                 write_fault_halted_ = false;
                 pinned_disk_full_ = false;
                 next_write_retry_at_ = {};
+                next_fault_probe_at_ = {};
                 stats_.last_write_errno = 0;
                 stats_.write_fault_halted = false;
             } else {
@@ -2090,6 +2111,9 @@ void KvSpillArena::writer_loop() {
                         pinned_disk_full_ = true;
                     }
                     next_write_retry_at_ = {};
+                    next_fault_probe_at_ = (cfg_.fault_recovery_probe_ms > 0)
+                        ? (std::chrono::steady_clock::now() + std::chrono::milliseconds(cfg_.fault_recovery_probe_ms))
+                        : std::chrono::steady_clock::time_point{};
                 } else {
                     const std::uint64_t delay_ms = (consecutive_write_failures_ == 1u) ? 10ULL : 40ULL;
                     next_write_retry_at_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms);

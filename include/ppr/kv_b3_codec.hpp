@@ -257,9 +257,10 @@ public:
     bool has_decode_error() const noexcept { return decode_io_errors_.load(std::memory_order_acquire) != 0u; }
     std::uint64_t decode_error_count() const noexcept { return decode_io_errors_.load(std::memory_order_acquire); }
 
-    // P2-5 / P1-6 introspection for bounded-RAM & FIFO tests.
+    // P2-5 / P1-6 / P2-01 introspection for bounded-RAM, capacity release & FIFO tests.
     std::size_t resident_fifo_size() const noexcept;
     std::uint64_t resident_ram_bytes() const noexcept;
+    std::uint64_t resident_capacity_bytes() const noexcept;
 
     KvB3CodecStats stats() const noexcept;
 
