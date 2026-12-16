@@ -3,10 +3,12 @@
 #include "sha256_port.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <limits>
@@ -22,6 +24,8 @@
 #endif
 
 #if defined(__linux__)
+#include <linux/fs.h>
+#include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #endif
@@ -35,7 +39,66 @@ constexpr std::size_t kHeaderSize = 128;
 constexpr std::size_t kCkptSubHdrSize = 48;
 constexpr std::size_t kMaxArenaPwritevBytes = 1ULL << 30; // 1 GiB contiguous cap (below Linux 2 GiB MAX_RW_COUNT)
 constexpr std::size_t kAtomicFileChunkBytes = 16ULL << 20; // 16 MiB chunks for atomic slot save
+constexpr std::size_t kDirectIoChunkBytes   = 16ULL << 20; // 16 MiB aligned bounce cap for O_DIRECT
 constexpr std::size_t kMaxIovBatch = 512;
+
+std::size_t align_up_sz(std::size_t v, std::size_t align) noexcept {
+    if (align <= 1) {
+        return v;
+    }
+    const std::size_t rem = v % align;
+    return rem == 0 ? v : (v + (align - rem));
+}
+
+struct AlignedDirectBuf {
+    std::uint8_t * ptr = nullptr;
+    std::size_t    cap = 0;
+    std::size_t    align = 4096;
+
+    AlignedDirectBuf() = default;
+    AlignedDirectBuf(const AlignedDirectBuf &) = delete;
+    AlignedDirectBuf & operator=(const AlignedDirectBuf &) = delete;
+    ~AlignedDirectBuf() { release(); }
+
+    void release() noexcept {
+        if (ptr) {
+#ifdef _WIN32
+            _aligned_free(ptr);
+#else
+            std::free(ptr);
+#endif
+            ptr = nullptr;
+            cap = 0;
+        }
+    }
+
+    bool ensure(std::size_t bytes, std::size_t req_align) noexcept {
+        if (bytes == 0) {
+            return true;
+        }
+        const std::size_t eff_align = std::max<std::size_t>(4096, req_align);
+        const std::size_t aligned_bytes = align_up_sz(bytes, eff_align);
+        if (ptr && cap >= aligned_bytes && align >= eff_align) {
+            return true;
+        }
+        void * new_p = nullptr;
+#ifdef _WIN32
+        new_p = _aligned_malloc(aligned_bytes, eff_align);
+        if (!new_p) {
+            return false;
+        }
+#else
+        if (::posix_memalign(&new_p, eff_align, aligned_bytes) != 0 || !new_p) {
+            return false;
+        }
+#endif
+        release();
+        ptr = static_cast<std::uint8_t *>(new_p);
+        cap = aligned_bytes;
+        align = eff_align;
+        return true;
+    }
+};
 
 // Fixed 4 KiB zero buffer used only for zero-copy slot-boundary padding between adjacent records.
 alignas(64) constexpr std::uint8_t kZeroPadBuf[4096] = {};
@@ -63,6 +126,21 @@ void drop_file_page_cache(int fd, std::uint64_t offset, std::uint64_t len) noexc
 void configure_fd_nocache(int fd) noexcept {
 #if defined(__APPLE__) && defined(F_NOCACHE)
     (void) ::fcntl(fd, F_NOCACHE, 1);
+#else
+    (void) fd;
+#endif
+}
+
+void configure_fd_nocow(int fd) noexcept {
+#if defined(__linux__) && defined(FS_IOC_GETFLAGS) && defined(FS_IOC_SETFLAGS) && defined(FS_NOCOW_FL)
+    if (fd < 0) {
+        return;
+    }
+    long flags = 0;
+    if (::ioctl(fd, FS_IOC_GETFLAGS, &flags) == 0) {
+        flags |= static_cast<long>(FS_NOCOW_FL);
+        (void) ::ioctl(fd, FS_IOC_SETFLAGS, &flags);
+    }
 #else
     (void) fd;
 #endif
@@ -138,19 +216,23 @@ private:
     std::unordered_map<std::string, std::shared_ptr<DeviceSlot>> slots_;
 };
 
-bool preallocate_zero_write(int fd, std::uint64_t bytes) noexcept {
+bool preallocate_zero_write(int fd, std::uint64_t bytes, bool set_logical_size = false) noexcept {
     if (fd < 0 || bytes == 0) {
         return false;
     }
 #if defined(__linux__)
     // Reserve contiguous unwritten extents without writing zeros to storage.
-    if (::fallocate(fd, FALLOC_FL_KEEP_SIZE, 0, static_cast<off_t>(bytes)) == 0) {
+    // For O_DIRECT arenas, omit FALLOC_FL_KEEP_SIZE so logical file size matches exact_arena_bytes
+    // and 4K-aligned tail preads never hit short EOF.
+    const int mode = set_logical_size ? 0 : FALLOC_FL_KEEP_SIZE;
+    if (::fallocate(fd, mode, 0, static_cast<off_t>(bytes)) == 0) {
         return true;
     }
     // Fallback for filesystems without fallocate support (e.g. tmpfs/older FS):
     // set sparse logical size; write-time ENOSPC is handled explicitly fail-closed.
     return ::ftruncate(fd, static_cast<off_t>(bytes)) == 0;
 #elif defined(__APPLE__)
+    (void) set_logical_size;
     fstore_t store{};
     store.fst_flags = F_ALLOCATECONTIG;
     store.fst_posmode = F_PEOFPOSMODE;
@@ -162,8 +244,35 @@ bool preallocate_zero_write(int fd, std::uint64_t bytes) noexcept {
     }
     return ::ftruncate(fd, static_cast<off_t>(bytes)) == 0;
 #else
+    (void) set_logical_size;
     return ::ftruncate(fd, static_cast<off_t>(bytes)) == 0;
 #endif
+}
+
+bool probe_fd_direct_io(int fd, std::size_t align) noexcept {
+    if (fd < 0 || align < 4096) {
+        return false;
+    }
+    AlignedDirectBuf buf;
+    if (!buf.ensure(align, align)) {
+        return false;
+    }
+    std::memset(buf.ptr, 0, align);
+    struct iovec iv{};
+    iv.iov_base = buf.ptr;
+    iv.iov_len = align;
+    ssize_t w = -1;
+    do {
+        w = ::pwritev(fd, &iv, 1, 0);
+    } while (w < 0 && errno == EINTR);
+    if (w != static_cast<ssize_t>(align)) {
+        return false;
+    }
+    ssize_t r = -1;
+    do {
+        r = ::pread(fd, buf.ptr, align, 0);
+    } while (r < 0 && errno == EINTR);
+    return r == static_cast<ssize_t>(align);
 }
 
 void put_u64_le(std::uint8_t * dst, std::uint64_t v) noexcept {
@@ -330,6 +439,107 @@ bool pwritev_all_contiguous(int fd,
             if (span_off >= spans[idx].size) {
                 ++idx;
                 span_off = 0;
+            }
+        }
+    }
+    return true;
+}
+
+bool pwritev_all_direct(int fd,
+                        std::uint64_t offset,
+                        const std::vector<WriteSpan> & spans,
+                        std::size_t align,
+                        AlignedDirectBuf & bounce,
+                        std::size_t & syscalls_out,
+                        std::uint64_t & bytes_written_out,
+                        int * err_out = nullptr) noexcept {
+    if (align < 4096 || (offset % align) != 0) {
+        if (err_out) *err_out = EINVAL;
+        return false;
+    }
+    const std::size_t max_chunk = align_up_sz(kDirectIoChunkBytes, align);
+    std::size_t idx = 0;
+    std::size_t span_off = 0;
+    std::uint64_t file_off = offset;
+
+    while (idx < spans.size()) {
+        std::size_t chunk_bytes = 0;
+        {
+            std::size_t ci = idx;
+            std::size_t co = span_off;
+            while (ci < spans.size() && chunk_bytes < max_chunk) {
+                const std::size_t rem = (spans[ci].size > co) ? (spans[ci].size - co) : 0;
+                if (rem == 0) {
+                    ++ci;
+                    co = 0;
+                    continue;
+                }
+                const std::size_t take = std::min(rem, max_chunk - chunk_bytes);
+                chunk_bytes += take;
+                co += take;
+                if (co >= spans[ci].size) {
+                    ++ci;
+                    co = 0;
+                }
+            }
+        }
+        if (chunk_bytes == 0) {
+            break;
+        }
+        const std::size_t aligned_len = align_up_sz(chunk_bytes, align);
+        if (!bounce.ensure(aligned_len, align)) {
+            if (err_out) *err_out = ENOMEM;
+            return false;
+        }
+
+        std::size_t dst_off = 0;
+        while (dst_off < chunk_bytes && idx < spans.size()) {
+            const std::size_t rem = (spans[idx].size > span_off) ? (spans[idx].size - span_off) : 0;
+            if (rem == 0) {
+                ++idx;
+                span_off = 0;
+                continue;
+            }
+            const std::size_t take = std::min(rem, chunk_bytes - dst_off);
+            std::memcpy(bounce.ptr + dst_off,
+                        static_cast<const std::uint8_t *>(spans[idx].data) + span_off,
+                        take);
+            dst_off += take;
+            span_off += take;
+            if (span_off >= spans[idx].size) {
+                ++idx;
+                span_off = 0;
+            }
+        }
+        if (aligned_len > chunk_bytes) {
+            std::memset(bounce.ptr + chunk_bytes, 0, aligned_len - chunk_bytes);
+        }
+
+        std::size_t written = 0;
+        while (written < aligned_len) {
+            struct iovec iv{};
+            iv.iov_base = bounce.ptr + written;
+            iv.iov_len = aligned_len - written;
+            const ssize_t rc = ::pwritev(fd, &iv, 1, static_cast<off_t>(file_off));
+            if (rc < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                if (err_out) *err_out = errno;
+                return false;
+            }
+            if (rc == 0) {
+                if (err_out) *err_out = EIO;
+                return false;
+            }
+            ++syscalls_out;
+            const std::size_t step = static_cast<std::size_t>(rc);
+            written += step;
+            file_off += step;
+            bytes_written_out += step;
+            if (written < aligned_len && (step % align) != 0) {
+                if (err_out) *err_out = EIO;
+                return false;
             }
         }
     }
@@ -929,6 +1139,21 @@ std::string resolve_physical_disk_id(const std::string & path) {
 #endif
 }
 
+bool parse_kv_spill_direct_io_env(bool default_val) noexcept {
+    if (const char * env_dio = std::getenv("PPR_KV_SPILL_DIRECT_IO")) {
+        std::string v(env_dio);
+        std::transform(v.begin(), v.end(), v.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (v == "1" || v == "on" || v == "true" || v == "auto") {
+            return true;
+        }
+        if (v == "0" || v == "off" || v == "false") {
+            return false;
+        }
+    }
+    return default_val;
+}
+
 std::optional<KvSpillArenaConfig> build_kv_spill_arena_config(const ResolvedRuntimeConfig & rt,
                                                               std::string model_fingerprint,
                                                               std::uint64_t budget_override_bytes) {
@@ -956,6 +1181,7 @@ std::optional<KvSpillArenaConfig> build_kv_spill_arena_config(const ResolvedRunt
     cfg.coalesce_bytes = std::min(req_coalesce, max_coalesce);
     cfg.min_tokens = rt.kv_disk_min_tokens;
     cfg.flush_on_exit = rt.kv_disk_flush_on_exit;
+    cfg.direct_io = parse_kv_spill_direct_io_env(false);
     return cfg;
 }
 
@@ -1069,19 +1295,41 @@ KvSpillArena::KvSpillArena(KvSpillArenaConfig cfg) : cfg_(std::move(cfg)) {
     arena_path_ = (std::filesystem::path(cfg_.disk_dir) /
                    ("ppr_kv_spill." + std::to_string(::getpid()) + "." + std::to_string(seq) + ".arena")).string();
 
-    fd_ = ::open(arena_path_.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    if (fd_ < 0) {
-        throw std::runtime_error("KvSpillArena: failed to create arena file '" + arena_path_ +
-                                 "': " + std::strerror(errno));
+    direct_io_align_bytes_ = 4096;
+    direct_io_active_ = false;
+#if defined(__linux__) && defined(O_DIRECT)
+    if (cfg_.direct_io) {
+        fd_ = ::open(arena_path_.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_DIRECT, 0600);
+        if (fd_ >= 0) {
+            configure_fd_nocow(fd_);
+            if (probe_fd_direct_io(fd_, direct_io_align_bytes_) &&
+                ::ftruncate(fd_, 0) == 0 &&
+                preallocate_zero_write(fd_, exact_arena_bytes, /*set_logical_size=*/true)) {
+                direct_io_active_ = true;
+            } else {
+                ::close(fd_);
+                fd_ = -1;
+                (void) ::unlink(arena_path_.c_str());
+            }
+        }
     }
-    configure_fd_nocache(fd_);
-    if (!preallocate_zero_write(fd_, exact_arena_bytes)) {
-        const int err = errno;
-        ::close(fd_);
-        fd_ = -1;
-        ::unlink(arena_path_.c_str());
-        throw std::runtime_error("KvSpillArena: failed to preallocate arena file (" +
-                                 std::to_string(exact_arena_bytes) + " B): " + std::strerror(err));
+#endif
+    if (fd_ < 0) {
+        fd_ = ::open(arena_path_.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (fd_ < 0) {
+            throw std::runtime_error("KvSpillArena: failed to create arena file '" + arena_path_ +
+                                     "': " + std::strerror(errno));
+        }
+        configure_fd_nocow(fd_);
+        configure_fd_nocache(fd_);
+        if (!preallocate_zero_write(fd_, exact_arena_bytes, /*set_logical_size=*/false)) {
+            const int err = errno;
+            ::close(fd_);
+            fd_ = -1;
+            ::unlink(arena_path_.c_str());
+            throw std::runtime_error("KvSpillArena: failed to preallocate arena file (" +
+                                     std::to_string(exact_arena_bytes) + " B): " + std::strerror(err));
+        }
     }
 
     allocator_ = std::make_unique<ArenaExtentAllocator>(total_slots, cfg_.slot_size_bytes);
@@ -1095,6 +1343,8 @@ KvSpillArena::KvSpillArena(KvSpillArenaConfig cfg) : cfg_(std::move(cfg)) {
     }
     enabled_ = true;
     stats_.enabled = true;
+    stats_.direct_io_active = direct_io_active_;
+    stats_.direct_io_align_bytes = direct_io_align_bytes_;
     stats_.physical_device_id = physical_device_id_;
     stats_.same_disk_as_p0 = same_disk_as_p0_;
     stats_.total_slots = total_slots;
@@ -1507,11 +1757,12 @@ std::string KvSpillArena::summary_line() const {
     char buf[512];
     std::snprintf(
         buf, sizeof(buf),
-        "[ppr-kv] arena summary enabled=%d submitted=%llu dedup=%llu absorbed=%llu drop_small=%llu "
+        "[ppr-kv] arena summary enabled=%d direct_io=%d submitted=%llu dedup=%llu absorbed=%llu drop_small=%llu "
         "staged_ram_hits=%llu in_flight_ram_hits=%llu disk_hits=%llu batches=%llu entries_written=%llu "
         "write_syscalls=%llu written_mib=%.2f read_mib=%.2f p0_yields=%llu read_yields=%llu "
         "evicted=%llu corrupt_pruned=%llu checksum_err=%llu io_err=%llu last_errno=%d halted=%d slots=%u/%u",
         s.enabled ? 1 : 0,
+        s.direct_io_active ? 1 : 0,
         static_cast<unsigned long long>(s.entries_submitted),
         static_cast<unsigned long long>(s.entries_deduplicated),
         static_cast<unsigned long long>(s.entries_absorbed_in_place),
@@ -1633,17 +1884,44 @@ bool KvSpillArena::restore(std::uint64_t entry_id,
     bool io_ok = true;
     std::size_t copied = 0;
     const std::uint64_t slot_sz = cfg_.slot_size_bytes;
+    AlignedDirectBuf direct_read_buf;
     for (const auto & ext : snap_extents) {
         if (copied >= raw_buf.size()) break;
         const std::uint64_t ext_bytes = static_cast<std::uint64_t>(ext.count) * slot_sz;
         const std::size_t to_read = static_cast<std::size_t>(
             std::min<std::uint64_t>(ext_bytes, raw_buf.size() - copied));
         const std::uint64_t off = static_cast<std::uint64_t>(ext.start_slot) * slot_sz;
-        if (!pread_all_fd(fd_, raw_buf.data() + copied, to_read, off)) {
-            io_ok = false;
-            break;
+        if (direct_io_active_) {
+            const std::size_t max_chunk = align_up_sz(16ULL << 20, direct_io_align_bytes_);
+            const std::size_t total_aligned = align_up_sz(to_read, direct_io_align_bytes_);
+            if (total_aligned > ext_bytes) {
+                io_ok = false;
+                break;
+            }
+            std::size_t ext_done = 0;
+            while (ext_done < to_read) {
+                const std::size_t rem_valid = to_read - ext_done;
+                const std::size_t chunk_valid = std::min(rem_valid, max_chunk);
+                const std::size_t chunk_aligned = align_up_sz(chunk_valid, direct_io_align_bytes_);
+                if (ext_done + chunk_aligned > ext_bytes ||
+                    !direct_read_buf.ensure(chunk_aligned, direct_io_align_bytes_) ||
+                    !pread_all_fd(fd_, direct_read_buf.ptr, chunk_aligned, off + ext_done)) {
+                    io_ok = false;
+                    break;
+                }
+                std::memcpy(raw_buf.data() + copied + ext_done, direct_read_buf.ptr, chunk_valid);
+                ext_done += chunk_valid;
+            }
+            if (!io_ok) {
+                break;
+            }
+        } else {
+            if (!pread_all_fd(fd_, raw_buf.data() + copied, to_read, off)) {
+                io_ok = false;
+                break;
+            }
+            drop_file_page_cache(fd_, off, to_read);
         }
-        drop_file_page_cache(fd_, off, to_read);
         copied += to_read;
     }
 
@@ -1818,6 +2096,7 @@ void KvSpillArena::writer_loop() {
         std::shared_ptr<KvSegmentedRecord> payload;
     };
 
+    AlignedDirectBuf direct_write_buf;
     std::uint32_t consecutive_yields = 0;
     while (true) {
         std::vector<InFlightJob> jobs;
@@ -2069,13 +2348,22 @@ void KvSpillArena::writer_loop() {
         std::uint64_t batch_bytes_written = 0;
         for (const auto & mr : merged_runs) {
             int err_no = 0;
-            if (!pwritev_all_contiguous(fd_, mr.offset, mr.spans, kMaxArenaPwritevBytes,
-                                        batch_syscalls, batch_bytes_written, &err_no)) {
-                batch_ok = false;
-                batch_err_no = err_no;
-                break;
+            if (direct_io_active_) {
+                if (!pwritev_all_direct(fd_, mr.offset, mr.spans, direct_io_align_bytes_,
+                                        direct_write_buf, batch_syscalls, batch_bytes_written, &err_no)) {
+                    batch_ok = false;
+                    batch_err_no = err_no;
+                    break;
+                }
+            } else {
+                if (!pwritev_all_contiguous(fd_, mr.offset, mr.spans, kMaxArenaPwritevBytes,
+                                            batch_syscalls, batch_bytes_written, &err_no)) {
+                    batch_ok = false;
+                    batch_err_no = err_no;
+                    break;
+                }
+                drop_file_page_cache(fd_, mr.offset, mr.length);
             }
-            drop_file_page_cache(fd_, mr.offset, mr.length);
         }
 
         // ---- Re-acquire lock: commit in_flight -> committed (or rollback cleanly on error) ----

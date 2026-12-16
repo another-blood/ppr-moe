@@ -510,16 +510,28 @@ void HeteroExperts::hs_warmer_loop() noexcept {
                             continue;
                         }
                         bool aborted = false;
-                        for (std::size_t r = 0; r < 3; ++r) {
-                            if (!source_->has_role(il, roles[r])) continue;
+                        if (source_->has_aos_expert(il, e)) {
                             if (hs_warmer_stop_.load(std::memory_order_acquire)) {
                                 aborted = true;
-                                break;
+                            } else {
+                                std::uint64_t aos_bytes_read = 0;
+                                const auto & dptrs = lease.dest_ptrs();
+                                (void) source_->read_aos_expert(
+                                    il, e, dptrs[0], dptrs[1], dptrs[2],
+                                    /*use_direct=*/use_direct, aos_bytes_read);
                             }
-                            const std::size_t rbytes = source_->block(il, e, roles[r]).bytes;
-                            (void) source_->read_contiguous(
-                                il, e, 1, roles[r], lease.dest_ptrs()[r], rbytes,
-                                /*verify_block_identity=*/true, /*use_direct=*/use_direct);
+                        } else {
+                            for (std::size_t r = 0; r < 3; ++r) {
+                                if (!source_->has_role(il, roles[r])) continue;
+                                if (hs_warmer_stop_.load(std::memory_order_acquire)) {
+                                    aborted = true;
+                                    break;
+                                }
+                                const std::size_t rbytes = source_->block(il, e, roles[r]).bytes;
+                                (void) source_->read_contiguous(
+                                    il, e, 1, roles[r], lease.dest_ptrs()[r], rbytes,
+                                    /*verify_block_identity=*/true, /*use_direct=*/use_direct);
+                            }
                         }
                         if (aborted) {
                             lease.rollback();
@@ -604,28 +616,49 @@ void HeteroExperts::hs_warmer_loop() noexcept {
                 const std::size_t span = max_e - min_e + 1;
                 bool aborted = false;
 
-                for (std::size_t r = 0; r < 3; ++r) {
-                    if (!source_->has_role(il, roles[r])) continue;
-                    if (hs_warmer_stop_.load(std::memory_order_acquire)) {
-                        aborted = true;
+                bool all_aos = !leases.empty();
+                for (const auto & ls : leases) {
+                    if (!source_->has_aos_expert(il, ls.expert())) {
+                        all_aos = false;
                         break;
                     }
-                    const std::size_t rbytes = source_->block(il, min_e, roles[r]).bytes;
-                    if (span == 1 && leases.size() == 1) {
-                        (void) source_->read_contiguous(
-                            il, min_e, 1, roles[r], leases[0].dest_ptrs()[r], rbytes,
-                            /*verify_block_identity=*/true, /*use_direct=*/use_direct);
-                    } else {
-                        const std::size_t need = span * rbytes;
-                        if (scratch.size() < need) {
-                            scratch.resize(need);
+                }
+                if (all_aos) {
+                    for (auto & ls : leases) {
+                        if (hs_warmer_stop_.load(std::memory_order_acquire)) {
+                            aborted = true;
+                            break;
                         }
-                        (void) source_->read_contiguous(
-                            il, min_e, span, roles[r], scratch.data(), need,
-                            /*verify_block_identity=*/true, /*use_direct=*/use_direct);
-                        for (auto & ls : leases) {
-                            const std::size_t rel = ls.expert() - min_e;
-                            std::memcpy(ls.dest_ptrs()[r], scratch.data() + rel * rbytes, rbytes);
+                        std::uint64_t aos_bytes_read = 0;
+                        const auto & dptrs = ls.dest_ptrs();
+                        (void) source_->read_aos_expert(
+                            il, ls.expert(), dptrs[0], dptrs[1], dptrs[2],
+                            /*use_direct=*/use_direct, aos_bytes_read);
+                    }
+                } else {
+                    for (std::size_t r = 0; r < 3; ++r) {
+                        if (!source_->has_role(il, roles[r])) continue;
+                        if (hs_warmer_stop_.load(std::memory_order_acquire)) {
+                            aborted = true;
+                            break;
+                        }
+                        const std::size_t rbytes = source_->block(il, min_e, roles[r]).bytes;
+                        if (span == 1 && leases.size() == 1) {
+                            (void) source_->read_contiguous(
+                                il, min_e, 1, roles[r], leases[0].dest_ptrs()[r], rbytes,
+                                /*verify_block_identity=*/true, /*use_direct=*/use_direct);
+                        } else {
+                            const std::size_t need = span * rbytes;
+                            if (scratch.size() < need) {
+                                scratch.resize(need);
+                            }
+                            (void) source_->read_contiguous(
+                                il, min_e, span, roles[r], scratch.data(), need,
+                                /*verify_block_identity=*/true, /*use_direct=*/use_direct);
+                            for (auto & ls : leases) {
+                                const std::size_t rel = ls.expert() - min_e;
+                                std::memcpy(ls.dest_ptrs()[r], scratch.data() + rel * rbytes, rbytes);
+                            }
                         }
                     }
                 }
@@ -670,7 +703,7 @@ void HeteroExperts::stop_hs_warmer() noexcept {
 
 
 bool HeteroExperts::use_direct_io_for_phase(HeteroBatchPhase phase) const noexcept {
-    if (!source_->has_direct_io()) {
+    if (!source_->has_direct_io() && !source_->aos_direct_io_active()) {
         return false;
     }
     switch (direct_io_mode_) {
@@ -791,6 +824,46 @@ void HeteroExperts::read_role_from_source(std::size_t layer, std::size_t expert,
         throw Error(Failure::short_read, "HeteroExperts short expert read");
     }
     record_phase_io(phase, fallback_direct, 1, bytes);
+}
+
+void HeteroExperts::read_expert_from_source(std::size_t layer, std::size_t expert,
+                                            const std::array<unsigned char *, 3> & dst_staging,
+                                            const std::array<unsigned char *, 3> & dst_hs,
+                                            const std::array<std::size_t, 3> & role_bytes,
+                                            std::size_t worker_idx,
+                                            bool use_direct, HeteroBatchPhase phase) const {
+    if (source_->has_aos_expert(layer, expert)) {
+        std::array<unsigned char *, 3> primary{nullptr, nullptr, nullptr};
+        for (std::size_t r = 0; r < 3; ++r) {
+            if (role_bytes[r] == 0) continue;
+            primary[r] = dst_staging[r] ? dst_staging[r] : dst_hs[r];
+        }
+        void * wb_ptr = nullptr;
+        std::size_t wb_cap = 0;
+        if (!worker_bounces_.empty()) {
+            const auto & wb = worker_bounces_[worker_idx < worker_bounces_.size() ? worker_idx : 0];
+            wb_ptr = wb.aligned;
+            wb_cap = wb.usable;
+        }
+        const bool aos_direct = use_direct && source_->aos_direct_io_active();
+        std::uint64_t bytes_read = 0;
+        (void) source_->read_aos_expert(
+            layer, expert, primary[0], primary[1], primary[2],
+            aos_direct, bytes_read, wb_ptr, wb_cap, /*verify_block_identity=*/false);
+        record_phase_io(phase, aos_direct, 1, bytes_read);
+        for (std::size_t r = 0; r < 3; ++r) {
+            if (role_bytes[r] == 0) continue;
+            if (dst_staging[r] && dst_hs[r]) {
+                std::memcpy(dst_hs[r], dst_staging[r], role_bytes[r]);
+            }
+        }
+        return;
+    }
+    for (std::size_t r = 0; r < 3; ++r) {
+        if (role_bytes[r] == 0) continue;
+        read_role_from_source(layer, expert, r, dst_staging[r], dst_hs[r],
+                              role_bytes[r], worker_idx, use_direct, phase);
+    }
 }
 
 void HeteroExperts::launch_cold_nvme_into_lease(std::size_t il, std::size_t dev_idx, std::size_t cid,
@@ -927,17 +1000,22 @@ void HeteroExperts::launch_cold_nvme_into_lease(std::size_t il, std::size_t dev_
             while (cold_wave_uring_next_g_ < n_groups && !cold_uring_free_slots_.empty()) {
                 const std::size_t slot = cold_uring_free_slots_.back();
                 const auto & grp = wave_coalesced_groups_[cold_wave_uring_next_g_];
-                const int fd = use_direct ? source_->shard_direct_fd(grp.shard) : source_->shard_fd(grp.shard);
-                const std::uint64_t aligned_off = use_direct ? (grp.offset & ~page_mask) : grp.offset;
-                const std::size_t head = use_direct ? static_cast<std::size_t>(grp.offset - aligned_off) : 0;
+                const bool grp_direct = grp.from_aos
+                    ? (use_direct && source_->aos_direct_io_active())
+                    : (use_direct && source_->has_direct_io());
+                const int fd = grp.from_aos
+                    ? (grp_direct ? source_->aos_direct_fd() : source_->aos_fd())
+                    : (grp_direct ? source_->shard_direct_fd(grp.shard) : source_->shard_fd(grp.shard));
+                const std::uint64_t aligned_off = grp_direct ? (grp.offset & ~page_mask) : grp.offset;
+                const std::size_t head = grp_direct ? static_cast<std::size_t>(grp.offset - aligned_off) : 0;
                 const std::size_t need_end = capacity_add(head, grp.span_bytes);
-                const std::size_t read_len = use_direct ? align_up_sz(need_end, page) : need_end;
+                const std::size_t read_len = grp_direct ? align_up_sz(need_end, page) : need_end;
 
                 unsigned char * buf_ptr = nullptr;
                 bool direct_into_dst = false;
                 if (grp.items.size() == 1 && grp.items[0].direct_dst != nullptr &&
                     head == 0 && read_len == grp.items[0].bytes &&
-                    (!use_direct || (reinterpret_cast<std::uintptr_t>(grp.items[0].direct_dst) & page_mask) == 0)) {
+                    (!grp_direct || (reinterpret_cast<std::uintptr_t>(grp.items[0].direct_dst) & page_mask) == 0)) {
                     buf_ptr = grp.items[0].direct_dst;
                     direct_into_dst = true;
                 } else {
@@ -958,7 +1036,7 @@ void HeteroExperts::launch_cold_nvme_into_lease(std::size_t il, std::size_t dev_
                 }
                 cold_uring_free_slots_.pop_back();
                 cold_uring_slots_[slot] = ColdUringSlot{
-                    cold_wave_uring_next_g_, head, need_end, read_len, buf_ptr, direct_into_dst};
+                    cold_wave_uring_next_g_, head, need_end, read_len, buf_ptr, direct_into_dst, grp_direct};
                 source_->record_read_request(1);
                 ++cold_wave_uring_next_g_;
                 ++cold_wave_uring_in_flight_;
@@ -1032,11 +1110,8 @@ void HeteroExperts::launch_cold_nvme_into_lease(std::size_t il, std::size_t dev_
         }
         const auto e = static_cast<std::size_t>(cold_ids[s]);
         const auto & dsts = lease.dest_ptrs()[s];
-        for (std::size_t r = 0; r < 3; ++r) {
-            if (cls.role_bytes[r] == 0) continue;
-            read_role_from_source(il, e, r, nullptr, dsts[r], cls.role_bytes[r], 0,
-                                  use_direct, batch_phase_);
-        }
+        read_expert_from_source(il, e, {nullptr, nullptr, nullptr}, dsts,
+                                cls.role_bytes, 0, use_direct, batch_phase_);
     }
     const std::uint64_t sync_p0_t1 = steady_now_ns();
     if (sync_p0_t1 >= sync_p0_t0) {
@@ -1075,17 +1150,22 @@ void HeteroExperts::wait_cold_nvme_wave(bool rethrow) {
             while (cold_wave_uring_next_g_ < n_groups && !cold_uring_free_slots_.empty()) {
                 const std::size_t slot = cold_uring_free_slots_.back();
                 const auto & grp = wave_coalesced_groups_[cold_wave_uring_next_g_];
-                const int fd = use_direct ? source_->shard_direct_fd(grp.shard) : source_->shard_fd(grp.shard);
-                const std::uint64_t aligned_off = use_direct ? (grp.offset & ~page_mask) : grp.offset;
-                const std::size_t head = use_direct ? static_cast<std::size_t>(grp.offset - aligned_off) : 0;
+                const bool grp_direct = grp.from_aos
+                    ? (use_direct && source_->aos_direct_io_active())
+                    : (use_direct && source_->has_direct_io());
+                const int fd = grp.from_aos
+                    ? (grp_direct ? source_->aos_direct_fd() : source_->aos_fd())
+                    : (grp_direct ? source_->shard_direct_fd(grp.shard) : source_->shard_fd(grp.shard));
+                const std::uint64_t aligned_off = grp_direct ? (grp.offset & ~page_mask) : grp.offset;
+                const std::size_t head = grp_direct ? static_cast<std::size_t>(grp.offset - aligned_off) : 0;
                 const std::size_t need_end = capacity_add(head, grp.span_bytes);
-                const std::size_t read_len = use_direct ? align_up_sz(need_end, page) : need_end;
+                const std::size_t read_len = grp_direct ? align_up_sz(need_end, page) : need_end;
 
                 unsigned char * buf_ptr = nullptr;
                 bool direct_into_dst = false;
                 if (grp.items.size() == 1 && grp.items[0].direct_dst != nullptr &&
                     head == 0 && read_len == grp.items[0].bytes &&
-                    (!use_direct || (reinterpret_cast<std::uintptr_t>(grp.items[0].direct_dst) & page_mask) == 0)) {
+                    (!grp_direct || (reinterpret_cast<std::uintptr_t>(grp.items[0].direct_dst) & page_mask) == 0)) {
                     buf_ptr = grp.items[0].direct_dst;
                     direct_into_dst = true;
                 } else {
@@ -1106,7 +1186,7 @@ void HeteroExperts::wait_cold_nvme_wave(bool rethrow) {
                 }
                 cold_uring_free_slots_.pop_back();
                 cold_uring_slots_[slot] = ColdUringSlot{
-                    cold_wave_uring_next_g_, head, need_end, read_len, buf_ptr, direct_into_dst};
+                    cold_wave_uring_next_g_, head, need_end, read_len, buf_ptr, direct_into_dst, grp_direct};
                 source_->record_read_request(1);
                 ++cold_wave_uring_next_g_;
                 ++cold_wave_uring_in_flight_;
@@ -1147,7 +1227,10 @@ void HeteroExperts::wait_cold_nvme_wave(bool rethrow) {
                               got, 0, grp.offset));
                     continue;
                 }
-                record_phase_io(wave_phase_, use_direct, 1, inf.read_len);
+                record_phase_io(wave_phase_, inf.is_direct, 1, inf.read_len);
+                if (grp.from_aos) {
+                    source_->record_aos_read(1, inf.read_len);
+                }
                 const unsigned char * base_hot = inf.buf_ptr + inf.head;
                 try {
                     for (const auto & it : grp.items) {
@@ -1268,50 +1351,88 @@ void HeteroExperts::build_coalesced_groups(std::size_t layer,
         std::size_t bytes;
         WaveTask task;
     };
-    std::vector<RawSpan> raw;
-    raw.reserve(nvme_tasks.size());
-    for (const auto & t : nvme_tasks) {
-        const auto blk = source_->block(layer, t.expert, roles[t.role_idx]);
-        raw.push_back(RawSpan{blk.shard, blk.offset, blk.bytes, t});
+    std::vector<RawSpan> raw_aos;
+    std::vector<RawSpan> raw_gguf;
+    raw_gguf.reserve(nvme_tasks.size());
+    const bool has_aos = source_->has_aos_cache();
+    if (has_aos) {
+        raw_aos.reserve(nvme_tasks.size());
     }
-    std::sort(raw.begin(), raw.end(), [](const RawSpan & a, const RawSpan & b) {
-        if (a.shard != b.shard) return a.shard < b.shard;
-        return a.offset < b.offset;
-    });
+    for (const auto & t : nvme_tasks) {
+        if (has_aos) {
+            const auto * ae = source_->aos_entry_ptr(layer, t.expert);
+            if (ae && ae->packed() && ae->role_size[t.role_idx] > 0) {
+                raw_aos.push_back(RawSpan{
+                    0U, ae->file_offset + ae->role_off[t.role_idx], ae->role_size[t.role_idx], t});
+                continue;
+            }
+        }
+        const auto blk = source_->block(layer, t.expert, roles[t.role_idx]);
+        raw_gguf.push_back(RawSpan{blk.shard, blk.offset, blk.bytes, t});
+    }
 
     constexpr std::uint64_t kMaxGapBytes = 65536ULL;      // 64 KiB bounded gap
     constexpr std::size_t kMaxSpanBytes = 4ULL << 20;     // 4 MiB max coalesced span
 
-    for (const auto & r : raw) {
-        if (!out_groups.empty()) {
-            auto & g = out_groups.back();
-            const std::uint64_t g_end = g.offset + g.span_bytes;
-            if (g.shard == r.shard && r.offset >= g_end) {
-                const std::uint64_t gap = r.offset - g_end;
-                const std::uint64_t new_span = (r.offset + r.bytes) - g.offset;
-                if (gap <= kMaxGapBytes && new_span <= kMaxSpanBytes) {
-                    g.items.push_back(CoalescedSubItem{
-                        r.task.staging_slot, r.task.item_idx, r.task.expert, r.task.role_idx,
-                        r.offset - g.offset, r.bytes, r.task.direct_dst});
-                    g.span_bytes = static_cast<std::size_t>(new_span);
-                    continue;
+    auto emit_coalesced = [&](std::vector<RawSpan> & raw, bool is_aos) {
+        if (raw.empty()) {
+            return;
+        }
+        std::sort(raw.begin(), raw.end(), [](const RawSpan & a, const RawSpan & b) {
+            if (a.shard != b.shard) return a.shard < b.shard;
+            return a.offset < b.offset;
+        });
+        for (const auto & r : raw) {
+            if (!out_groups.empty() && out_groups.back().from_aos == is_aos) {
+                auto & g = out_groups.back();
+                const std::uint64_t g_end = g.offset + g.span_bytes;
+                if (g.shard == r.shard && r.offset >= g_end) {
+                    const std::uint64_t gap = r.offset - g_end;
+                    const std::uint64_t new_span = (r.offset + r.bytes) - g.offset;
+                    // For AoS, always keep all roles of a single expert in one contiguous read,
+                    // while preventing multi-expert AoS groups from overshooting kMaxSpanBytes (P2-2).
+                    const bool same_aos_expert_only =
+                        is_aos && !g.items.empty() &&
+                        g.items.front().expert == r.task.expert &&
+                        g.items.back().expert == r.task.expert;
+                    bool can_merge_new = (gap <= kMaxGapBytes && new_span <= kMaxSpanBytes);
+                    if (can_merge_new && is_aos && !g.items.empty() && g.items.back().expert != r.task.expert) {
+                        if (const auto * ae = source_->aos_entry_ptr(layer, r.task.expert)) {
+                            const std::uint64_t full_exp_end =
+                                ae->file_offset + static_cast<std::uint64_t>(ae->total_aligned_bytes);
+                            if (full_exp_end < g.offset || (full_exp_end - g.offset) > kMaxSpanBytes) {
+                                can_merge_new = false;
+                            }
+                        }
+                    }
+                    if (same_aos_expert_only || can_merge_new) {
+                        g.items.push_back(CoalescedSubItem{
+                            r.task.staging_slot, r.task.item_idx, r.task.expert, r.task.role_idx,
+                            r.offset - g.offset, r.bytes, r.task.direct_dst});
+                        g.span_bytes = static_cast<std::size_t>(new_span);
+                        continue;
+                    }
                 }
             }
+            CoalescedReadGroup grp;
+            grp.shard = r.shard;
+            grp.offset = r.offset;
+            grp.span_bytes = r.bytes;
+            grp.from_aos = is_aos;
+            grp.items.push_back(CoalescedSubItem{
+                r.task.staging_slot, r.task.item_idx, r.task.expert, r.task.role_idx,
+                0, r.bytes, r.task.direct_dst});
+            out_groups.push_back(std::move(grp));
         }
-        CoalescedReadGroup grp;
-        grp.shard = r.shard;
-        grp.offset = r.offset;
-        grp.span_bytes = r.bytes;
-        grp.items.push_back(CoalescedSubItem{
-            r.task.staging_slot, r.task.item_idx, r.task.expert, r.task.role_idx,
-            0, r.bytes, r.task.direct_dst});
-        out_groups.push_back(std::move(grp));
-    }
+    };
+
+    emit_coalesced(raw_aos, /*is_aos=*/true);
+    emit_coalesced(raw_gguf, /*is_aos=*/false);
 }
 
 void HeteroExperts::execute_coalesced_group(std::size_t worker_idx, const CoalescedReadGroup & grp) {
     const auto & cls = devices_[wave_device_id_].classes[wave_class_id_];
-    if (grp.items.size() == 1) {
+    if (grp.items.size() == 1 && !grp.from_aos) {
         const auto & it = grp.items[0];
         if (it.direct_dst != nullptr) {
             read_role_from_source(wave_layer_, it.expert, it.role_idx,
@@ -1345,32 +1466,95 @@ void HeteroExperts::execute_coalesced_group(std::size_t worker_idx, const Coales
     const auto & wb = worker_bounces_[worker_idx < worker_bounces_.size() ? worker_idx : 0];
     const auto page = static_cast<std::size_t>(source_->page_size());
     const auto page_mask = static_cast<std::uint64_t>(page - 1);
-    const bool use_direct = wave_use_direct_ && source_->has_direct_io();
+    const bool use_direct = grp.from_aos
+        ? (wave_use_direct_ && source_->aos_direct_io_active())
+        : (wave_use_direct_ && source_->has_direct_io());
     const std::uint64_t read_off = use_direct ? (grp.offset & ~page_mask) : grp.offset;
     const std::size_t head = static_cast<std::size_t>(grp.offset - read_off);
     const std::size_t need_end = capacity_add(head, grp.span_bytes);
     const std::size_t read_len = use_direct ? align_up_sz(need_end, page) : grp.span_bytes;
 
-    if (read_len > wb.usable) {
-        // Fallback: execute items individually if span exceeds bounce capacity.
+    // Buffered AoS 0-bounce fast path: read all contiguous roles directly into staging_slot.
+    unsigned char * direct_staging_dst = nullptr;
+    if (grp.from_aos && !use_direct && !wave_use_metal_direct_ && head == 0 &&
+        !grp.items.empty() && grp.items[0].direct_dst == nullptr &&
+        read_len <= staging_slot_stride_) {
+        const std::size_t slot0 = grp.items[0].staging_slot;
+        const std::size_t item0 = grp.items[0].item_idx;
+        unsigned char * st0 = staging_base_ + slot0 * staging_slot_stride_;
+        const std::array<std::size_t, 3> st_role_off = {
+            0, cls.role_bytes[0], cls.role_bytes[0] + cls.role_bytes[1]};
+        bool all_match = true;
         for (const auto & it : grp.items) {
-            CoalescedReadGroup single;
-            single.shard = grp.shard;
-            single.offset = grp.offset + it.rel_offset;
-            single.span_bytes = it.bytes;
-            single.items.push_back(it);
-            single.items[0].rel_offset = 0;
-            execute_coalesced_group(worker_idx, single);
+            if (it.direct_dst != nullptr || it.staging_slot != slot0 || it.item_idx != item0 ||
+                it.rel_offset != st_role_off[it.role_idx]) {
+                all_match = false;
+                break;
+            }
         }
-        return;
+        if (all_match) {
+            direct_staging_dst = st0;
+        }
+    }
+
+    if (direct_staging_dst == nullptr && read_len > wb.usable) {
+        if (grp.items.size() > 1) {
+            // Fallback: execute items individually if span exceeds bounce capacity.
+            for (const auto & it : grp.items) {
+                CoalescedReadGroup single;
+                single.shard = grp.shard;
+                single.offset = grp.offset + it.rel_offset;
+                single.span_bytes = it.bytes;
+                single.from_aos = grp.from_aos;
+                single.items.push_back(it);
+                single.items[0].rel_offset = 0;
+                execute_coalesced_group(worker_idx, single);
+            }
+            return;
+        }
+        // Base case (P2-1): single item still exceeds worker bounce buffer — fall back directly
+        // to per-role GGUF source read instead of infinitely recursing on itself.
+        if (grp.items.size() == 1) {
+            const auto & it = grp.items[0];
+            if (it.direct_dst != nullptr) {
+                read_role_from_source(wave_layer_, it.expert, it.role_idx,
+                                      nullptr, it.direct_dst, it.bytes, worker_idx,
+                                      wave_use_direct_, wave_phase_);
+                return;
+            }
+            unsigned char * st_ptr = staging_base_ + it.staging_slot * staging_slot_stride_;
+            const std::array<unsigned char *, 3> role_ptrs =
+                (wave_use_metal_direct_ &&
+                 it.item_idx < wave_metal_dst_ptrs_.size() &&
+                 wave_metal_dst_ptrs_[it.item_idx][it.role_idx] != nullptr)
+                    ? wave_metal_dst_ptrs_[it.item_idx]
+                    : std::array<unsigned char *, 3>{
+                          st_ptr,
+                          st_ptr + cls.role_bytes[0],
+                          st_ptr + cls.role_bytes[0] + cls.role_bytes[1],
+                      };
+            const auto & lease = wave_retain_leases_[it.item_idx];
+            unsigned char * hs_dst = lease.valid() ? lease.dest_ptrs()[it.role_idx] : nullptr;
+            read_role_from_source(wave_layer_, it.expert, it.role_idx,
+                                  role_ptrs[it.role_idx], hs_dst, it.bytes, worker_idx,
+                                  wave_use_direct_, wave_phase_);
+            if (wave_roles_left_[it.item_idx].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                wave_from_hs_[it.item_idx].store(0, std::memory_order_relaxed);
+                wave_ready_[it.item_idx].store(1, std::memory_order_release);
+            }
+            return;
+        }
     }
 
     source_->record_read_request(1);
-    const int fd = use_direct ? source_->shard_direct_fd(grp.shard) : source_->shard_fd(grp.shard);
+    const int fd = grp.from_aos
+        ? (use_direct ? source_->aos_direct_fd() : source_->aos_fd())
+        : (use_direct ? source_->shard_direct_fd(grp.shard) : source_->shard_fd(grp.shard));
+    unsigned char * io_dst = direct_staging_dst ? direct_staging_dst : wb.aligned;
     std::size_t done = 0;
     int sys_err = 0;
     while (done < read_len) {
-        const ssize_t n = ::pread(fd, wb.aligned + done, read_len - done,
+        const ssize_t n = ::pread(fd, io_dst + done, read_len - done,
                                   static_cast<off_t>(read_off + done));
         if (n > 0) {
             done += static_cast<std::size_t>(n);
@@ -1386,12 +1570,15 @@ void HeteroExperts::execute_coalesced_group(std::size_t worker_idx, const Coales
     }
     if (sys_err != 0 || done < need_end) {
         throw Error(sys_err ? Failure::io : Failure::short_read,
-                    "HeteroExperts coalesced read failed", done > head ? done - head : 0,
-                    sys_err, grp.offset);
+                    grp.from_aos ? "HeteroExperts AoS read failed" : "HeteroExperts coalesced read failed",
+                    done > head ? done - head : 0, sys_err, grp.offset);
     }
     record_phase_io(wave_phase_, use_direct, 1, read_len);
+    if (grp.from_aos) {
+        source_->record_aos_read(1, read_len);
+    }
 
-    const unsigned char * base_hot = wb.aligned + head;
+    const unsigned char * base_hot = io_dst + head;
     for (const auto & it : grp.items) {
         const unsigned char * src_hot = base_hot + it.rel_offset;
         if (it.direct_dst != nullptr) {
@@ -1411,7 +1598,9 @@ void HeteroExperts::execute_coalesced_group(std::size_t worker_idx, const Coales
                       st_ptr + cls.role_bytes[0],
                       st_ptr + cls.role_bytes[0] + cls.role_bytes[1],
                   };
-        std::memcpy(role_ptrs[it.role_idx], src_hot, it.bytes);
+        if (direct_staging_dst == nullptr) {
+            std::memcpy(role_ptrs[it.role_idx], src_hot, it.bytes);
+        }
         const auto & lease = wave_retain_leases_[it.item_idx];
         if (lease.valid() && lease.dest_ptrs()[it.role_idx] != nullptr) {
             std::memcpy(lease.dest_ptrs()[it.role_idx], src_hot, it.bytes);
@@ -1500,14 +1689,22 @@ void HeteroExperts::execute_wave_task(std::size_t worker_idx, const WaveTask & t
             wave_ready_[task.item_idx].store(1, std::memory_order_release);
             return;
         }
-        for (std::size_t r = 0; r < 3; ++r) {
-            if (cls.role_bytes[r] == 0) continue;
-            read_role_from_source(wave_layer_, task.expert, r, role_ptrs[r], nullptr,
-                                  cls.role_bytes[r], worker_idx,
-                                  wave_use_direct_, wave_phase_);
+        if (source_->has_aos_expert(wave_layer_, task.expert)) {
+            read_expert_from_source(wave_layer_, task.expert, role_ptrs, {nullptr, nullptr, nullptr},
+                                    cls.role_bytes, worker_idx, wave_use_direct_, wave_phase_);
             if (wave_role_ready_mask_) {
-                wave_role_ready_mask_[task.item_idx].fetch_or(
-                    static_cast<std::uint8_t>(1U << r), std::memory_order_release);
+                wave_role_ready_mask_[task.item_idx].fetch_or(0x07U, std::memory_order_release);
+            }
+        } else {
+            for (std::size_t r = 0; r < 3; ++r) {
+                if (cls.role_bytes[r] == 0) continue;
+                read_role_from_source(wave_layer_, task.expert, r, role_ptrs[r], nullptr,
+                                      cls.role_bytes[r], worker_idx,
+                                      wave_use_direct_, wave_phase_);
+                if (wave_role_ready_mask_) {
+                    wave_role_ready_mask_[task.item_idx].fetch_or(
+                        static_cast<std::uint8_t>(1U << r), std::memory_order_release);
+                }
             }
         }
         wave_from_hs_[task.item_idx].store(0, std::memory_order_relaxed);

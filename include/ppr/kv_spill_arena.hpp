@@ -157,11 +157,18 @@ struct KvSpillArenaConfig {
     // Prevents permanent lockout if the very first spill fails with ENOSPC (0 committed pages on disk)
     // while keeping worst-case retry rate strictly bounded to <= 1 probe per interval.
     std::uint64_t fault_recovery_probe_ms = 2000;
+    // v0.6.8 Stage 2: Optional 4 KiB-aligned O_DIRECT mode for cold KV arena I/O.
+    // Prevents OS page-cache pollution during sustained cold KV spilling/reloading.
+    // Automatically falls back to buffered I/O + POSIX_FADV_DONTNEED if the target FS lacks O_DIRECT.
+    bool direct_io = false;
 };
 
 // Resolves a filesystem path to its underlying physical block-device identifier (e.g. "nvme2n1", "nvme0n1",
 // or "dev:<major>:<minor>" on virtual filesystems / non-Linux).
 std::string resolve_physical_disk_id(const std::string & path);
+
+// Parses PPR_KV_SPILL_DIRECT_IO env var ("1"/"on"/"true"/"auto" -> true, "0"/"off"/"false" -> false).
+bool parse_kv_spill_direct_io_env(bool default_val = false) noexcept;
 
 // Builds optional KvSpillArenaConfig from single-source ResolvedRuntimeConfig.
 // Returns std::nullopt when kv_disk_dir is empty (default RAM-only, 0 disk I/O).
@@ -203,6 +210,8 @@ struct KvSpillArenaStats {
     int           last_write_errno = 0;         // A3: last errno observed from pwritev writeback failure
     std::uint64_t write_retry_backoffs = 0;     // A3: transient write failures backed off before retry
     bool          write_fault_halted = false;   // A3: persistent write fault halted background retry loop
+    bool          direct_io_active = false;     // v0.6.8 Stage 2: true when arena fd uses 4K-aligned O_DIRECT
+    std::size_t   direct_io_align_bytes = 4096; // v0.6.8 Stage 2: probed O_DIRECT alignment granularity
 
     // Live full-scope RAM accounting (staged + in_flight + readback + index)
     std::uint64_t live_staged_bytes = 0;
@@ -235,6 +244,7 @@ public:
     KvSpillArena & operator=(const KvSpillArena &) = delete;
 
     bool enabled() const noexcept { return enabled_; }
+    bool direct_io_active() const noexcept { return direct_io_active_; }
     const std::string & arena_file_path() const noexcept { return arena_path_; }
     const std::string & physical_device_id() const noexcept { return physical_device_id_; }
     bool same_disk_as_p0() const noexcept { return same_disk_as_p0_; }
@@ -336,6 +346,8 @@ private:
 
     KvSpillArenaConfig cfg_;
     bool enabled_ = false;
+    bool direct_io_active_ = false;
+    std::size_t direct_io_align_bytes_ = 4096;
     int fd_ = -1;
     std::string arena_path_;
     std::string physical_device_id_;

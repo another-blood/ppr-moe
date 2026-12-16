@@ -1,7 +1,7 @@
 # 编译与部署说明
 
-本文档说明如何从源码构建 PPR-MoE（`v0.6.7`），并部署运行 `llama-server` 与 `llama-cli`。  
-当前引擎固定上游基线为 `llama.cpp b12992`（见 [scripts/llama-pin.env](../scripts/llama-pin.env)），默认主线严格维持 **`0 ggml/` diff**，全平台零 SQLite3 / OpenSSL 外部依赖。
+本文档说明如何从源码构建 PPR-MoE（`v0.6.8`），并部署运行 `llama-server` 与 `llama-cli`。  
+当前引擎固定上游基线为 `llama.cpp b13362`（见 [scripts/llama-pin.env](../scripts/llama-pin.env)），默认主线严格维持 **`0 ggml/` diff**，全平台零 SQLite3 / OpenSSL 外部依赖。
 
 ---
 
@@ -11,7 +11,7 @@
 |---|---|---|
 | **Linux 通用前提** | `cmake >= 3.20`、`ninja`、`git`、支持 C++17/C++20 的编译器；推荐内核支持 `io_uring`（缺省自动降级 `pread`）；内置便携 SHA-256 | 构建脚本会自动拉取固定上游提交，校验补丁哈希与 `0 ggml/` diff 门禁 |
 | **Linux Vulkan** | Vulkan Loader + `glslc` + `SPIRV-Headers` | 推荐用于大内存统一内存平台（UMA）与桌面 GPU；可通过 `Vulkan_GLSLC_EXECUTABLE` / `SPIRV_Headers_DIR` 指定工具链 |
-| **Linux AMD ROCm HIP** | ROCm（默认 `/opt/rocm`，可用 `ROCM_PATH` 覆盖） | 通过第 4 参数传入目标架构 `AMDGPU_TARGETS`（如 `gfx1100` 等） |
+| **Linux AMD ROCm HIP** | ROCm（默认 `/opt/rocm`，可用 `ROCM_PATH` 覆盖；Ubuntu 系统包 ROCm 建议取消 `ROCM_PATH`） | 通过第 4 参数传入目标架构 `AMDGPU_TARGETS`（如独显 `gfx1100`、强 UMA `gfx1151` 等） |
 | **Linux NVIDIA CUDA** | CUDA Toolkit（支持 CUDA 12/13） | 通过第 4 参数传入目标算力 `CUDA_ARCHITECTURES`（如 `75`、`80`、`86`、`89`） |
 | **Linux 纯 CPU** | x86_64 Linux（推荐 AVX2 / AVX-512） | 零 GPU 依赖，同配置关闭权重重排（`--no-repack`）下与原生 `llama.cpp` 原始 logits 逐位一致 |
 | **macOS Apple Silicon（Metal / CPU）** | macOS `arm64` + Xcode Command Line Tools + `cmake >= 3.20`（可选 `ninja`，零 Homebrew 依赖） | 内嵌 Metal 着色器库（`GGML_METAL_EMBED_LIBRARY=ON`）与内置便携 SHA-256，自动启用共享内存直拷与 `F_NOCACHE` |
@@ -27,12 +27,12 @@
 # 1) Linux Vulkan（默认 core-0diff；dGPU 可选 PPR_GGML_EXT="common:sched,vulkan:async_h2d"）
 PPR_BUILD_CLI_SERVER=1 ./scripts/build-linux-vulkan ondemand build/vulkan
 
-# 2) Linux AMD ROCm HIP（示例 gfx1100；推荐独显可选 PPR_GGML_EXT="common:sched,hip:async_h2d"）
-PPR_GGML_EXT="common:sched,hip:async_h2d" PPR_BUILD_CLI_SERVER=1 \
+# 2) Linux AMD ROCm HIP（示例 gfx1100；独显推荐可选 PPR_GGML_EXT="common:sched,hip:async_h2d,hip:kv_quant_warm"）
+PPR_GGML_EXT="common:sched,hip:async_h2d,hip:kv_quant_warm" PPR_BUILD_CLI_SERVER=1 \
   ./scripts/build-linux-hip ondemand build/hip https://github.com/ggml-org/llama.cpp.git gfx1100
 
-# 3) Linux NVIDIA CUDA（示例 75，请按实际 SM 算力替换，如 80 / 86 / 89；可选 common:sched,cuda:async_h2d）
-PPR_GGML_EXT="common:sched,cuda:async_h2d" PPR_BUILD_CLI_SERVER=1 \
+# 3) Linux NVIDIA CUDA（示例 75，请按实际 SM 算力替换，如 80 / 86 / 89；可选 common:sched,cuda:async_h2d,cuda:kv_quant_warm）
+PPR_GGML_EXT="common:sched,cuda:async_h2d,cuda:kv_quant_warm" PPR_BUILD_CLI_SERVER=1 \
   ./scripts/build-linux-cuda ondemand build/cuda https://github.com/ggml-org/llama.cpp.git 75
 
 # 4) Linux 纯 CPU
@@ -55,7 +55,9 @@ PPR_GGML_EXT="vulkan:adreno_q4k" PPR_BUILD_CLI_SERVER=1 \
 |---|---|---|
 | `common:sched` | `engine/ggml-ext/common/sched-hooks.patch` | 通用调度钩子，配合异步 H2D 自动跳过空热/冷分支 |
 | `hip:async_h2d` | `engine/ggml-ext/backends/hip/sched-async-h2d.patch` | ROCm HIP 确定性零预测异步 H2D 重叠与可选单核页锁定同步（`ABI 3`） |
+| `hip:kv_quant_warm` | `engine/ggml-ext/backends/hip/kv-quant-warm.patch` | ROCm HIP 量化 Warm Cache（`GGML_TYPE_I8` `-78.1%` VRAM，0 CPU 解码）+ 4-输入融合 `Warm+Hot -> F16` Gather（`ABI 2`） |
 | `cuda:async_h2d` | `engine/ggml-ext/backends/cuda/sched-async-h2d.patch` | CUDA 确定性零预测异步 H2D 重叠与可选单核页锁定同步（`ABI 3`） |
+| `cuda:kv_quant_warm` | `engine/ggml-ext/backends/cuda/kv-quant-warm.patch` | CUDA 量化 Warm Cache（`GGML_TYPE_I8` `-78.1%` VRAM，0 CPU 解码）+ 4-输入融合 `Warm+Hot -> F16` Gather（`ABI 2`） |
 | `vulkan:async_h2d` | `engine/ggml-ext/backends/vulkan/sched-async-h2d.patch` | 独显 Vulkan 专用传输队列合批异步 H2D（`ABI 2`，UMA 自动静态旁路） |
 | `vulkan:adreno_q4k` | `engine/ggml-ext/backends/vulkan/adreno-q4k.patch` | Adreno Vulkan `ABI 2` 全量化 `unpack8` 统一补丁（含 `Q4_K`/`Q6_K`/`Q8_0`/`Q2_K`/`Q3_K`/`Q5_K`/`IQ4_XS`、`Q8_0` FA 与运行期 `min(NUM_COLS, p.ncols)` 闭合 `NUM_COLS=1..8`） |
 
@@ -65,6 +67,7 @@ PPR_GGML_EXT="vulkan:adreno_q4k" PPR_BUILD_CLI_SERVER=1 \
 - `llama-server` / `llama-cli`：OpenAI 兼容 HTTP/SSE 服务与命令行推理入口
 - `ppr-inspect`：模型 MoE 结构与专家布局探测工具
 - `ppr-typec-probe`：设备后端与分页槽位硬件自检工具
+- `ppr-pack-aos`：离线 4 KiB 对齐只读 AoS 侧车打包工具（`PPRAOS01`，用法：`ppr-pack-aos -m <model.gguf> -o <model.gguf.ppr-aos> [--layers 0-7]`）
 
 ---
 
@@ -203,6 +206,9 @@ PPR_EXPERTS=1 PPR_AUTO_OPT=on PPR_PRESET=balanced \
 | `PPR_KV_OFFLOAD_MODE` | `kv-offload-mode` | `tier_a \| b1_hybrid \| b2_paged \| auto` | `tier_a`（`balanced` 下 `auto`） | 分级 KV 卸载模式；`auto` 依预算自动选择 `L0` / `auto q8_0` / `L2 M3-1` / `L3–L4 M3-2` / `B1`（`q3_ppr`/`q2_ppr` 要求每层 K 及非空 V 行宽 32 对齐） |
 | `PPR_KV_ELASTIC_BORROW` | `kv-elastic-borrow` | `off \| auto \| on` | `off`（`balanced` 下 `auto`） | 弹性 `-c` KV 尾段原地借用（支持独显分页 MoE 与低内存分页 Type B UMA） |
 | `PPR_KV_DISK_DIR` / `PPR_KV_DISK_BUDGET` / `PPR_KV_RAM_BUDGET` | `kv-disk-dir` / `kv-disk-budget` / `kv-ram-budget` | 路径 / `>= 16M` / 正字节值（如 `512M`） | 空 / `4G` / 未设 | 启用 `KvSpillArena` 磁盘换页；M3-2 活跃冷页换页须**同时设置**非空目录、正数 `PPR_KV_RAM_BUDGET` 与 `>= 16M` 磁盘预算（可在日志核对 `ppr_b3_codec: enabled KvSpillArena`） |
+| `PPR_KV_SPILL_DIRECT_IO` | —（仅环境变量） | `0 \| 1 \| auto` | `0` | 可选 4 KiB 对齐 `O_DIRECT` + `FS_NOCOW_FL` 冷 KV 换页（贯通 Prompt Cache 与 M3-2 B3 Arena，不支持时自动回退缓冲 I/O） |
+| `PPR_KV_B3_WARM_DTYPE` / `PPR_KV_PINNED_SCRATCH` | —（仅环境变量） | `auto\|f16\|q8_0\|quant_ext` / `1\|0` | `auto` / `1`（独显） | M3-2 GPU Warm Cache 存储精度（编入 `{hip,cuda}:kv_quant_warm` 时 `auto` 优选 `quant_ext` `-78.1%` VRAM + 融合 Gather；`q8_0` 0-diff 省 `-46.9%` VRAM）与独显 `<= 16 MiB` 锁页暂存开关 |
+| `PPR_AOS_CACHE` | —（仅环境变量） | `auto \| off \| <path>` | `auto` | 离线 4 KiB 对齐 AoS 只读侧车（`PPRAOS01`）；`auto` 自动探测同路径 `.ppr-aos` 并校验权重指纹与全文件 SHA-256，异常静默回退源 GGUF |
 | `PPR_SPEC_AUTO` | `spec-auto`（`llama-server` CLI：`--spec-auto`） | `auto \| off` | `off`（`balanced` 下 `auto`） | 自动投机选型/串联（`ngram-mod` / `draft-mtp` / `draft-simple`）与两阶段 KV 退让 |
 | `PPR_SPEC_ADAPTIVE_D` / `PPR_SPEC_SLEEP_MODE` | `spec-adaptive-d` / —（`SLEEP_MODE` 仅环境变量） | `auto \| on \| off` | `auto` | MoE 分页自适应投机步长 `D` 与逐 slot `D=0` 休眠/唤醒控制 |
 | `PPR_HETERO_COLD_CPU` | `hetero-cold-cpu` | `auto \| on \| off` | `auto`（`auto-opt off` 时 `off`） | Type C 独显小批量冷专家 CPU 协作（设 `off` 仅关 Cold-CPU 协作；整体无损精确请用 `PPR_PRESET=exact` / `--ppr-preset exact` 并核对 `[ppr-numeric]`） |

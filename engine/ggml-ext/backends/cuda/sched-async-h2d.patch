@@ -17,11 +17,11 @@ index 1cd81ee..d847a4a 100644
  
  #ifdef  __cplusplus
  }
-diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index 08b0d07..6f7679f 100644
---- a/ggml/src/ggml-cuda/common.cuh
-+++ b/ggml/src/ggml-cuda/common.cuh
-@@ -1443,6 +1443,27 @@ struct ggml_backend_cuda_context {
+diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
+index 5d581c0..c3ab8ad 100644
+--- a/ggml/src/ggml-cuda/common-context.cuh
++++ b/ggml/src/ggml-cuda/common-context.cuh
+@@ -183,6 +183,27 @@ struct ggml_backend_cuda_context {
      int device;
      std::string name;
      cudaEvent_t copy_event = nullptr;
@@ -50,10 +50,10 @@ index 08b0d07..6f7679f 100644
      cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
      cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index fbac41f..b576041 100644
+index bb8bbac..d5b5db8 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -78,6 +78,8 @@
+@@ -75,6 +75,8 @@
  #include <algorithm>
  #include <array>
  #include <atomic>
@@ -61,8 +61,8 @@ index fbac41f..b576041 100644
 +#include <thread>
  #include <charconv>
  #include <cinttypes>
- #include <condition_variable>
-@@ -999,6 +1001,46 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+ #include <climits>
+@@ -1022,6 +1024,46 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
      if (copy_event != nullptr) {
          CUDA_CHECK(cudaEventDestroy(copy_event));
      }
@@ -109,7 +109,7 @@ index fbac41f..b576041 100644
      for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
          for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
              if (streams[i][j] != nullptr) {
-@@ -3086,10 +3128,316 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
+@@ -2453,10 +2495,316 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
  
      CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
@@ -426,7 +426,7 @@ index fbac41f..b576041 100644
  #ifdef USE_CUDA_GRAPH
  static bool ggml_cuda_graph_debug_enabled() {
      static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_GRAPH_DEBUG");
-@@ -3536,6 +3884,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -2917,6 +3265,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
      const void * graph_key = nullptr;
  
  #ifdef USE_CUDA_GRAPH
@@ -434,7 +434,7 @@ index fbac41f..b576041 100644
      graph_key = ggml_cuda_graph_get_key(cgraph);
  
      ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
-@@ -3564,6 +3913,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -2945,6 +3294,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
                  if (properties_changed) {
                      // Properties changed - reset warmup, execute directly until stable again
                      graph->warmup_complete = false;
@@ -442,7 +442,7 @@ index fbac41f..b576041 100644
                      if (ggml_cuda_graph_debug_enabled()) {
                          GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
                      }
-@@ -3572,6 +3922,15 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -2953,6 +3303,15 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
                      cuda_graph_update_required = graph->instances.empty();
                  }
              }

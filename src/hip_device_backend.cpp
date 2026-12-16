@@ -1,4 +1,5 @@
 #include "ppr/hip_device_backend.hpp"
+#include "ppr/startup_capacity.hpp"
 
 #if defined(PPR_HIP_ENABLED) && PPR_HIP_ENABLED
 
@@ -69,17 +70,6 @@ public:
         check_hip(hipGetDeviceProperties(&prop, config_.device_index),
                   Failure::unsupported, "hipGetDeviceProperties");
 
-        // Classify topology: discrete_gpu vs strong_uma_gpu (>= 8 CUs & >= 4 GiB) vs weak_igpu (fail-closed).
-        const auto cu_count = static_cast<std::uint32_t>(prop.multiProcessorCount);
-        const bool is_integrated = (prop.integrated != 0) || (prop.multiProcessorCount <= 4);
-        if (is_integrated && !config_.allow_integrated_gpu) {
-            throw Error(Failure::unsupported,
-                        std::string("refusing integrated/low-CU HIP device '") + prop.name +
-                        "' (" + prop.gcnArchName + ", CUs/WGPs=" +
-                        std::to_string(prop.multiProcessorCount) +
-                        "); set HIP_VISIBLE_DEVICES=0 or select discrete GPU explicitly");
-        }
-
         check_hip(hipSetDevice(config_.device_index), Failure::compute, "hipSetDevice");
         int active_dev = -1;
         check_hip(hipGetDevice(&active_dev), Failure::compute, "hipGetDevice");
@@ -97,8 +87,38 @@ public:
         std::size_t total_b = 0;
         check_hip(hipMemGetInfo(&free_b, &total_b), Failure::compute, "hipMemGetInfo");
 
+        std::uint64_t effective_total_b = static_cast<std::uint64_t>(total_b);
+        std::uint64_t effective_free_b = static_cast<std::uint64_t>(free_b);
+        if (prop.integrated != 0) {
+            // Strong AMD UMA (e.g. Strix Halo / gfx1151): hipMemGetInfo() can report a small BIOS
+            // carveout or exceed OS-available RAM. Clamp free memory by live OS available RAM so
+            // unified allocations never starve the OS or desktop compositor.
+            const HostMemory host_mem = inspect_host_memory();
+            const std::uint64_t host_avail = host_mem.effective().value_or(0);
+            if (host_avail > 0) {
+                effective_free_b = std::min<std::uint64_t>(effective_free_b, host_avail);
+                if (effective_total_b < host_avail && effective_total_b > 0) {
+                    // Keep hipMemGetInfo total when reporting dedicated carveout, unless GTT/UMA
+                    // exposes full pool; classify_device_topology checks >= 4 GiB.
+                    effective_total_b = std::max<std::uint64_t>(effective_total_b, host_avail);
+                }
+            }
+        }
+
+        // Classify topology: discrete_gpu vs strong_uma_gpu (>= 8 CUs & >= 4 GiB) vs weak_igpu (fail-closed).
+        is_integrated_ = (prop.integrated != 0);
+        const auto cu_count = prop.multiProcessorCount > 0
+            ? static_cast<std::uint32_t>(prop.multiProcessorCount)
+            : 0u;
         const DeviceTopologyClass topo = classify_device_topology(
-            prop.integrated != 0, cu_count, static_cast<std::uint64_t>(total_b));
+            is_integrated_, cu_count, effective_total_b);
+        if (topo == DeviceTopologyClass::weak_igpu && !config_.allow_integrated_gpu) {
+            throw Error(Failure::unsupported,
+                        std::string("refusing weak/low-CU integrated HIP device '") + prop.name +
+                        "' (" + prop.gcnArchName + ", CUs/WGPs=" +
+                        std::to_string(prop.multiProcessorCount) +
+                        "); set HIP_VISIBLE_DEVICES=0 or select discrete/strong-UMA GPU explicitly");
+        }
 
         info_.backend_name = "hip";
         info_.device_name = prop.name;
@@ -106,8 +126,8 @@ public:
         info_.pci_bus_id = bus_id;
         info_.device_index = config_.device_index;
         info_.compute_units = cu_count;
-        info_.total_vram_bytes = static_cast<std::uint64_t>(total_b);
-        info_.free_vram_bytes = static_cast<std::uint64_t>(free_b);
+        info_.total_vram_bytes = effective_total_b;
+        info_.free_vram_bytes = effective_free_b;
         info_.max_chunk_bytes = config_.max_chunk_bytes;
         info_.discrete_gpu = (topo == DeviceTopologyClass::discrete_gpu);
         info_.supports_timeline_fence = true;
@@ -146,10 +166,19 @@ public:
         std::size_t total_b = 0;
         check_hip(hipMemGetInfo(&free_b, &total_b), Failure::compute, "hipMemGetInfo");
         std::uint64_t eff = static_cast<std::uint64_t>(free_b);
-        const SysfsVramInfo sysfs = query_linux_drm_vram_info(info_.pci_bus_id,
-                                                              static_cast<std::uint64_t>(total_b));
-        if (sysfs.available) {
-            eff = std::min(eff, sysfs.free_vram_bytes);
+        if (!is_integrated_) {
+            const SysfsVramInfo sysfs = query_linux_drm_vram_info(info_.pci_bus_id,
+                                                                  static_cast<std::uint64_t>(total_b));
+            if (sysfs.available) {
+                eff = std::min(eff, sysfs.free_vram_bytes);
+            }
+        } else {
+            // On AMD UMA (e.g. Strix Halo gfx1151), DRM mem_info_vram_* only reports the small BIOS
+            // carveout while HIP allocates from unified GTT; clamp by live OS available RAM instead.
+            const std::uint64_t host_avail = inspect_host_memory().effective().value_or(0);
+            if (host_avail > 0) {
+                eff = std::min(eff, host_avail);
+            }
         }
         return eff;
     }
@@ -413,6 +442,7 @@ private:
 
     HipDeviceConfig config_{};
     DeviceInfo info_{};
+    bool is_integrated_ = false;
     std::size_t ring_size_ = 256;
     std::size_t ring_mask_ = 255;
     hipStream_t streams_[3] = {nullptr, nullptr, nullptr};

@@ -112,6 +112,14 @@ HeteroExpertStats HeteroExperts::stats() const noexcept {
     out.capacity_residency_ratio = compute_capacity_residency_ratio();
     out.occupied_residency_ratio = compute_occupied_residency_ratio();
     compute_p0_io_percentiles(out.p0_nvme_p50_ms, out.p0_nvme_p95_ms);
+    out.nvme_uring_submits = stats_.nvme_uring_submits;
+    out.nvme_uring_reqs = stats_.nvme_uring_reqs;
+    if (source_) {
+        out.aos_cache_active = source_->has_aos_cache();
+        out.aos_direct_io_active = source_->aos_direct_io_active();
+        out.aos_reads = source_->aos_reads();
+        out.aos_bytes = source_->aos_bytes();
+    }
     out.prefill_direct_reads = prefill_direct_reads_.load(std::memory_order_relaxed);
     out.prefill_direct_bytes = prefill_direct_bytes_.load(std::memory_order_relaxed);
     out.prefill_buffered_reads = prefill_buffered_reads_.load(std::memory_order_relaxed);
@@ -255,6 +263,10 @@ std::string HeteroExperts::summary_json() const {
         << ",\"nvme_coalesced_blocks\":" << stats_.nvme_coalesced_blocks
         << ",\"nvme_uring_submits\":" << stats_.nvme_uring_submits
         << ",\"nvme_uring_reqs\":" << stats_.nvme_uring_reqs
+        << ",\"aos_cache_active\":" << ((source_ && source_->has_aos_cache()) ? "true" : "false")
+        << ",\"aos_direct_io_active\":" << ((source_ && source_->aos_direct_io_active()) ? "true" : "false")
+        << ",\"aos_reads\":" << (source_ ? source_->aos_reads() : 0ULL)
+        << ",\"aos_bytes\":" << (source_ ? source_->aos_bytes() : 0ULL)
         << ",\"direct_io_mode\":\"" << io_direct_mode_name(direct_io_mode_) << "\""
         << ",\"prefill_direct_reads\":" << prefill_direct_reads_.load(std::memory_order_relaxed)
         << ",\"prefill_direct_bytes\":" << prefill_direct_bytes_.load(std::memory_order_relaxed)

@@ -304,11 +304,19 @@ bool HeteroExperts::on_copy_slot_map(ggml_backend_t backend, const ggml_tensor *
 
         const int n_nodes = ggml_graph_n_nodes(graph);
         const ggml_tensor * lookup = nullptr;
-        for (int i = 0; i < n_nodes; ++i) {
-            const ggml_tensor * node = ggml_graph_node(graph, i);
-            if (node->op == GGML_OP_GET_ROWS && node->src[0] == dst) {
-                lookup = node;
-                break;
+        if (n_nodes > 0) {
+            int start = last_lookup_node_idx_;
+            if (start < 0 || start >= n_nodes) {
+                start = 0;
+            }
+            for (int off = 0; off < n_nodes; ++off) {
+                const int idx = (start + off < n_nodes) ? (start + off) : (start + off - n_nodes);
+                const ggml_tensor * node = ggml_graph_node(graph, idx);
+                if (node->op == GGML_OP_GET_ROWS && node->src[0] == dst) {
+                    lookup = node;
+                    last_lookup_node_idx_ = (idx + 1 < n_nodes) ? (idx + 1) : 0;
+                    break;
+                }
             }
         }
         if (!lookup || !lookup->src[1]) {
@@ -1525,18 +1533,33 @@ void HeteroExperts::execute_demand_miss_uploads(ggml_backend_t backend,
                 } else {
                     ensure_pre_verified();
                     any_nvme_this_layer = true;
-                    for (std::size_t r = 0; r < 3; ++r) {
-                        if (cls.role_bytes[r] == 0) continue;
-                        read_role_from_source(il, mp.expert, r, role_ptrs[r], nullptr,
-                                              cls.role_bytes[r], 0,
-                                              use_direct_io_for_phase(batch_phase_), batch_phase_);
+                    if (source_->has_aos_expert(il, mp.expert)) {
+                        read_expert_from_source(il, mp.expert, role_ptrs, {nullptr, nullptr, nullptr},
+                                                cls.role_bytes, 0,
+                                                use_direct_io_for_phase(batch_phase_), batch_phase_);
                         if (use_async_h2d) {
-                            submit_h2d_role(mp, r, role_ptrs[r]);
-                            ++stats_.per_role_h2d_submits;
+                            for (std::size_t r = 0; r < 3; ++r) {
+                                if (cls.role_bytes[r] == 0) continue;
+                                submit_h2d_role(mp, r, role_ptrs[r]);
+                                ++stats_.per_role_h2d_submits;
+                            }
+                        } else {
+                            submit_h2d_expert_masked(mp, role_ptrs, 0);
                         }
-                    }
-                    if (!use_async_h2d) {
-                        submit_h2d_expert_masked(mp, role_ptrs, 0);
+                    } else {
+                        for (std::size_t r = 0; r < 3; ++r) {
+                            if (cls.role_bytes[r] == 0) continue;
+                            read_role_from_source(il, mp.expert, r, role_ptrs[r], nullptr,
+                                                  cls.role_bytes[r], 0,
+                                                  use_direct_io_for_phase(batch_phase_), batch_phase_);
+                            if (use_async_h2d) {
+                                submit_h2d_role(mp, r, role_ptrs[r]);
+                                ++stats_.per_role_h2d_submits;
+                            }
+                        }
+                        if (!use_async_h2d) {
+                            submit_h2d_expert_masked(mp, role_ptrs, 0);
+                        }
                     }
                     ++stats_.nvme_reads;
                     stats_.nvme_blocks_read += active_roles;
@@ -1605,6 +1628,7 @@ void HeteroExperts::execute_demand_miss_uploads(ggml_backend_t backend,
                     std::size_t read_len = 0;
                     unsigned char * buf_ptr = nullptr;
                     bool direct_into_dst = false;
+                    bool is_direct = false;
                 };
                 std::vector<UringInFlight> slots(qd);
                 std::vector<std::size_t> free_slots;
@@ -1658,17 +1682,20 @@ void HeteroExperts::execute_demand_miss_uploads(ggml_backend_t backend,
                     while (next_g < n_groups && !free_slots.empty()) {
                         const std::size_t slot = free_slots.back();
                         const auto & grp = wave_coalesced_groups_[next_g];
-                        const int fd = use_direct
-                            ? source_->shard_direct_fd(grp.shard)
-                            : source_->shard_fd(grp.shard);
-                        const std::uint64_t read_off = use_direct ? (grp.offset & ~page_mask) : grp.offset;
+                        const bool grp_direct = grp.from_aos
+                            ? (use_direct && source_->aos_direct_io_active())
+                            : (use_direct && source_->has_direct_io());
+                        const int fd = grp.from_aos
+                            ? (grp_direct ? source_->aos_direct_fd() : source_->aos_fd())
+                            : (grp_direct ? source_->shard_direct_fd(grp.shard) : source_->shard_fd(grp.shard));
+                        const std::uint64_t read_off = grp_direct ? (grp.offset & ~page_mask) : grp.offset;
                         const std::size_t head = static_cast<std::size_t>(grp.offset - read_off);
                         const std::size_t need_end = capacity_add(head, grp.span_bytes);
-                        const std::size_t read_len = use_direct ? align_up_sz(need_end, page) : grp.span_bytes;
+                        const std::size_t read_len = grp_direct ? align_up_sz(need_end, page) : grp.span_bytes;
 
                         unsigned char * dst_buf = nullptr;
                         bool direct_into_dst = false;
-                        if (!use_direct && grp.items.size() == 1) {
+                        if (!grp_direct && grp.items.size() == 1 && !grp.from_aos) {
                             const auto & it = grp.items[0];
                             const auto & lease = wave_retain_leases_[it.item_idx];
                             unsigned char * hs_dst = lease.valid() ? lease.dest_ptrs()[it.role_idx] : nullptr;
@@ -1680,7 +1707,27 @@ void HeteroExperts::execute_demand_miss_uploads(ggml_backend_t backend,
                             };
                             dst_buf = hs_dst ? hs_dst : role_ptrs[it.role_idx];
                             direct_into_dst = true;
-                        } else {
+                        } else if (!grp_direct && grp.from_aos && !wave_use_metal_direct_ &&
+                                   head == 0 && !grp.items.empty() && read_len <= staging_slot_stride_) {
+                            const std::size_t slot0 = grp.items[0].staging_slot;
+                            const std::size_t item0 = grp.items[0].item_idx;
+                            unsigned char * st0 = staging_base_ + slot0 * staging_slot_stride_;
+                            const std::array<std::size_t, 3> st_role_off = {
+                                0, cls.role_bytes[0], cls.role_bytes[0] + cls.role_bytes[1]};
+                            bool all_match = true;
+                            for (const auto & it : grp.items) {
+                                if (it.staging_slot != slot0 || it.item_idx != item0 ||
+                                    it.rel_offset != st_role_off[it.role_idx]) {
+                                    all_match = false;
+                                    break;
+                                }
+                            }
+                            if (all_match) {
+                                dst_buf = st0;
+                                direct_into_dst = true;
+                            }
+                        }
+                        if (!direct_into_dst) {
                             const std::size_t alloc_need = read_len + page;
                             if (uring_bounces_[slot].size() < alloc_need) {
                                 uring_bounces_[slot].resize(alloc_need);
@@ -1696,7 +1743,8 @@ void HeteroExperts::execute_demand_miss_uploads(ggml_backend_t backend,
                             break;
                         }
                         free_slots.pop_back();
-                        slots[slot] = UringInFlight{next_g, head, need_end, read_len, dst_buf, direct_into_dst};
+                        slots[slot] = UringInFlight{
+                            next_g, head, need_end, read_len, dst_buf, direct_into_dst, grp_direct};
                         ++next_g;
                         ++in_flight;
                         ++queued_now;
@@ -1733,7 +1781,10 @@ void HeteroExperts::execute_demand_miss_uploads(ggml_backend_t backend,
                             }
                             continue;
                         }
-                        record_phase_io(batch_phase_, use_direct, 1, inf.read_len);
+                        record_phase_io(batch_phase_, inf.is_direct, 1, inf.read_len);
+                        if (grp.from_aos) {
+                            source_->record_aos_read(1, inf.read_len);
+                        }
                         try {
                             const unsigned char * base_hot = inf.buf_ptr + inf.head;
                             for (const auto & it : grp.items) {
@@ -1749,6 +1800,8 @@ void HeteroExperts::execute_demand_miss_uploads(ggml_backend_t backend,
                                 if (inf.direct_into_dst) {
                                     if (hs_dst && hs_dst == inf.buf_ptr) {
                                         std::memcpy(role_ptrs[it.role_idx], hs_dst, it.bytes);
+                                    } else if (hs_dst) {
+                                        std::memcpy(hs_dst, role_ptrs[it.role_idx], it.bytes);
                                     }
                                 } else {
                                     std::memcpy(role_ptrs[it.role_idx], src_hot, it.bytes);
@@ -1996,19 +2049,37 @@ void HeteroExperts::execute_demand_miss_uploads(ggml_backend_t backend,
                     if (mp.retain_hs && host_hs_pool_ && host_hs_pool_->supports_layer(il)) {
                         lease = host_hs_pool_->acquire_retain_slot(il, mp.expert, mp.prefer_warm_hs);
                     }
-                    for (std::size_t r = 0; r < 3; ++r) {
-                        if (cls.role_bytes[r] == 0) continue;
-                        unsigned char * hs_dst = lease.valid() ? lease.dest_ptrs()[r] : nullptr;
-                        read_role_from_source(il, mp.expert, r, role_ptrs[r], hs_dst,
-                                              cls.role_bytes[r], 0,
-                                              use_direct_io_for_phase(batch_phase_), batch_phase_);
+                    if (source_->has_aos_expert(il, mp.expert)) {
+                        const std::array<unsigned char *, 3> hs_ptrs = lease.valid()
+                            ? lease.dest_ptrs()
+                            : std::array<unsigned char *, 3>{nullptr, nullptr, nullptr};
+                        read_expert_from_source(il, mp.expert, role_ptrs, hs_ptrs,
+                                                cls.role_bytes, 0,
+                                                use_direct_io_for_phase(batch_phase_), batch_phase_);
                         if (use_async_h2d) {
-                            submit_h2d_role(mp, r, role_ptrs[r]);
-                            ++stats_.per_role_h2d_submits;
+                            for (std::size_t r = 0; r < 3; ++r) {
+                                if (cls.role_bytes[r] == 0) continue;
+                                submit_h2d_role(mp, r, role_ptrs[r]);
+                                ++stats_.per_role_h2d_submits;
+                            }
+                        } else {
+                            submit_h2d_expert_masked(mp, role_ptrs, 0);
                         }
-                    }
-                    if (!use_async_h2d) {
-                        submit_h2d_expert_masked(mp, role_ptrs, 0);
+                    } else {
+                        for (std::size_t r = 0; r < 3; ++r) {
+                            if (cls.role_bytes[r] == 0) continue;
+                            unsigned char * hs_dst = lease.valid() ? lease.dest_ptrs()[r] : nullptr;
+                            read_role_from_source(il, mp.expert, r, role_ptrs[r], hs_dst,
+                                                  cls.role_bytes[r], 0,
+                                                  use_direct_io_for_phase(batch_phase_), batch_phase_);
+                            if (use_async_h2d) {
+                                submit_h2d_role(mp, r, role_ptrs[r]);
+                                ++stats_.per_role_h2d_submits;
+                            }
+                        }
+                        if (!use_async_h2d) {
+                            submit_h2d_expert_masked(mp, role_ptrs, 0);
+                        }
                     }
                     if (lease.valid()) {
                         lease.commit();

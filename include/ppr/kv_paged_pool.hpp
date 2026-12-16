@@ -495,6 +495,15 @@ private:
     std::uint64_t sparse_decode_steps_ = 0;
     std::uint64_t summaries_built_total_ = 0;
     std::uint64_t cold_demotions_total_ = 0;
+
+    // P1-2: Reusable scratch buffers guarded by mu_ (0 steady-state heap allocations).
+    mutable std::vector<std::size_t> scratch_pinned_;
+    mutable std::vector<std::size_t> scratch_middle_;
+    mutable std::vector<std::pair<std::int32_t, std::int32_t>> scratch_pc_a_;
+    mutable std::vector<std::pair<std::int32_t, std::int32_t>> scratch_pc_b_;
+    mutable std::vector<std::uint16_t> scratch_cell_epoch_;
+    mutable std::uint16_t scratch_cell_stamp_ = 0;
+    mutable std::unordered_set<std::int32_t> scratch_cell_overflow_seen_;
 };
 
 // Thread-local RAII binder passing validated B2 paged config into model.create_memory() -> llama_kv_cache

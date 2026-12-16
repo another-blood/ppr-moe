@@ -1253,13 +1253,20 @@ bool serialize_slot_blob_impl(const KvB3ColdPageStore::LayerStore & ls,
     return true;
 }
 
-bool parse_slot_blob_impl(KvB3ColdPageStore::LayerStore & ls,
-                          std::uint8_t expected_k_bits,
-                          std::uint8_t expected_v_bits,
-                          std::uint32_t expected_page_tokens,
-                          std::uint32_t cold_slot,
-                          const std::uint8_t * blob,
-                          std::size_t blob_size) {
+bool parse_slot_blob_view_impl(const KvB3ColdPageStore::LayerStore & ls,
+                               std::uint8_t expected_k_bits,
+                               std::uint8_t expected_v_bits,
+                               std::uint32_t expected_page_tokens,
+                               const std::uint8_t * blob,
+                               std::size_t blob_size,
+                               const std::uint8_t *& out_k_ptr,
+                               std::size_t & out_k_bytes,
+                               const std::uint8_t *& out_v_ptr,
+                               std::size_t & out_v_bytes) {
+    out_k_ptr = nullptr;
+    out_k_bytes = 0;
+    out_v_ptr = nullptr;
+    out_v_bytes = 0;
     if (!blob || blob_size < sizeof(B3BlobHeader)) {
         return false;
     }
@@ -1278,9 +1285,33 @@ bool parse_slot_blob_impl(KvB3ColdPageStore::LayerStore & ls,
         (ls.v_page_bytes > 0 && hdr.v_bytes != 0 && hdr.v_bytes != ls.v_page_bytes)) {
         return false;
     }
-    ls.k_pages[cold_slot].assign(blob + sizeof(hdr), blob + sizeof(hdr) + hdr.k_bytes);
+    out_k_ptr = blob + sizeof(hdr);
+    out_k_bytes = hdr.k_bytes;
     if (hdr.v_bytes > 0) {
-        ls.v_pages[cold_slot].assign(blob + sizeof(hdr) + hdr.k_bytes, blob + blob_size);
+        out_v_ptr = blob + sizeof(hdr) + hdr.k_bytes;
+        out_v_bytes = hdr.v_bytes;
+    }
+    return true;
+}
+
+bool parse_slot_blob_impl(KvB3ColdPageStore::LayerStore & ls,
+                          std::uint8_t expected_k_bits,
+                          std::uint8_t expected_v_bits,
+                          std::uint32_t expected_page_tokens,
+                          std::uint32_t cold_slot,
+                          const std::uint8_t * blob,
+                          std::size_t blob_size) {
+    const std::uint8_t * k_ptr = nullptr;
+    const std::uint8_t * v_ptr = nullptr;
+    std::size_t k_bytes = 0;
+    std::size_t v_bytes = 0;
+    if (!parse_slot_blob_view_impl(ls, expected_k_bits, expected_v_bits, expected_page_tokens,
+                                   blob, blob_size, k_ptr, k_bytes, v_ptr, v_bytes)) {
+        return false;
+    }
+    ls.k_pages[cold_slot].assign(k_ptr, k_ptr + k_bytes);
+    if (v_bytes > 0) {
+        ls.v_pages[cold_slot].assign(v_ptr, v_ptr + v_bytes);
     } else {
         ls.v_pages[cold_slot].clear();
     }
@@ -1465,6 +1496,7 @@ KvB3WarmLruLayer::KvB3WarmLruLayer(std::uint32_t capacity) {
 
 void KvB3WarmLruLayer::reset(std::uint32_t capacity) {
     capacity_ = capacity;
+    ++eviction_gen_;
     warm_to_cold_.assign(capacity_, kInvalidSlot);
     cold_to_warm_.clear();
     cold_to_warm_.reserve(capacity_ * 2 + 1);
@@ -1474,6 +1506,13 @@ void KvB3WarmLruLayer::reset(std::uint32_t capacity) {
         lru_order_.push_back(w);
         warm_pos_[w] = std::prev(lru_order_.end());
     }
+    scratch_unique_req_.clear();
+    scratch_unique_req_.reserve(capacity_);
+    scratch_missed_unique_.clear();
+    scratch_missed_unique_.reserve(capacity_);
+    scratch_protected_epoch_.assign(capacity_, 0ULL);
+    scratch_seen_.clear();
+    scratch_epoch_ = 0;
 }
 
 void KvB3WarmLruLayer::clear() {
@@ -1500,6 +1539,7 @@ void KvB3WarmLruLayer::invalidate_cold_slot(std::uint32_t cold_slot) {
         warm_to_cold_[w] = kInvalidSlot;
         lru_order_.splice(lru_order_.end(), lru_order_, warm_pos_[w]); // move freed slot to LRU tail
     }
+    ++eviction_gen_;
 }
 
 bool KvB3WarmLruLayer::resolve_batch(const std::vector<std::uint32_t> & required_cold_slots,
@@ -1516,45 +1556,66 @@ bool KvB3WarmLruLayer::resolve_batch(const std::vector<std::uint32_t> & required
         return false;
     }
 
-    // Deduplicate required cold slots while preserving order.
-    std::vector<std::uint32_t> unique_req;
-    unique_req.reserve(required_cold_slots.size());
-    std::unordered_map<std::uint32_t, std::uint8_t> seen;
-    seen.reserve(required_cold_slots.size() * 2 + 1);
-    for (std::uint32_t cs : required_cold_slots) {
-        if (seen.emplace(cs, 1u).second) {
-            unique_req.push_back(cs);
+    // P0-2: Deduplicate required cold slots while preserving order with 0 steady-state heap allocations.
+    scratch_unique_req_.clear();
+    if (required_cold_slots.size() <= 64u) {
+        for (std::uint32_t cs : required_cold_slots) {
+            bool dup = false;
+            for (std::uint32_t prev : scratch_unique_req_) {
+                if (prev == cs) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                scratch_unique_req_.push_back(cs);
+            }
+        }
+    } else {
+        scratch_seen_.clear();
+        for (std::uint32_t cs : required_cold_slots) {
+            if (scratch_seen_.insert(cs).second) {
+                scratch_unique_req_.push_back(cs);
+            }
         }
     }
-    if (unique_req.size() > capacity_) {
+    if (scratch_unique_req_.size() > capacity_) {
         return false;
     }
 
     // Pass 1: Protect all warm slots that already hold a cold slot in this batch & mark them MRU.
-    std::vector<std::uint8_t> protected_warm(capacity_, 0u);
-    std::vector<std::uint32_t> missed_unique;
-    missed_unique.reserve(unique_req.size());
+    if (scratch_protected_epoch_.size() < capacity_) {
+        scratch_protected_epoch_.assign(capacity_, 0ULL);
+        scratch_epoch_ = 0;
+    }
+    if (++scratch_epoch_ == 0ULL) {
+        std::fill(scratch_protected_epoch_.begin(), scratch_protected_epoch_.end(), 0ULL);
+        scratch_epoch_ = 1ULL;
+    }
+    const std::uint64_t prot_stamp = scratch_epoch_;
+
+    scratch_missed_unique_.clear();
     std::uint64_t hits = 0;
     std::uint64_t misses = 0;
-    for (std::uint32_t cs : unique_req) {
+    for (std::uint32_t cs : scratch_unique_req_) {
         const auto it = cold_to_warm_.find(cs);
         if (it != cold_to_warm_.end()) {
             const std::uint32_t w = it->second;
-            protected_warm[w] = 1u;
+            scratch_protected_epoch_[w] = prot_stamp;
             lru_order_.splice(lru_order_.begin(), lru_order_, warm_pos_[w]);
             ++hits;
         } else {
-            missed_unique.push_back(cs);
+            scratch_missed_unique_.push_back(cs);
             ++misses;
         }
     }
 
     // Pass 2: Allocate free or LRU non-protected warm slots for each missed unique cold slot.
-    for (std::uint32_t cs : missed_unique) {
+    for (std::uint32_t cs : scratch_missed_unique_) {
         std::uint32_t victim = kInvalidSlot;
         for (auto rit = lru_order_.rbegin(); rit != lru_order_.rend(); ++rit) {
             const std::uint32_t cand = *rit;
-            if (!protected_warm[cand]) {
+            if (scratch_protected_epoch_[cand] != prot_stamp) {
                 victim = cand;
                 break;
             }
@@ -1565,10 +1626,11 @@ bool KvB3WarmLruLayer::resolve_batch(const std::vector<std::uint32_t> & required
         const std::uint32_t prev_cold = warm_to_cold_[victim];
         if (prev_cold != kInvalidSlot) {
             cold_to_warm_.erase(prev_cold);
+            ++eviction_gen_;
         }
         warm_to_cold_[victim] = cs;
         cold_to_warm_[cs] = victim;
-        protected_warm[victim] = 1u;
+        scratch_protected_epoch_[victim] = prot_stamp;
         lru_order_.splice(lru_order_.begin(), lru_order_, warm_pos_[victim]);
         out_misses.push_back(Miss{cs, victim});
     }
@@ -1599,6 +1661,7 @@ bool KvB3WarmLruLayer::touch_or_allocate(std::uint32_t cold_slot, std::uint32_t 
     const std::uint32_t prev_cold = warm_to_cold_[victim];
     if (prev_cold != kInvalidSlot) {
         cold_to_warm_.erase(prev_cold);
+        ++eviction_gen_;
     }
     warm_to_cold_[victim] = cold_slot;
     cold_to_warm_[cold_slot] = victim;
@@ -1627,7 +1690,7 @@ void KvB3ColdPageStore::register_layer(std::int32_t il,
             ", n_embd_v_gqa=" + std::to_string(n_embd_v_gqa) +
             "); q3_ppr/q2_ppr require K > 0 and K/V divisible by 32");
     }
-    std::lock_guard<std::mutex> lock(mu_);
+    std::unique_lock<std::shared_mutex> lock(mu_);
     auto ls = std::make_unique<LayerStore>();
     ls->il = il;
     ls->n_embd_k_gqa = n_embd_k_gqa;
@@ -1661,7 +1724,7 @@ void KvB3ColdPageStore::register_layer(std::int32_t il,
 void KvB3ColdPageStore::enable_disk_spill(std::shared_ptr<KvSpillArena> arena,
                                           std::uint64_t ram_cap_bytes,
                                           std::uint64_t staging_cap_bytes) {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::unique_lock<std::shared_mutex> lock(mu_);
     spill_arena_ = std::move(arena);
     ram_cap_bytes_ = ram_cap_bytes;
     staging_cap_bytes_ = staging_cap_bytes;
@@ -1682,7 +1745,7 @@ void KvB3ColdPageStore::enable_disk_spill(std::shared_ptr<KvSpillArena> arena,
 }
 
 void KvB3ColdPageStore::enable_host_warm_cache(std::uint32_t warm_pages_per_layer) {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::unique_lock<std::shared_mutex> lock(mu_);
     host_warm_pages_ = warm_pages_per_layer;
     for (auto & kv : layers_) {
         auto & ls = *kv.second;
@@ -1705,6 +1768,107 @@ void KvB3ColdPageStore::enable_host_warm_cache(std::uint32_t warm_pages_per_laye
     host_warm_enabled_.store(host_warm_pages_ > 0, std::memory_order_release);
 }
 
+bool KvB3ColdPageStore::load_slot_encoded_offlock(LayerStore & ls,
+                                                  std::uint32_t slot,
+                                                  bool need_v,
+                                                  std::vector<std::uint8_t> & scratch_k,
+                                                  std::vector<std::uint8_t> & scratch_v,
+                                                  KvSegmentedRecord & disk_rec,
+                                                  const std::uint8_t *& out_k_ptr,
+                                                  const std::uint8_t *& out_v_ptr,
+                                                  bool & out_invalid) const {
+    out_k_ptr = nullptr;
+    out_v_ptr = nullptr;
+    out_invalid = false;
+    if (slot >= total_pages_) {
+        out_invalid = true;
+        return false;
+    }
+
+    std::uint64_t handle = 0;
+    std::uint64_t gen = 0;
+    std::shared_ptr<KvSpillArena> arena;
+    {
+        std::shared_lock<std::shared_mutex> slock(mu_);
+        if (!ls.valid[slot]) {
+            out_invalid = true;
+            return false;
+        }
+        if (ls.in_ram[slot]) {
+            const std::size_t k_need = static_cast<std::size_t>(page_tokens_) * ls.k_row_bytes;
+            if (ls.k_pages[slot].size() < k_need) {
+                return false;
+            }
+            scratch_k.assign(ls.k_pages[slot].begin(), ls.k_pages[slot].end());
+            out_k_ptr = scratch_k.data();
+            if (need_v && ls.n_embd_v_gqa > 0 && !ls.v_pages[slot].empty()) {
+                scratch_v.assign(ls.v_pages[slot].begin(), ls.v_pages[slot].end());
+                out_v_ptr = scratch_v.data();
+            }
+            return true;
+        }
+        handle = ls.disk_handle[slot];
+        gen = ls.slot_gen[slot];
+        arena = spill_arena_;
+    }
+
+    // P0-1: Off-lock disk restore + SHA-256 verification (allows full multi-thread SSD parallelism).
+    if (handle == 0 || !arena || !arena->enabled()) {
+        return false;
+    }
+    bool from_ram = false;
+    if (!arena->restore(handle, disk_rec, &from_ram, /*consume_ephemeral=*/false)) {
+        return false;
+    }
+    const std::uint8_t * k_ptr = nullptr;
+    const std::uint8_t * v_ptr = nullptr;
+    std::size_t k_bytes = 0;
+    std::size_t v_bytes = 0;
+    if (!parse_slot_blob_view_impl(ls, k_bits_, v_bits_, page_tokens_,
+                                   disk_rec.main_data.data(), disk_rec.main_data.size(),
+                                   k_ptr, k_bytes, v_ptr, v_bytes)) {
+        return false;
+    }
+    if (k_bytes < static_cast<std::size_t>(page_tokens_) * ls.k_row_bytes) {
+        return false;
+    }
+    const std::uint64_t page_bytes = static_cast<std::uint64_t>(k_bytes + v_bytes);
+
+    // Briefly acquire exclusive lock to record stats and optionally cache reloaded compressed page
+    // in RAM while strictly preserving A2 (resident_ram_bytes_ <= ram_cap_bytes_ on return).
+    {
+        std::unique_lock<std::shared_mutex> ulock(mu_);
+        disk_reloads_total_.fetch_add(1u, std::memory_order_relaxed);
+        if (page_bytes > peak_reload_workspace_bytes_) {
+            peak_reload_workspace_bytes_ = page_bytes;
+        }
+        if (ls.valid[slot] && ls.slot_gen[slot] == gen && !ls.in_ram[slot]) {
+            if (ram_cap_bytes_ == 0ULL || page_bytes <= ram_cap_bytes_) {
+                ls.k_pages[slot].assign(k_ptr, k_ptr + k_bytes);
+                if (v_bytes > 0) {
+                    ls.v_pages[slot].assign(v_ptr, v_ptr + v_bytes);
+                } else {
+                    std::vector<std::uint8_t>().swap(ls.v_pages[slot]);
+                }
+                ls.in_ram[slot] = 1u;
+                resident_ram_bytes_ += page_bytes;
+                enqueue_fifo_if_spilling_locked(ls, slot);
+                evict_to_disk_if_needed_locked(ls.il, slot);
+                release_over_cap_reload_locked(ls, slot, /*was_reloaded=*/true);
+            } else {
+                // Zero-resident spill-through mode (ram_cap < 1 page): decode directly from disk_rec
+                // without exceeding ram_cap_bytes_.
+                reload_transient_drops_.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    out_k_ptr = k_ptr;
+    out_v_ptr = (need_v && v_ptr && v_bytes >= static_cast<std::size_t>(page_tokens_) * ls.v_row_bytes)
+        ? v_ptr : nullptr;
+    return true;
+}
+
 bool KvB3ColdPageStore::decode_page_kv_f16(std::int32_t il,
                                            std::uint32_t cold_slot,
                                            std::uint16_t * dst_k_f16,
@@ -1715,77 +1879,252 @@ bool KvB3ColdPageStore::decode_page_kv_f16(std::int32_t il,
     const bool check_spill = spill_enabled_.load(std::memory_order_acquire);
     const auto decode_fn = get_cpu_caps().active.decode_row_f16;
     if (check_spill) {
-        std::lock_guard<std::mutex> lock(mu_);
-        auto it = layers_.find(il);
-        if (it == layers_.end() || !it->second->valid[cold_slot]) {
-            return false;
+        LayerStore * ls_ptr = nullptr;
+        {
+            std::shared_lock<std::shared_mutex> slock(mu_);
+            auto it = layers_.find(il);
+            if (it == layers_.end()) {
+                return false;
+            }
+            ls_ptr = it->second.get();
         }
-        auto & ls = *it->second;
-        bool was_reloaded = false;
-        if (!ensure_slot_in_ram_locked(ls, cold_slot, &was_reloaded)) {
-            decode_io_errors_.fetch_add(1u, std::memory_order_release);
+        auto & ls = *ls_ptr;
+        thread_local std::vector<std::uint8_t> tl_k;
+        thread_local std::vector<std::uint8_t> tl_v;
+        KvSegmentedRecord disk_rec;
+        const std::uint8_t * k_ptr = nullptr;
+        const std::uint8_t * v_ptr = nullptr;
+        bool invalid = false;
+        if (!load_slot_encoded_offlock(ls, cold_slot, dst_v_f16 != nullptr && ls.n_embd_v_gqa > 0,
+                                       tl_k, tl_v, disk_rec, k_ptr, v_ptr, invalid)) {
+            if (!invalid) {
+                decode_io_errors_.fetch_add(1u, std::memory_order_release);
+            }
             return false;
         }
         const std::size_t embd_k = ls.n_embd_k_gqa;
         const std::size_t embd_v = ls.n_embd_v_gqa;
+        const std::size_t k_row_bytes = ls.k_row_bytes;
+        const std::size_t v_row_bytes = ls.v_row_bytes;
         for (std::uint32_t t = 0; t < page_tokens_; ++t) {
-            decode_fn(ls.k_pages[cold_slot].data() + static_cast<std::size_t>(t) * ls.k_row_bytes,
-                      ls.n_embd_k_gqa, ls.k_spec, dst_k_f16 + static_cast<std::size_t>(t) * embd_k);
+            decode_fn(k_ptr + static_cast<std::size_t>(t) * k_row_bytes,
+                      embd_k, ls.k_spec, dst_k_f16 + static_cast<std::size_t>(t) * embd_k);
             if (dst_v_f16 && embd_v > 0) {
-                if (!ls.v_pages[cold_slot].empty()) {
-                    decode_fn(ls.v_pages[cold_slot].data() + static_cast<std::size_t>(t) * ls.v_row_bytes,
-                              ls.n_embd_v_gqa, ls.v_spec, dst_v_f16 + static_cast<std::size_t>(t) * embd_v);
+                if (v_ptr) {
+                    decode_fn(v_ptr + static_cast<std::size_t>(t) * v_row_bytes,
+                              embd_v, ls.v_spec, dst_v_f16 + static_cast<std::size_t>(t) * embd_v);
                 } else {
                     std::memset(dst_v_f16 + static_cast<std::size_t>(t) * embd_v, 0, embd_v * sizeof(std::uint16_t));
                 }
             }
         }
         decoded_rows_total_.fetch_add(page_tokens_, std::memory_order_relaxed);
-        release_over_cap_reload_locked(ls, cold_slot, was_reloaded);
         return true;
     }
-    std::vector<std::uint8_t> k_copy;
-    std::vector<std::uint8_t> v_copy;
-    KvB3QuantSpec k_spec {};
-    KvB3QuantSpec v_spec {};
-    std::size_t embd_k = 0;
-    std::size_t embd_v = 0;
-    std::size_t k_row_bytes = 0;
-    std::size_t v_row_bytes = 0;
-    {
-        std::lock_guard<std::mutex> lock(mu_);
-        auto it = layers_.find(il);
-        if (it == layers_.end() || !it->second->valid[cold_slot]) {
-            return false;
-        }
-        const auto & ls = *it->second;
-        if (ls.k_pages[cold_slot].size() < static_cast<std::size_t>(page_tokens_) * ls.k_row_bytes) {
-            return false;
-        }
-        k_copy = ls.k_pages[cold_slot];
-        if (dst_v_f16 && ls.n_embd_v_gqa > 0 && !ls.v_pages[cold_slot].empty()) {
-            v_copy = ls.v_pages[cold_slot];
-        }
-        k_spec = ls.k_spec;
-        v_spec = ls.v_spec;
-        embd_k = ls.n_embd_k_gqa;
-        embd_v = ls.n_embd_v_gqa;
-        k_row_bytes = ls.k_row_bytes;
-        v_row_bytes = ls.v_row_bytes;
+
+    // P0-1: Pure RAM-only zero-copy parallel decode under shared_lock (0 heap alloc, 0 memcpy).
+    std::shared_lock<std::shared_mutex> slock(mu_);
+    auto it = layers_.find(il);
+    if (it == layers_.end() || !it->second->valid[cold_slot]) {
+        return false;
     }
+    const auto & ls = *it->second;
+    if (ls.k_pages[cold_slot].size() < static_cast<std::size_t>(page_tokens_) * ls.k_row_bytes) {
+        return false;
+    }
+    const std::size_t embd_k = ls.n_embd_k_gqa;
+    const std::size_t embd_v = ls.n_embd_v_gqa;
+    const std::size_t k_row_bytes = ls.k_row_bytes;
+    const std::size_t v_row_bytes = ls.v_row_bytes;
+    const std::uint8_t * k_ptr = ls.k_pages[cold_slot].data();
+    const std::uint8_t * v_ptr = (dst_v_f16 && embd_v > 0 &&
+                                  ls.v_pages[cold_slot].size() >= static_cast<std::size_t>(page_tokens_) * v_row_bytes)
+        ? ls.v_pages[cold_slot].data() : nullptr;
     for (std::uint32_t t = 0; t < page_tokens_; ++t) {
-        decode_fn(k_copy.data() + static_cast<std::size_t>(t) * k_row_bytes,
-                  embd_k, k_spec, dst_k_f16 + static_cast<std::size_t>(t) * embd_k);
+        decode_fn(k_ptr + static_cast<std::size_t>(t) * k_row_bytes,
+                  embd_k, ls.k_spec, dst_k_f16 + static_cast<std::size_t>(t) * embd_k);
         if (dst_v_f16 && embd_v > 0) {
-            if (v_copy.size() >= static_cast<std::size_t>(page_tokens_) * v_row_bytes) {
-                decode_fn(v_copy.data() + static_cast<std::size_t>(t) * v_row_bytes,
-                          embd_v, v_spec, dst_v_f16 + static_cast<std::size_t>(t) * embd_v);
+            if (v_ptr) {
+                decode_fn(v_ptr + static_cast<std::size_t>(t) * v_row_bytes,
+                          embd_v, ls.v_spec, dst_v_f16 + static_cast<std::size_t>(t) * embd_v);
             } else {
                 std::memset(dst_v_f16 + static_cast<std::size_t>(t) * embd_v, 0, embd_v * sizeof(std::uint16_t));
             }
         }
     }
     decoded_rows_total_.fetch_add(page_tokens_, std::memory_order_relaxed);
+    return true;
+}
+
+bool KvB3ColdPageStore::decode_page_kv_f32(std::int32_t il,
+                                           std::uint32_t cold_slot,
+                                           float * dst_k_f32,
+                                           float * dst_v_f32) const {
+    if (cold_slot >= total_pages_ || !dst_k_f32) {
+        return false;
+    }
+    const bool check_spill = spill_enabled_.load(std::memory_order_acquire);
+    const auto decode_fn = get_cpu_caps().active.decode_row_f32;
+    if (check_spill) {
+        LayerStore * ls_ptr = nullptr;
+        {
+            std::shared_lock<std::shared_mutex> slock(mu_);
+            auto it = layers_.find(il);
+            if (it == layers_.end()) {
+                return false;
+            }
+            ls_ptr = it->second.get();
+        }
+        auto & ls = *ls_ptr;
+        thread_local std::vector<std::uint8_t> tl_k;
+        thread_local std::vector<std::uint8_t> tl_v;
+        KvSegmentedRecord disk_rec;
+        const std::uint8_t * k_ptr = nullptr;
+        const std::uint8_t * v_ptr = nullptr;
+        bool invalid = false;
+        if (!load_slot_encoded_offlock(ls, cold_slot, dst_v_f32 != nullptr && ls.n_embd_v_gqa > 0,
+                                       tl_k, tl_v, disk_rec, k_ptr, v_ptr, invalid)) {
+            if (!invalid) {
+                decode_io_errors_.fetch_add(1u, std::memory_order_release);
+            }
+            return false;
+        }
+        const std::size_t embd_k = ls.n_embd_k_gqa;
+        const std::size_t embd_v = ls.n_embd_v_gqa;
+        const std::size_t k_row_bytes = ls.k_row_bytes;
+        const std::size_t v_row_bytes = ls.v_row_bytes;
+        for (std::uint32_t t = 0; t < page_tokens_; ++t) {
+            decode_fn(k_ptr + static_cast<std::size_t>(t) * k_row_bytes,
+                      embd_k, ls.k_spec, dst_k_f32 + static_cast<std::size_t>(t) * embd_k);
+            if (dst_v_f32 && embd_v > 0) {
+                if (v_ptr) {
+                    decode_fn(v_ptr + static_cast<std::size_t>(t) * v_row_bytes,
+                              embd_v, ls.v_spec, dst_v_f32 + static_cast<std::size_t>(t) * embd_v);
+                } else {
+                    std::memset(dst_v_f32 + static_cast<std::size_t>(t) * embd_v, 0, embd_v * sizeof(float));
+                }
+            }
+        }
+        decoded_rows_total_.fetch_add(page_tokens_, std::memory_order_relaxed);
+        return true;
+    }
+
+    std::shared_lock<std::shared_mutex> slock(mu_);
+    auto it = layers_.find(il);
+    if (it == layers_.end() || !it->second->valid[cold_slot]) {
+        return false;
+    }
+    const auto & ls = *it->second;
+    if (ls.k_pages[cold_slot].size() < static_cast<std::size_t>(page_tokens_) * ls.k_row_bytes) {
+        return false;
+    }
+    const std::size_t embd_k = ls.n_embd_k_gqa;
+    const std::size_t embd_v = ls.n_embd_v_gqa;
+    const std::size_t k_row_bytes = ls.k_row_bytes;
+    const std::size_t v_row_bytes = ls.v_row_bytes;
+    const std::uint8_t * k_ptr = ls.k_pages[cold_slot].data();
+    const std::uint8_t * v_ptr = (dst_v_f32 && embd_v > 0 &&
+                                  ls.v_pages[cold_slot].size() >= static_cast<std::size_t>(page_tokens_) * v_row_bytes)
+        ? ls.v_pages[cold_slot].data() : nullptr;
+    for (std::uint32_t t = 0; t < page_tokens_; ++t) {
+        decode_fn(k_ptr + static_cast<std::size_t>(t) * k_row_bytes,
+                  embd_k, ls.k_spec, dst_k_f32 + static_cast<std::size_t>(t) * embd_k);
+        if (dst_v_f32 && embd_v > 0) {
+            if (v_ptr) {
+                decode_fn(v_ptr + static_cast<std::size_t>(t) * v_row_bytes,
+                          embd_v, ls.v_spec, dst_v_f32 + static_cast<std::size_t>(t) * embd_v);
+            } else {
+                std::memset(dst_v_f32 + static_cast<std::size_t>(t) * embd_v, 0, embd_v * sizeof(float));
+            }
+        }
+    }
+    decoded_rows_total_.fetch_add(page_tokens_, std::memory_order_relaxed);
+    return true;
+}
+
+bool KvB3ColdPageStore::copy_page_raw_encoded(std::int32_t il,
+                                              std::uint32_t cold_slot,
+                                              std::uint8_t * dst_k_bytes,
+                                              std::uint8_t * dst_v_bytes) const {
+    if (cold_slot >= total_pages_ || !dst_k_bytes) {
+        return false;
+    }
+    const bool check_spill = spill_enabled_.load(std::memory_order_acquire);
+    if (check_spill) {
+        LayerStore * ls_ptr = nullptr;
+        {
+            std::shared_lock<std::shared_mutex> slock(mu_);
+            auto it = layers_.find(il);
+            if (it == layers_.end()) {
+                return false;
+            }
+            ls_ptr = it->second.get();
+        }
+        auto & ls = *ls_ptr;
+        thread_local std::vector<std::uint8_t> tl_k;
+        thread_local std::vector<std::uint8_t> tl_v;
+        KvSegmentedRecord disk_rec;
+        const std::uint8_t * k_ptr = nullptr;
+        const std::uint8_t * v_ptr = nullptr;
+        bool invalid = false;
+        const bool need_v = (dst_v_bytes != nullptr && ls.v_row_bytes > 0);
+        if (!load_slot_encoded_offlock(ls, cold_slot, need_v,
+                                       tl_k, tl_v, disk_rec, k_ptr, v_ptr, invalid)) {
+            if (!invalid) {
+                decode_io_errors_.fetch_add(1u, std::memory_order_release);
+            }
+            return false;
+        }
+        const std::size_t k_page_bytes = static_cast<std::size_t>(page_tokens_) * ls.k_row_bytes;
+        const std::size_t v_page_bytes = static_cast<std::size_t>(page_tokens_) * ls.v_row_bytes;
+        std::memcpy(dst_k_bytes, k_ptr, k_page_bytes);
+        if (need_v) {
+            if (v_ptr) {
+                std::memcpy(dst_v_bytes, v_ptr, v_page_bytes);
+            } else {
+                std::memset(dst_v_bytes, 0, v_page_bytes);
+            }
+        }
+        return true;
+    }
+
+    std::shared_lock<std::shared_mutex> slock(mu_);
+    auto it = layers_.find(il);
+    if (it == layers_.end() || !it->second->valid[cold_slot]) {
+        return false;
+    }
+    const auto & ls = *it->second;
+    const std::size_t k_page_bytes = static_cast<std::size_t>(page_tokens_) * ls.k_row_bytes;
+    const std::size_t v_page_bytes = static_cast<std::size_t>(page_tokens_) * ls.v_row_bytes;
+    if (ls.k_pages[cold_slot].size() < k_page_bytes) {
+        return false;
+    }
+    std::memcpy(dst_k_bytes, ls.k_pages[cold_slot].data(), k_page_bytes);
+    if (dst_v_bytes && v_page_bytes > 0) {
+        if (ls.v_pages[cold_slot].size() >= v_page_bytes) {
+            std::memcpy(dst_v_bytes, ls.v_pages[cold_slot].data(), v_page_bytes);
+        } else {
+            std::memset(dst_v_bytes, 0, v_page_bytes);
+        }
+    }
+    return true;
+}
+
+bool KvB3ColdPageStore::get_layer_quant_spec(std::int32_t il,
+                                             KvB3QuantSpec & k_spec_out,
+                                             KvB3QuantSpec & v_spec_out,
+                                             std::size_t & k_row_bytes_out,
+                                             std::size_t & v_row_bytes_out) const noexcept {
+    std::shared_lock<std::shared_mutex> slock(mu_);
+    auto it = layers_.find(il);
+    if (it == layers_.end()) {
+        return false;
+    }
+    const auto & ls = *it->second;
+    k_spec_out = ls.k_spec;
+    v_spec_out = ls.v_spec;
+    k_row_bytes_out = ls.k_row_bytes;
+    v_row_bytes_out = ls.v_row_bytes;
     return true;
 }
 
@@ -2270,28 +2609,86 @@ void KvB3ColdPageStore::release_over_cap_reload_locked(LayerStore & ls,
     }
 }
 
-bool KvB3ColdPageStore::store_page(std::int32_t il,
-                                   std::uint32_t cold_slot,
-                                   const float * k_f32,
-                                   const float * v_f32) {
-    if (cold_slot >= total_pages_ || !k_f32) {
+bool KvB3ColdPageStore::encode_page_offlock(std::int32_t il,
+                                            const float * k_f32,
+                                            const float * v_f32,
+                                            EncodedPage & out) const {
+    if (!k_f32) {
         return false;
     }
-    std::lock_guard<std::mutex> lock(mu_);
+    KvB3QuantSpec k_spec {};
+    KvB3QuantSpec v_spec {};
+    std::uint32_t n_embd_k = 0;
+    std::uint32_t n_embd_v = 0;
+    std::size_t k_page_bytes = 0;
+    std::size_t v_page_bytes = 0;
+    {
+        std::shared_lock<std::shared_mutex> slock(mu_);
+        auto it = layers_.find(il);
+        if (it == layers_.end()) {
+            return false;
+        }
+        const auto & ls = *it->second;
+        k_spec = ls.k_spec;
+        v_spec = ls.v_spec;
+        n_embd_k = ls.n_embd_k_gqa;
+        n_embd_v = ls.n_embd_v_gqa;
+        k_page_bytes = ls.k_page_bytes;
+        v_page_bytes = ls.v_page_bytes;
+    }
+    out.k_bytes.resize(k_page_bytes);
+    kv_b3_encode_rows(k_f32, page_tokens_, n_embd_k, k_spec, out.k_bytes.data());
+    if (v_f32 && v_page_bytes > 0) {
+        out.v_bytes.resize(v_page_bytes);
+        kv_b3_encode_rows(v_f32, page_tokens_, n_embd_v, v_spec, out.v_bytes.data());
+        out.has_v = true;
+    } else {
+        out.v_bytes.clear();
+        out.has_v = false;
+    }
+    return true;
+}
+
+bool KvB3ColdPageStore::commit_preencoded_page(std::int32_t il,
+                                               std::uint32_t cold_slot,
+                                               EncodedPage && encoded) {
+    if (cold_slot >= total_pages_) {
+        return false;
+    }
+    std::unique_lock<std::shared_mutex> lock(mu_);
     auto it = layers_.find(il);
     if (it == layers_.end()) {
         return false;
     }
     auto & ls = *it->second;
-    const std::uint64_t new_bytes = ls.k_page_bytes + ((v_f32 && ls.v_page_bytes > 0) ? ls.v_page_bytes : 0ULL);
+    if (encoded.k_bytes.size() != ls.k_page_bytes) {
+        return false;
+    }
+    if (encoded.has_v && ls.v_page_bytes > 0 && encoded.v_bytes.size() != ls.v_page_bytes) {
+        return false;
+    }
+    const std::uint64_t new_bytes = encoded.k_bytes.size() +
+        ((encoded.has_v && ls.v_page_bytes > 0) ? encoded.v_bytes.size() : 0ULL);
     const std::uint64_t prev_ram = ls.in_ram[cold_slot]
         ? (ls.k_pages[cold_slot].size() + ls.v_pages[cold_slot].size())
         : 0ULL;
-    const std::uint64_t additional = (new_bytes > prev_ram) ? (new_bytes - prev_ram) : 0ULL;
+    const bool spill_active = (spill_arena_ && spill_arena_->enabled() && ram_cap_bytes_ > 0ULL);
+    const bool spill_through = spill_active && (new_bytes > ram_cap_bytes_);
     // P1-1: Enforce bounded cold-page RAM budget BEFORE admitting a new page. If both RAM cap
     // and disk arena are full, reject admission while leaving all previously accepted pages intact.
-    if (!ensure_ram_headroom_for_store_locked(additional, il, cold_slot)) {
-        return false;
+    if (spill_through) {
+        // Sub-page RAM cap: evict all other resident pages first; fail before touching this slot if disk is full.
+        if (resident_ram_bytes_ > prev_ram) {
+            evict_to_disk_down_to_locked(prev_ram, il, cold_slot);
+        }
+        if (resident_ram_bytes_ > prev_ram) {
+            return false;
+        }
+    } else {
+        const std::uint64_t additional = (new_bytes > prev_ram) ? (new_bytes - prev_ram) : 0ULL;
+        if (!ensure_ram_headroom_for_store_locked(additional, il, cold_slot)) {
+            return false;
+        }
     }
     if (ls.in_ram[cold_slot]) {
         const std::uint64_t prev = ls.k_pages[cold_slot].size() + ls.v_pages[cold_slot].size();
@@ -2305,11 +2702,9 @@ bool KvB3ColdPageStore::store_page(std::int32_t il,
     ls.slot_gen[cold_slot] += 1ULL;
     reap_committed_async_locked();
 
-    ls.k_pages[cold_slot].resize(ls.k_page_bytes);
-    kv_b3_encode_rows(k_f32, page_tokens_, ls.n_embd_k_gqa, ls.k_spec, ls.k_pages[cold_slot].data());
-    if (v_f32 && ls.v_page_bytes > 0) {
-        ls.v_pages[cold_slot].resize(ls.v_page_bytes);
-        kv_b3_encode_rows(v_f32, page_tokens_, ls.n_embd_v_gqa, ls.v_spec, ls.v_pages[cold_slot].data());
+    ls.k_pages[cold_slot] = std::move(encoded.k_bytes);
+    if (encoded.has_v && ls.v_page_bytes > 0) {
+        ls.v_pages[cold_slot] = std::move(encoded.v_bytes);
     } else {
         std::vector<std::uint8_t>().swap(ls.v_pages[cold_slot]);
     }
@@ -2349,13 +2744,27 @@ bool KvB3ColdPageStore::store_page(std::int32_t il,
     return true;
 }
 
+bool KvB3ColdPageStore::store_page(std::int32_t il,
+                                   std::uint32_t cold_slot,
+                                   const float * k_f32,
+                                   const float * v_f32) {
+    if (cold_slot >= total_pages_ || !k_f32) {
+        return false;
+    }
+    EncodedPage encoded;
+    if (!encode_page_offlock(il, k_f32, v_f32, encoded)) {
+        return false;
+    }
+    return commit_preencoded_page(il, cold_slot, std::move(encoded));
+}
+
 bool KvB3ColdPageStore::store_page_k(std::int32_t il,
                                      std::uint32_t cold_slot,
                                      const float * k_f32) {
     if (cold_slot >= total_pages_ || !k_f32) {
         return false;
     }
-    std::lock_guard<std::mutex> lock(mu_);
+    std::unique_lock<std::shared_mutex> lock(mu_);
     auto it = layers_.find(il);
     if (it == layers_.end()) {
         return false;
@@ -2436,7 +2845,7 @@ bool KvB3ColdPageStore::store_page_v(std::int32_t il,
     if (cold_slot >= total_pages_) {
         return false;
     }
-    std::lock_guard<std::mutex> lock(mu_);
+    std::unique_lock<std::shared_mutex> lock(mu_);
     auto it = layers_.find(il);
     if (it == layers_.end()) {
         return false;
@@ -2674,19 +3083,17 @@ void KvB3ColdPageStore::decode_rows_planar_f16(const LayerGatherCtx & ctx,
                 r = r_end_page;
                 continue;
             }
-            std::lock_guard<std::mutex> lock(mu_);
-            if (!ls.valid[slot]) {
-                for (std::uint32_t j = r; j < r_end_page; ++j) {
-                    std::memset(k_base + static_cast<std::size_t>(j) * embd_k, 0, embd_k * sizeof(std::uint16_t));
-                    if (embd_v > 0) std::memset(v_base + static_cast<std::size_t>(j) * embd_v, 0, embd_v * sizeof(std::uint16_t));
+            thread_local std::vector<std::uint8_t> tl_k;
+            thread_local std::vector<std::uint8_t> tl_v;
+            KvSegmentedRecord disk_rec;
+            const std::uint8_t * k_ptr = nullptr;
+            const std::uint8_t * v_ptr = nullptr;
+            bool invalid = false;
+            if (!load_slot_encoded_offlock(ls, slot, embd_v > 0, tl_k, tl_v, disk_rec, k_ptr, v_ptr, invalid)) {
+                if (!invalid) {
+                    // P1-3: Valid non-padding cold page failed disk reload -> latch fail-closed error.
+                    decode_io_errors_.fetch_add(1u, std::memory_order_release);
                 }
-                r = r_end_page;
-                continue;
-            }
-            bool was_reloaded = false;
-            if (!ensure_slot_in_ram_locked(ls, slot, &was_reloaded)) {
-                // P1-3: Valid non-padding cold page failed disk reload -> latch fail-closed error.
-                decode_io_errors_.fetch_add(1u, std::memory_order_release);
                 for (std::uint32_t j = r; j < r_end_page; ++j) {
                     std::memset(k_base + static_cast<std::size_t>(j) * embd_k, 0, embd_k * sizeof(std::uint16_t));
                     if (embd_v > 0) std::memset(v_base + static_cast<std::size_t>(j) * embd_v, 0, embd_v * sizeof(std::uint16_t));
@@ -2699,23 +3106,23 @@ void KvB3ColdPageStore::decode_rows_planar_f16(const LayerGatherCtx & ctx,
                 std::uint16_t * out_k = k_base + static_cast<std::size_t>(j) * embd_k;
                 std::uint16_t * out_v = v_base + static_cast<std::size_t>(j) * embd_v;
                 decode_fn(
-                    ls.k_pages[slot].data() + static_cast<std::size_t>(off) * ls.k_row_bytes,
+                    k_ptr + static_cast<std::size_t>(off) * ls.k_row_bytes,
                     ls.n_embd_k_gqa, ls.k_spec, out_k);
-                if (embd_v > 0 && !ls.v_pages[slot].empty()) {
+                if (embd_v > 0 && v_ptr) {
                     decode_fn(
-                        ls.v_pages[slot].data() + static_cast<std::size_t>(off) * ls.v_row_bytes,
+                        v_ptr + static_cast<std::size_t>(off) * ls.v_row_bytes,
                         ls.n_embd_v_gqa, ls.v_spec, out_v);
                 } else if (embd_v > 0) {
                     std::memset(out_v, 0, embd_v * sizeof(std::uint16_t));
                 }
             }
-            release_over_cap_reload_locked(ls, slot, was_reloaded);
             r = r_end_page;
         }
         decoded_rows_total_.fetch_add(row_end - row_begin, std::memory_order_relaxed);
         return;
     }
 
+    std::shared_lock<std::shared_mutex> slock(mu_);
     for (std::uint32_t r = row_begin; r < row_end; ++r) {
         std::uint16_t * out_k = k_base + static_cast<std::size_t>(r) * embd_k;
         std::uint16_t * out_v = v_base + static_cast<std::size_t>(r) * embd_v;
@@ -2727,7 +3134,8 @@ void KvB3ColdPageStore::decode_rows_planar_f16(const LayerGatherCtx & ctx,
         }
         const std::uint32_t slot = static_cast<std::uint32_t>(cell) / page_tokens_;
         const std::uint32_t off  = static_cast<std::uint32_t>(cell) % page_tokens_;
-        if (slot >= total_pages_ || !ls.valid[slot]) {
+        if (slot >= total_pages_ || !ls.valid[slot] || !ls.in_ram[slot] ||
+            ls.k_pages[slot].size() < static_cast<std::size_t>(page_tokens_) * ls.k_row_bytes) {
             std::memset(out_k, 0, embd_k * sizeof(std::uint16_t));
             if (embd_v > 0) std::memset(out_v, 0, embd_v * sizeof(std::uint16_t));
             continue;
@@ -2736,7 +3144,7 @@ void KvB3ColdPageStore::decode_rows_planar_f16(const LayerGatherCtx & ctx,
         decode_fn(
             ls.k_pages[slot].data() + static_cast<std::size_t>(off) * ls.k_row_bytes,
             ls.n_embd_k_gqa, ls.k_spec, out_k);
-        if (embd_v > 0 && !ls.v_pages[slot].empty()) {
+        if (embd_v > 0 && ls.v_pages[slot].size() >= static_cast<std::size_t>(page_tokens_) * ls.v_row_bytes) {
             decode_fn(
                 ls.v_pages[slot].data() + static_cast<std::size_t>(off) * ls.v_row_bytes,
                 ls.n_embd_v_gqa, ls.v_spec, out_v);
@@ -2757,7 +3165,7 @@ void KvB3ColdPageStore::decode_rows_interleaved_f16(std::int32_t il,
     }
     LayerStore * ls_ptr = nullptr;
     {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::shared_lock<std::shared_mutex> lock(mu_);
         auto it = layers_.find(il);
         if (it == layers_.end()) {
             return;
@@ -2769,8 +3177,7 @@ void KvB3ColdPageStore::decode_rows_interleaved_f16(std::int32_t il,
     const bool check_spill = spill_enabled_.load(std::memory_order_acquire);
 
     if (check_spill) {
-        // Coalesce contiguous rows belonging to the same cold page under a single lock +
-        // single disk reload + single over-cap release (avoids 64x reload storm per page).
+        // Coalesce contiguous rows belonging to the same cold page; off-lock disk reload & SIMD decode.
         std::uint32_t r = row_begin;
         while (r < row_end) {
             const std::int32_t cell = cold_cells[r];
@@ -2794,19 +3201,17 @@ void KvB3ColdPageStore::decode_rows_interleaved_f16(std::int32_t il,
                 r = r_end_page;
                 continue;
             }
-            std::lock_guard<std::mutex> lock(mu_);
-            if (!ls.valid[slot]) {
-                for (std::uint32_t j = r; j < r_end_page; ++j) {
-                    std::memset(dst_f16_interleaved + static_cast<std::size_t>(j) * row_stride,
-                                0, row_stride * sizeof(std::uint16_t));
+            thread_local std::vector<std::uint8_t> tl_k;
+            thread_local std::vector<std::uint8_t> tl_v;
+            KvSegmentedRecord disk_rec;
+            const std::uint8_t * k_ptr = nullptr;
+            const std::uint8_t * v_ptr = nullptr;
+            bool invalid = false;
+            if (!load_slot_encoded_offlock(ls, slot, ls.n_embd_v_gqa > 0, tl_k, tl_v, disk_rec, k_ptr, v_ptr, invalid)) {
+                if (!invalid) {
+                    // P1-3: Valid non-padding cold page failed disk reload -> latch fail-closed error.
+                    decode_io_errors_.fetch_add(1u, std::memory_order_release);
                 }
-                r = r_end_page;
-                continue;
-            }
-            bool was_reloaded = false;
-            if (!ensure_slot_in_ram_locked(ls, slot, &was_reloaded)) {
-                // P1-3: Valid non-padding cold page failed disk reload -> latch fail-closed error.
-                decode_io_errors_.fetch_add(1u, std::memory_order_release);
                 for (std::uint32_t j = r; j < r_end_page; ++j) {
                     std::memset(dst_f16_interleaved + static_cast<std::size_t>(j) * row_stride,
                                 0, row_stride * sizeof(std::uint16_t));
@@ -2819,23 +3224,23 @@ void KvB3ColdPageStore::decode_rows_interleaved_f16(std::int32_t il,
                 std::uint16_t * out_k = dst_f16_interleaved + static_cast<std::size_t>(j) * row_stride;
                 std::uint16_t * out_v = out_k + ls.n_embd_k_gqa;
                 kv_b3_decode_row_to_f16(
-                    ls.k_pages[slot].data() + static_cast<std::size_t>(off) * ls.k_row_bytes,
+                    k_ptr + static_cast<std::size_t>(off) * ls.k_row_bytes,
                     ls.n_embd_k_gqa, ls.k_spec, out_k);
-                if (ls.n_embd_v_gqa > 0 && !ls.v_pages[slot].empty()) {
+                if (ls.n_embd_v_gqa > 0 && v_ptr) {
                     kv_b3_decode_row_to_f16(
-                        ls.v_pages[slot].data() + static_cast<std::size_t>(off) * ls.v_row_bytes,
+                        v_ptr + static_cast<std::size_t>(off) * ls.v_row_bytes,
                         ls.n_embd_v_gqa, ls.v_spec, out_v);
                 } else if (ls.n_embd_v_gqa > 0) {
                     std::memset(out_v, 0, ls.n_embd_v_gqa * sizeof(std::uint16_t));
                 }
             }
-            release_over_cap_reload_locked(ls, slot, was_reloaded);
             r = r_end_page;
         }
         decoded_rows_total_.fetch_add(row_end - row_begin, std::memory_order_relaxed);
         return;
     }
 
+    std::shared_lock<std::shared_mutex> slock(mu_);
     for (std::uint32_t r = row_begin; r < row_end; ++r) {
         std::uint16_t * out_k = dst_f16_interleaved + static_cast<std::size_t>(r) * row_stride;
         std::uint16_t * out_v = out_k + ls.n_embd_k_gqa;
@@ -2846,14 +3251,15 @@ void KvB3ColdPageStore::decode_rows_interleaved_f16(std::int32_t il,
         }
         const std::uint32_t slot = static_cast<std::uint32_t>(cell) / page_tokens_;
         const std::uint32_t off  = static_cast<std::uint32_t>(cell) % page_tokens_;
-        if (slot >= total_pages_ || !ls.valid[slot]) {
+        if (slot >= total_pages_ || !ls.valid[slot] || !ls.in_ram[slot] ||
+            ls.k_pages[slot].size() < static_cast<std::size_t>(page_tokens_) * ls.k_row_bytes) {
             std::memset(out_k, 0, row_stride * sizeof(std::uint16_t));
             continue;
         }
         kv_b3_decode_row_to_f16(
             ls.k_pages[slot].data() + static_cast<std::size_t>(off) * ls.k_row_bytes,
             ls.n_embd_k_gqa, ls.k_spec, out_k);
-        if (ls.n_embd_v_gqa > 0 && !ls.v_pages[slot].empty()) {
+        if (ls.n_embd_v_gqa > 0 && ls.v_pages[slot].size() >= static_cast<std::size_t>(page_tokens_) * ls.v_row_bytes) {
             kv_b3_decode_row_to_f16(
                 ls.v_pages[slot].data() + static_cast<std::size_t>(off) * ls.v_row_bytes,
                 ls.n_embd_v_gqa, ls.v_spec, out_v);
@@ -2867,31 +3273,42 @@ void KvB3ColdPageStore::decode_rows_interleaved_f16(std::int32_t il,
 bool KvB3ColdPageStore::decode_page_k_f32(std::int32_t il,
                                           std::uint32_t cold_slot,
                                           std::vector<float> & k_f32_out) const {
-    std::lock_guard<std::mutex> lock(mu_);
-    auto it = layers_.find(il);
-    if (it == layers_.end() || cold_slot >= total_pages_ || !it->second->valid[cold_slot]) {
+    if (cold_slot >= total_pages_) {
         return false;
     }
-    auto & ls = *it->second;
-    bool was_reloaded = false;
-    if (!ensure_slot_in_ram_locked(ls, cold_slot, &was_reloaded)) {
+    LayerStore * ls_ptr = nullptr;
+    {
+        std::shared_lock<std::shared_mutex> slock(mu_);
+        auto it = layers_.find(il);
+        if (it == layers_.end()) {
+            return false;
+        }
+        ls_ptr = it->second.get();
+    }
+    auto & ls = *ls_ptr;
+    thread_local std::vector<std::uint8_t> tl_k;
+    thread_local std::vector<std::uint8_t> tl_v;
+    KvSegmentedRecord disk_rec;
+    const std::uint8_t * k_ptr = nullptr;
+    const std::uint8_t * v_ptr = nullptr;
+    bool invalid = false;
+    if (!load_slot_encoded_offlock(ls, cold_slot, /*need_v=*/false, tl_k, tl_v, disk_rec, k_ptr, v_ptr, invalid)) {
         return false;
     }
     k_f32_out.resize(static_cast<std::size_t>(page_tokens_) * ls.n_embd_k_gqa);
     for (std::uint32_t t = 0; t < page_tokens_; ++t) {
         kv_b3_decode_row_to_f32(
-            ls.k_pages[cold_slot].data() + static_cast<std::size_t>(t) * ls.k_row_bytes,
+            k_ptr + static_cast<std::size_t>(t) * ls.k_row_bytes,
             ls.n_embd_k_gqa, ls.k_spec,
             k_f32_out.data() + static_cast<std::size_t>(t) * ls.n_embd_k_gqa);
     }
-    release_over_cap_reload_locked(ls, cold_slot, was_reloaded);
     return true;
 }
 
 bool KvB3ColdPageStore::serialize_page_blob(std::int32_t il,
                                             std::uint32_t cold_slot,
                                             std::vector<std::uint8_t> & blob_out) const {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::unique_lock<std::shared_mutex> lock(mu_);
     auto it = layers_.find(il);
     if (it == layers_.end() || cold_slot >= total_pages_ || !it->second->valid[cold_slot]) {
         return false;
@@ -2913,7 +3330,7 @@ bool KvB3ColdPageStore::load_page_blob(std::int32_t il,
     if (cold_slot >= total_pages_) {
         return false;
     }
-    std::lock_guard<std::mutex> lock(mu_);
+    std::unique_lock<std::shared_mutex> lock(mu_);
     auto it = layers_.find(il);
     if (it == layers_.end()) {
         return false;
@@ -2982,17 +3399,17 @@ bool KvB3ColdPageStore::load_page_blob(std::int32_t il,
 }
 
 std::size_t KvB3ColdPageStore::resident_fifo_size() const noexcept {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::shared_lock<std::shared_mutex> lock(mu_);
     return resident_fifo_.size();
 }
 
 std::uint64_t KvB3ColdPageStore::resident_ram_bytes() const noexcept {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::shared_lock<std::shared_mutex> lock(mu_);
     return resident_ram_bytes_;
 }
 
 std::uint64_t KvB3ColdPageStore::resident_capacity_bytes() const noexcept {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::shared_lock<std::shared_mutex> lock(mu_);
     std::uint64_t cap = 0ULL;
     for (const auto & kv : layers_) {
         const auto & ls = *kv.second;
@@ -3007,7 +3424,7 @@ void KvB3ColdPageStore::clear_slot_all_layers(std::uint32_t cold_slot) {
     if (cold_slot >= total_pages_) {
         return;
     }
-    std::lock_guard<std::mutex> lock(mu_);
+    std::unique_lock<std::shared_mutex> lock(mu_);
     for (auto & kv : layers_) {
         auto & ls = *kv.second;
         if (ls.in_ram[cold_slot]) {
@@ -3034,7 +3451,7 @@ void KvB3ColdPageStore::clear_slot_all_layers(std::uint32_t cold_slot) {
 }
 
 void KvB3ColdPageStore::clear() {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::unique_lock<std::shared_mutex> lock(mu_);
     for (auto & kv : layers_) {
         auto & ls = *kv.second;
         for (std::uint32_t s = 0; s < total_pages_; ++s) {
@@ -3062,7 +3479,7 @@ void KvB3ColdPageStore::clear() {
 }
 
 KvB3ColdPageStore::LayerGatherCtx * KvB3ColdPageStore::layer_gather_ctx(std::int32_t il) {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::unique_lock<std::shared_mutex> lock(mu_);
     auto it = gather_ctxs_.find(il);
     if (it != gather_ctxs_.end()) {
         return it->second.get();
@@ -3083,7 +3500,7 @@ KvB3ColdPageStore::LayerGatherCtx * KvB3ColdPageStore::layer_gather_ctx(std::int
 }
 
 KvB3CodecStats KvB3ColdPageStore::stats() const noexcept {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::shared_lock<std::shared_mutex> lock(mu_);
     KvB3CodecStats st;
     st.cold_dtype = cold_dtype_;
     st.k_bits = k_bits_;

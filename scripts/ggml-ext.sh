@@ -6,6 +6,8 @@
 #   cuda:async_h2d   -> engine/ggml-ext/backends/cuda/sched-async-h2d.patch   (-DPPR_GGML_EXT_CUDA_ASYNC_H2D=ON)
 #   vulkan:async_h2d -> engine/ggml-ext/backends/vulkan/sched-async-h2d.patch (-DPPR_GGML_EXT_VULKAN_ASYNC_H2D=ON)
 #   vulkan:adreno_q4k -> engine/ggml-ext/backends/vulkan/adreno-q4k.patch     (-DPPR_GGML_EXT_VULKAN_ADRENO_Q4K=ON)
+#   hip:kv_quant_warm  -> engine/ggml-ext/backends/hip/kv-quant-warm.patch    (-DPPR_GGML_EXT_HIP_KV_QUANT_WARM=ON)
+#   cuda:kv_quant_warm -> engine/ggml-ext/backends/cuda/kv-quant-warm.patch   (-DPPR_GGML_EXT_CUDA_KV_QUANT_WARM=ON)
 
 ppr_resolve_ggml_ext() {
     local project=$1
@@ -31,6 +33,8 @@ ppr_resolve_ggml_ext() {
     local seen_cuda_async=0
     local seen_vulkan_async=0
     local seen_vulkan_adreno_q4k=0
+    local seen_hip_kv_quant_warm=0
+    local seen_cuda_kv_quant_warm=0
     for tok in $raw; do
         tok=${tok//[[:space:]]/}
         [[ -z $tok ]] && continue
@@ -86,8 +90,30 @@ ppr_resolve_ggml_ext() {
                     seen_vulkan_adreno_q4k=1
                 fi
                 ;;
+            hip:kv_quant_warm)
+                if [[ $backend != hip ]]; then
+                    echo "PPR_GGML_EXT token '$tok' requires HIP backend (got backend=$backend)." >&2
+                    exit 2
+                fi
+                if [[ $seen_hip_kv_quant_warm -eq 0 ]]; then
+                    ggml_ext_patches+=("$project/engine/ggml-ext/backends/hip/kv-quant-warm.patch")
+                    ggml_ext_cmake_flags+=(-DPPR_GGML_EXT_HIP_KV_QUANT_WARM=ON)
+                    seen_hip_kv_quant_warm=1
+                fi
+                ;;
+            cuda:kv_quant_warm)
+                if [[ $backend != cuda ]]; then
+                    echo "PPR_GGML_EXT token '$tok' requires CUDA backend (got backend=$backend)." >&2
+                    exit 2
+                fi
+                if [[ $seen_cuda_kv_quant_warm -eq 0 ]]; then
+                    ggml_ext_patches+=("$project/engine/ggml-ext/backends/cuda/kv-quant-warm.patch")
+                    ggml_ext_cmake_flags+=(-DPPR_GGML_EXT_CUDA_KV_QUANT_WARM=ON)
+                    seen_cuda_kv_quant_warm=1
+                fi
+                ;;
             *)
-                echo "Unsupported PPR_GGML_EXT token '$tok' (supported: common:sched, hip:async_h2d, cuda:async_h2d, vulkan:async_h2d, vulkan:adreno_q4k)." >&2
+                echo "Unsupported PPR_GGML_EXT token '$tok' (supported: common:sched, hip:async_h2d, cuda:async_h2d, vulkan:async_h2d, vulkan:adreno_q4k, hip:kv_quant_warm, cuda:kv_quant_warm)." >&2
                 exit 2
                 ;;
         esac

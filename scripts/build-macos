@@ -150,4 +150,4 @@ ncpu=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
     -DLLAMA_BUILD_TOOLS="$cli_server_flag" -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER="$cli_server_flag" \
     -DLLAMA_BUILD_UI=OFF -DLLAMA_BUILD_MTMD=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_LLGUIDANCE=OFF
 
-"$cmake_bin" --build "$binary_dir" --target llama ppr-inspect ppr-typec-probe ${extra_targets[@]+"${extra_targets[@]}"} --parallel "$ncpu"
+"$cmake_bin" --build "$binary_dir" --target llama ppr-inspect ppr-typec-probe ppr-pack-aos ${extra_targets[@]+"${extra_targets[@]}"} --parallel "$ncpu"

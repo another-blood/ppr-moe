@@ -1900,7 +1900,8 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
             const std::size_t bounce_slots = worker_count_ + 1;
             {
                 const std::size_t max_rb = max_role_bytes_in(*source_);
-                const std::size_t coalesce_cap = std::max<std::size_t>(max_rb, 4ULL << 20);
+                const std::size_t max_exp = max_expert_stride_in(*source_);
+                const std::size_t coalesce_cap = std::max<std::size_t>(std::max(max_rb, max_exp), 4ULL << 20);
                 const std::size_t usable = align_up_sz(
                     capacity_add(coalesce_cap, capacity_mul(2, page)), page);
                 const std::size_t per_worker_alloc = capacity_add(usable, page);
@@ -1925,6 +1926,12 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                         if (dfd >= 0) {
                             fds.push_back(dfd);
                         }
+                    }
+                    if (source_->aos_fd() >= 0) {
+                        fds.push_back(source_->aos_fd());
+                    }
+                    if (source_->aos_direct_fd() >= 0) {
+                        fds.push_back(source_->aos_direct_fd());
                     }
                     hetero_uring_ = std::make_unique<IoUringRing>(
                         static_cast<std::uint32_t>(uring_qd_), fds, /*single_issuer=*/false);
@@ -2449,6 +2456,16 @@ HeteroExperts::~HeteroExperts() {
                      ggml_ext::profile_name(),
                      static_cast<unsigned long long>(sched_skipped_splits_),
                      static_cast<unsigned long long>(sched_skipped_nodes_));
+        if (source_ && source_->has_aos_cache()) {
+            std::fprintf(stderr,
+                         "[ppr-aos] summary aos_reads=%llu aos_mib=%.1f direct_io=%d "
+                         "total_preads=%llu coalesced_reads=%llu\n",
+                         static_cast<unsigned long long>(source_->aos_reads()),
+                         static_cast<double>(source_->aos_bytes()) / (1024.0 * 1024.0),
+                         source_->aos_direct_io_active() ? 1 : 0,
+                         static_cast<unsigned long long>(source_->pread_calls()),
+                         static_cast<unsigned long long>(stats_.nvme_coalesced_reads));
+        }
         if (l2_device_timing_enabled_ || stats_.elastic_l2_decode_promotes > 0 ||
             stats_.elastic_l2_decode_demotes > 0 || stats_.elastic_l2_pingpong_promotes > 0 ||
             stats_.elastic_l2_demote_skipped_cold > 0 || stats_.l1_cold_recycled > 0) {

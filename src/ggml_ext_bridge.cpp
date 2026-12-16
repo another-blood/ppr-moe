@@ -5,7 +5,7 @@
 #include <cstring>
 #include <string>
 
-#if PPR_GGML_EXT_HIP_ASYNC_H2D || PPR_GGML_EXT_CUDA_ASYNC_H2D
+#if PPR_GGML_EXT_HIP_ASYNC_H2D || PPR_GGML_EXT_CUDA_ASYNC_H2D || PPR_GGML_EXT_HIP_KV_QUANT_WARM || PPR_GGML_EXT_CUDA_KV_QUANT_WARM
 #include "ggml-cuda.h"
 #endif
 #if PPR_GGML_EXT_VULKAN_ASYNC_H2D || PPR_GGML_EXT_VULKAN_ADRENO_Q4K
@@ -61,6 +61,18 @@
 #endif
 #endif
 
+#if PPR_GGML_EXT_HIP_KV_QUANT_WARM
+#if !defined(GGML_PPR_EXT_HIP_KV_QUANT_WARM_ABI) || (GGML_PPR_EXT_HIP_KV_QUANT_WARM_ABI < 2)
+#error "PPR_GGML_EXT_HIP_KV_QUANT_WARM=ON requires ABI >= 2 ggml-ext/backends/hip/kv-quant-warm.patch applied to ggml/"
+#endif
+#endif
+
+#if PPR_GGML_EXT_CUDA_KV_QUANT_WARM
+#if !defined(GGML_PPR_EXT_CUDA_KV_QUANT_WARM_ABI) || (GGML_PPR_EXT_CUDA_KV_QUANT_WARM_ABI < 2)
+#error "PPR_GGML_EXT_CUDA_KV_QUANT_WARM=ON requires ABI >= 2 ggml-ext/backends/cuda/kv-quant-warm.patch applied to ggml/"
+#endif
+#endif
+
 namespace ppr::ggml_ext {
 
 const char * profile_name() noexcept {
@@ -82,6 +94,8 @@ const char * profile_name() noexcept {
             if (kCaps.metal_shared_mem) append("metal:shared_mem");
             if (kCaps.metal_f8_mmid) append("metal:f8_mmid");
             if (kCaps.vulkan_adreno_q4k) append("vulkan:adreno_q4k");
+            if (kCaps.hip_kv_quant_warm) append("hip:kv_quant_warm");
+            if (kCaps.cuda_kv_quant_warm) append("cuda:kv_quant_warm");
             return s;
         }();
         return kProfile.c_str();
@@ -595,6 +609,37 @@ std::uint64_t TransferBridge::device_event_timing_end_ns(ggml_backend_t backend)
 
 bool OpBridge::supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) noexcept {
     return ggml_backend_dev_supports_op(dev, op);
+}
+
+bool OpBridge::supports_kv_quant_warm(ggml_backend_dev_t dev) noexcept {
+#if PPR_GGML_EXT_HIP_KV_QUANT_WARM || PPR_GGML_EXT_CUDA_KV_QUANT_WARM
+    if (!dev) {
+        return false;
+    }
+    alignas(16) std::uint8_t mem_buf[4096];
+    ggml_init_params params = {
+        /* .mem_size   = */ sizeof(mem_buf),
+        /* .mem_buffer = */ mem_buf,
+        /* .no_alloc   = */ true,
+    };
+    ggml_context * ctx = ggml_init(params);
+    if (!ctx) {
+        return false;
+    }
+    ggml_tensor * warm = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, 28, 1);
+    ggml_tensor * rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+    ggml_tensor * args[2] = { warm, rows };
+    ggml_tensor * op = ggml_custom_4d(
+        ctx, GGML_TYPE_F16, 64, 1, 1, 1,
+        args, 2, nullptr, (3 << 16) | 64,
+        const_cast<char *>("ppr_ext_kv_quant_warm_gather"));
+    const bool ok = (op != nullptr) && ggml_backend_dev_supports_op(dev, op);
+    ggml_free(ctx);
+    return ok;
+#else
+    (void) dev;
+    return false;
+#endif
 }
 
 } // namespace ppr::ggml_ext

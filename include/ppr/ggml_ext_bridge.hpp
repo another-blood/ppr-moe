@@ -34,6 +34,12 @@
 #ifndef PPR_GGML_EXT_VULKAN_ADRENO_Q4K
 #define PPR_GGML_EXT_VULKAN_ADRENO_Q4K 0
 #endif
+#ifndef PPR_GGML_EXT_HIP_KV_QUANT_WARM
+#define PPR_GGML_EXT_HIP_KV_QUANT_WARM 0
+#endif
+#ifndef PPR_GGML_EXT_CUDA_KV_QUANT_WARM
+#define PPR_GGML_EXT_CUDA_KV_QUANT_WARM 0
+#endif
 
 namespace ppr::ggml_ext {
 
@@ -48,10 +54,13 @@ struct CompileTimeCaps {
     // Primary: per-backend | Secondary: ops
     bool metal_f8_mmid;
     bool vulkan_adreno_q4k;
+    bool hip_kv_quant_warm;
+    bool cuda_kv_quant_warm;
 
     constexpr bool any_enabled() const noexcept {
         return common_sched || hip_async_h2d || cuda_async_h2d ||
-               vulkan_async_h2d || metal_shared_mem || metal_f8_mmid || vulkan_adreno_q4k;
+               vulkan_async_h2d || metal_shared_mem || metal_f8_mmid || vulkan_adreno_q4k ||
+               hip_kv_quant_warm || cuda_kv_quant_warm;
     }
 };
 
@@ -63,6 +72,8 @@ inline constexpr CompileTimeCaps kCaps = {
     PPR_GGML_EXT_METAL_SHARED_MEM != 0,
     PPR_GGML_EXT_METAL_F8_MMID != 0,
     PPR_GGML_EXT_VULKAN_ADRENO_Q4K != 0,
+    PPR_GGML_EXT_HIP_KV_QUANT_WARM != 0,
+    PPR_GGML_EXT_CUDA_KV_QUANT_WARM != 0,
 };
 
 // Returns "core-0diff" when all compile-time ggml extensions are disabled, or a stable
@@ -213,6 +224,7 @@ struct TransferBridge {
 // Seam 3: Backend operator capability bridge (per-backend ops).
 struct OpBridge {
     static bool supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) noexcept;
+    static bool supports_kv_quant_warm(ggml_backend_dev_t dev) noexcept;
 };
 
 } // namespace ppr::ggml_ext

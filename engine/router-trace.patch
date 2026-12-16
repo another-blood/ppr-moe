@@ -11,7 +11,7 @@ index 426c487..cd51cd7 100644
      llama-memory-hybrid-iswa.cpp
      llama-memory-hybrid-idx.cpp
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 394e39d..e26fdf4 100644
+index c556c7f..0bbc7d7 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -14,6 +14,8 @@
@@ -23,17 +23,17 @@ index 394e39d..e26fdf4 100644
  #include <algorithm>
  #include <cinttypes>
  #include <cmath>
-@@ -1853,6 +1855,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2051,6 +2053,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
  
          //const auto t_start_us = ggml_time_us();
  
 +        // PPR: the previous graph (and its traced tensors) is about to be replaced
 +        ppr_trace_clear();
 +
-         gf = model.build_graph(gparams);
- 
-         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
-@@ -1889,6 +1894,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         try {
+             gf = model.build_graph(gparams);
+         } catch (const std::exception & err) {
+@@ -2096,6 +2101,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          return nullptr;
      }
  
@@ -50,7 +50,7 @@ index 394e39d..e26fdf4 100644
      ret = GGML_STATUS_SUCCESS;
  
      return res;
-@@ -3155,6 +3170,12 @@ ggml_status llama_context::graph_compute(
+@@ -3394,6 +3409,12 @@ ggml_status llama_context::graph_compute(
  
      copy_experts.reset();
  
@@ -64,7 +64,7 @@ index 394e39d..e26fdf4 100644
      if (status != GGML_STATUS_SUCCESS) {
          LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 0f7d8ab..6811c1e 100644
+index cb3c929..4741b47 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -17,6 +17,8 @@
@@ -76,7 +76,7 @@ index 0f7d8ab..6811c1e 100644
  #include <cassert>
  #include <cmath>
  #include <algorithm>
-@@ -2423,6 +2425,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2596,6 +2598,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          cb(weights, "ffn_moe_weights_scaled", il);
      }
  

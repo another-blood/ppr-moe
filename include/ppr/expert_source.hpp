@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ppr/aos_sidecar.hpp"
+
 #include "ggml.h"
 
 #include <array>
@@ -172,6 +174,28 @@ public:
     std::vector<int> all_direct_fds() const;
     std::uint64_t page_size() const { return page_size_; }
 
+    // Optional offline 4 KiB-aligned AoS ([gate|up|down]) sidecar cache (PPRAOS01).
+    bool has_aos_cache() const noexcept { return aos_fd_ >= 0 && !aos_dir_.empty(); }
+    const std::string & aos_cache_path() const noexcept { return aos_cache_path_; }
+    bool aos_direct_io_active() const noexcept { return aos_fd_ >= 0 && aos_direct_fd_ >= 0; }
+    std::size_t aos_packed_experts() const noexcept { return aos_packed_experts_; }
+    std::uint32_t aos_align_bytes() const noexcept { return aos_align_bytes_; }
+    int aos_fd() const noexcept { return aos_fd_; }
+    int aos_direct_fd() const noexcept { return aos_direct_fd_; }
+    bool has_aos_expert(std::size_t layer, std::size_t expert) const noexcept;
+    const AosDirEntry * aos_entry_ptr(std::size_t layer, std::size_t expert) const noexcept;
+    std::array<std::uint8_t, 32> aos_model_fingerprint() const;
+    std::uint64_t aos_reads() const noexcept { return aos_reads_.load(std::memory_order_relaxed); }
+    std::uint64_t aos_bytes() const noexcept { return aos_bytes_.load(std::memory_order_relaxed); }
+    void record_aos_read(std::uint64_t reqs, std::uint64_t bytes) const noexcept;
+    void verify_aos_identity() const;
+    std::size_t read_aos_expert(std::size_t layer, std::size_t expert,
+                                void * gate_dst, void * up_dst, void * down_dst,
+                                bool use_direct, std::uint64_t & bytes_read_out,
+                                void * aligned_bounce = nullptr,
+                                std::size_t aligned_bounce_capacity = 0,
+                                bool verify_block_identity = true) const;
+
     ExpertBlock block(std::size_t layer, std::size_t expert, Role role) const;
     void verify_identity() const;
     void verify_shard_identity(std::uint32_t shard) const;
@@ -208,8 +232,10 @@ private:
     ExpertSource(std::vector<ShardHandle> shards, bool fadv_random_applied,
                  IoDirectMode requested_direct_mode,
                  const ::gguf_context * pre_parsed_shard0 = nullptr,
-                 std::string model_path = {});
+                 std::string model_path = {},
+                 bool allow_aos_direct_probe = true);
     FileIdentity current_identity(std::uint32_t shard) const;
+    void try_open_aos_sidecar(bool allow_direct_probe) noexcept;
 
     std::string model_path_;
     std::vector<ShardHandle> shards_;
@@ -258,6 +284,17 @@ private:
     std::vector<std::size_t> layer_top_ks_;
     std::vector<std::size_t> layer_experts_;
     std::vector<std::array<ExpertBlock, 3>> layers_;
+
+    // Optional offline AoS sidecar state (read-only, fail-safe fallback to GGUF).
+    std::string aos_cache_path_;
+    int aos_fd_ = -1;
+    int aos_direct_fd_ = -1;
+    FileIdentity aos_identity_{};
+    std::uint32_t aos_align_bytes_ = kAosDefaultAlign;
+    std::size_t aos_packed_experts_ = 0;
+    std::vector<AosDirEntry> aos_dir_;
+    mutable std::atomic<std::uint64_t> aos_reads_{0};
+    mutable std::atomic<std::uint64_t> aos_bytes_{0};
 };
 
 } // namespace ppr

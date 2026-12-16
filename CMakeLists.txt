@@ -25,6 +25,8 @@ option(PPR_GGML_EXT_VULKAN_ASYNC_H2D "Enable optional Vulkan transfer-queue asyn
 option(PPR_GGML_EXT_METAL_SHARED_MEM "Enable optional Metal native shared-buffer handle (ggml-ext/backends/metal, sched_mem)" OFF)
 option(PPR_GGML_EXT_METAL_F8_MMID "Enable optional Metal paged F8_E4M3 MUL_MAT_ID kernel (ggml-ext/backends/metal, ops)" OFF)
 option(PPR_GGML_EXT_VULKAN_ADRENO_Q4K "Enable optional Vulkan Adreno Q4_K workaround (ggml-ext/backends/vulkan, ops)" OFF)
+option(PPR_GGML_EXT_HIP_KV_QUANT_WARM "Enable optional HIP quantized warm KV gather kernel (ggml-ext/backends/hip, ops)" OFF)
+option(PPR_GGML_EXT_CUDA_KV_QUANT_WARM "Enable optional CUDA quantized warm KV gather kernel (ggml-ext/backends/cuda, ops)" OFF)
 
 if(PPR_GGML_EXT_HIP_ASYNC_H2D AND NOT PPR_HIP)
     message(FATAL_ERROR "PPR_GGML_EXT_HIP_ASYNC_H2D=ON requires PPR_HIP=ON")
@@ -41,6 +43,12 @@ endif()
 if(PPR_GGML_EXT_VULKAN_ADRENO_Q4K AND NOT PPR_VULKAN)
     message(FATAL_ERROR "PPR_GGML_EXT_VULKAN_ADRENO_Q4K=ON requires PPR_VULKAN=ON")
 endif()
+if(PPR_GGML_EXT_HIP_KV_QUANT_WARM AND NOT PPR_HIP)
+    message(FATAL_ERROR "PPR_GGML_EXT_HIP_KV_QUANT_WARM=ON requires PPR_HIP=ON")
+endif()
+if(PPR_GGML_EXT_CUDA_KV_QUANT_WARM AND NOT PPR_CUDA)
+    message(FATAL_ERROR "PPR_GGML_EXT_CUDA_KV_QUANT_WARM=ON requires PPR_CUDA=ON")
+endif()
 
 if(NOT EXISTS "${PPR_LLAMA_SOURCE}/src/ppr-trace.cpp" OR NOT PPR_ENGINE_COMMIT OR NOT PPR_ENGINE_TREE)
     message(FATAL_ERROR "Use scripts/build-linux-*, scripts/build-macos, or scripts/build-android to prepare the engine and configure the build")
@@ -49,7 +57,7 @@ endif()
 add_subdirectory("${PPR_LLAMA_SOURCE}" llama)
 
 find_package(Threads REQUIRED)
-add_library(ppr-source STATIC src/expert_source.cpp src/expert_buffer.cpp src/expert_prefetch.cpp
+add_library(ppr-source STATIC src/aos_sidecar.cpp src/expert_source.cpp src/expert_buffer.cpp src/expert_prefetch.cpp
     src/expert_residency.cpp src/slot_pool.cpp src/runtime_config.cpp src/startup_capacity.cpp
     src/io_uring_ring.cpp src/batch_io_uring.cpp
     src/device_backend.cpp src/pinned_ring.cpp src/device_slot_pool.cpp
@@ -69,7 +77,9 @@ target_compile_definitions(ppr-source PUBLIC
     PPR_GGML_EXT_VULKAN_ASYNC_H2D=$<BOOL:${PPR_GGML_EXT_VULKAN_ASYNC_H2D}>
     PPR_GGML_EXT_METAL_SHARED_MEM=$<BOOL:${PPR_GGML_EXT_METAL_SHARED_MEM}>
     PPR_GGML_EXT_METAL_F8_MMID=$<BOOL:${PPR_GGML_EXT_METAL_F8_MMID}>
-    PPR_GGML_EXT_VULKAN_ADRENO_Q4K=$<BOOL:${PPR_GGML_EXT_VULKAN_ADRENO_Q4K}>)
+    PPR_GGML_EXT_VULKAN_ADRENO_Q4K=$<BOOL:${PPR_GGML_EXT_VULKAN_ADRENO_Q4K}>
+    PPR_GGML_EXT_HIP_KV_QUANT_WARM=$<BOOL:${PPR_GGML_EXT_HIP_KV_QUANT_WARM}>
+    PPR_GGML_EXT_CUDA_KV_QUANT_WARM=$<BOOL:${PPR_GGML_EXT_CUDA_KV_QUANT_WARM}>)
 target_link_libraries(ppr-source PUBLIC ggml-base Threads::Threads)
 
 if(PPR_HIP)
@@ -132,3 +142,7 @@ target_compile_options(ppr-inspect PRIVATE -Wall -Wextra -Wpedantic)
 add_executable(ppr-typec-probe src/typec_probe.cpp)
 target_link_libraries(ppr-typec-probe PRIVATE ppr-source)
 target_compile_options(ppr-typec-probe PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(ppr-pack-aos src/pack_aos.cpp)
+target_link_libraries(ppr-pack-aos PRIVATE ppr-source)
+target_compile_options(ppr-pack-aos PRIVATE -Wall -Wextra -Wpedantic)

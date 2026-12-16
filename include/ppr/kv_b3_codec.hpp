@@ -9,12 +9,15 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ppr {
 
 class KvSpillArena;
+struct KvSegmentedRecord;
 
 // Fast IEEE-754 binary16 <-> float32 helpers (self-contained, 0 ggml/ dependency).
 std::uint16_t b3_f32_to_f16(float x) noexcept;
@@ -146,6 +149,7 @@ public:
     void clear();
     std::uint32_t capacity() const noexcept { return capacity_; }
     std::uint32_t resident_count() const noexcept { return static_cast<std::uint32_t>(cold_to_warm_.size()); }
+    std::uint64_t eviction_gen() const noexcept { return eviction_gen_; }
 
     bool lookup(std::uint32_t cold_slot, std::uint32_t & warm_slot_out) const noexcept;
     void invalidate_cold_slot(std::uint32_t cold_slot);
@@ -163,10 +167,18 @@ public:
 
 private:
     std::uint32_t capacity_ = 0;
+    std::uint64_t eviction_gen_ = 0;
     std::vector<std::uint32_t> warm_to_cold_;
     std::unordered_map<std::uint32_t, std::uint32_t> cold_to_warm_;
     std::list<std::uint32_t> lru_order_; // front = MRU, back = LRU
     std::vector<std::list<std::uint32_t>::iterator> warm_pos_;
+
+    // Persistent scratch buffers for zero-allocation steady-state resolve_batch (P0-2).
+    std::vector<std::uint32_t> scratch_unique_req_;
+    std::vector<std::uint32_t> scratch_missed_unique_;
+    std::vector<std::uint64_t> scratch_protected_epoch_;
+    std::unordered_set<std::uint32_t> scratch_seen_;
+    std::uint64_t scratch_epoch_ = 0;
 };
 
 // Compressed cold-page store for M3-2 (q3_ppr: 3-bit K / 3-bit V = 4.57x; q2_ppr: 2-bit K / 2-bit V = 6.40x).
@@ -201,6 +213,45 @@ public:
                             std::uint32_t cold_slot,
                             std::uint16_t * dst_k_f16,
                             std::uint16_t * dst_v_f16) const;
+
+    // Route 2 Stage 3A helper: Decodes an entire cold page (page_tokens rows) directly to contiguous F32 K & V
+    // (for Q8_0 warm cache quantization without intermediate F16 rounding).
+    bool decode_page_kv_f32(std::int32_t il,
+                            std::uint32_t cold_slot,
+                            float * dst_k_f32,
+                            float * dst_v_f32) const;
+
+    // Route 2 Stage 3B helper: Copies raw encoded cold-page bytes (page_tokens * row_bytes) with zero CPU decode
+    // (reuses load_slot_encoded_offlock so disk-spilled pages reload identically off-lock).
+    bool copy_page_raw_encoded(std::int32_t il,
+                               std::uint32_t cold_slot,
+                               std::uint8_t * dst_k_bytes,
+                               std::uint8_t * dst_v_bytes) const;
+
+    // Route 2 Stage 3B metadata helper: queries registered per-layer quantization specs and encoded row widths.
+    bool get_layer_quant_spec(std::int32_t il,
+                              KvB3QuantSpec & k_spec_out,
+                              KvB3QuantSpec & v_spec_out,
+                              std::size_t & k_row_bytes_out,
+                              std::size_t & v_row_bytes_out) const noexcept;
+
+    // Pre-encoded cold page payload for parallel off-lock encoding + deterministic commit (P0-1 / P0-3).
+    struct EncodedPage {
+        std::vector<std::uint8_t> k_bytes;
+        std::vector<std::uint8_t> v_bytes;
+        bool has_v = false;
+    };
+
+    // Encodes K (and optional V) for layer `il` completely off-lock (thread-safe across layers/pages).
+    bool encode_page_offlock(std::int32_t il,
+                             const float * k_f32,
+                             const float * v_f32,
+                             EncodedPage & out) const;
+
+    // Commits a pre-encoded page at (il, cold_slot) under exclusive lock (respecting RAM cap & disk spill).
+    bool commit_preencoded_page(std::int32_t il,
+                                std::uint32_t cold_slot,
+                                EncodedPage && encoded);
 
     // Compresses and stores one sealed cold page (K and optional V) at (il, cold_slot).
     bool store_page(std::int32_t il,
@@ -300,6 +351,15 @@ private:
         std::uint64_t blob_bytes = 0;
     };
 
+    bool load_slot_encoded_offlock(LayerStore & ls,
+                                   std::uint32_t slot,
+                                   bool need_v,
+                                   std::vector<std::uint8_t> & scratch_k,
+                                   std::vector<std::uint8_t> & scratch_v,
+                                   KvSegmentedRecord & disk_rec,
+                                   const std::uint8_t *& out_k_ptr,
+                                   const std::uint8_t *& out_v_ptr,
+                                   bool & out_invalid) const;
     bool ensure_slot_in_ram_locked(LayerStore & ls, std::uint32_t slot, bool * was_reloaded_out = nullptr) const;
     void release_over_cap_reload_locked(LayerStore & ls, std::uint32_t slot, bool was_reloaded) const;
     void evict_to_disk_down_to_locked(std::uint64_t target_cap_bytes,
@@ -320,7 +380,7 @@ private:
     std::uint8_t  k_bits_ = 3;
     std::uint8_t  v_bits_ = 3;
 
-    mutable std::mutex mu_;
+    mutable std::shared_mutex mu_;
     std::unordered_map<std::int32_t, std::unique_ptr<LayerStore>> layers_;
     std::unordered_map<std::int32_t, std::unique_ptr<LayerGatherCtx>> gather_ctxs_;
     mutable std::atomic<std::uint64_t> decoded_rows_total_{0};

@@ -2,6 +2,7 @@
 #include "ppr/kv_b3_codec.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <limits>
 #include <numeric>
 #include <utility>
@@ -801,6 +802,66 @@ const char * kv_auto_tier_name(KvAutoTier tier) noexcept {
     return "L0_tier_a";
 }
 
+const char * kv_b3_warm_dtype_name(KvB3WarmDtype dtype) noexcept {
+    switch (dtype) {
+        case KvB3WarmDtype::auto_select: return "auto";
+        case KvB3WarmDtype::f16:         return "f16";
+        case KvB3WarmDtype::q8_0:        return "q8_0";
+        case KvB3WarmDtype::quant_ext:   return "quant_ext";
+    }
+    return "f16";
+}
+
+KvB3WarmDtype parse_kv_b3_warm_dtype(const char * value, bool * valid_out) noexcept {
+    if (valid_out) {
+        *valid_out = true;
+    }
+    if (!value || value[0] == '\0') {
+        return KvB3WarmDtype::auto_select;
+    }
+    std::string s;
+    for (const unsigned char * p = reinterpret_cast<const unsigned char *>(value); *p != '\0'; ++p) {
+        if (!std::isspace(*p)) {
+            s.push_back(static_cast<char>(std::tolower(*p)));
+        }
+    }
+    if (s.empty() || s == "auto") {
+        return KvB3WarmDtype::auto_select;
+    }
+    if (s == "f16" || s == "fp16") {
+        return KvB3WarmDtype::f16;
+    }
+    if (s == "q8_0" || s == "q8") {
+        return KvB3WarmDtype::q8_0;
+    }
+    if (s == "quant_ext" || s == "quant") {
+        return KvB3WarmDtype::quant_ext;
+    }
+    if (valid_out) {
+        *valid_out = false;
+    }
+    return KvB3WarmDtype::auto_select;
+}
+
+KvB3WarmDtype resolve_kv_b3_warm_dtype(KvB3WarmDtype requested,
+                                       bool quant_ext_supported,
+                                       bool q8_0_eligible) noexcept {
+    switch (requested) {
+        case KvB3WarmDtype::auto_select:
+            return quant_ext_supported ? KvB3WarmDtype::quant_ext : KvB3WarmDtype::f16;
+        case KvB3WarmDtype::f16:
+            return KvB3WarmDtype::f16;
+        case KvB3WarmDtype::q8_0:
+            return q8_0_eligible ? KvB3WarmDtype::q8_0 : KvB3WarmDtype::f16;
+        case KvB3WarmDtype::quant_ext:
+            if (quant_ext_supported) {
+                return KvB3WarmDtype::quant_ext;
+            }
+            return q8_0_eligible ? KvB3WarmDtype::q8_0 : KvB3WarmDtype::f16;
+    }
+    return KvB3WarmDtype::f16;
+}
+
 KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) {
     KvAutoPlanResult res;
 
@@ -1251,6 +1312,8 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
         res.est_disk_arena_req_bytes = disk_arena_req_b;
         res.warm_pages = 0u;
         res.warm_lag1 = false;
+        res.warm_dtype = resolve_kv_b3_warm_dtype(
+            in.requested_warm_dtype, in.warm_quant_ext_supported, in.warm_q8_0_eligible);
         res.est_warm_gpu_bytes = 0ULL;
         res.warm_reason = "off_not_m3_2";
 
@@ -1260,19 +1323,52 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
         //   warm_lag1=false, 0 GPU VRAM) unless user explicitly opted into --kv-b3-warm-lag1.
         //   Empirical RX 7900 XT 80B 64K (12 attn layers) showed Stage 2A beats Stage 2B (62.35 vs 68.21 ms,
         //   p95 75.15 vs 159.02 ms) with zero expert slot crowding and 100% exact Step-t pages.
-        // - Otherwise, auto-enable Stage 2B (GPU F16 Lag-1) W=32 (or W=24) only when it will not starve
-        //   MoE expert VRAM CS:
+        // - Otherwise, auto-enable Stage 2B/3 (GPU Lag-1 Warm Cache, F16 / Q8_0 / quant_ext) W=32 (or W=24)
+        //   only when it will not starve MoE expert VRAM CS:
         //   * Dense / high-residency (>= 80%): enable if VRAM headroom safely accommodates warm_vram.
         //   * Paged experts (< 80% residency): require crowding_ratio <= 2% AND (residency >= 20% || disk_spill).
         const bool is_m3_2_host_cold = (cold == KvB3ColdDtype::q3_ppr || cold == KvB3ColdDtype::q2_ppr);
         if (is_m3_2_host_cold) {
-            auto est_warm_bytes_for = [&](std::uint64_t dev_f16_kv, std::uint32_t dev_layers, std::uint32_t w) noexcept -> std::uint64_t {
+            auto est_warm_bytes_for = [&](std::uint64_t dev_f16_kv,
+                                          std::uint64_t dev_q8_kv,
+                                          std::uint32_t dev_layers,
+                                          const std::vector<KvLayerGeometry> & dev_geoms,
+                                          KvB3ColdDtype dev_cold,
+                                          KvB3WarmDtype eff_warm_dtype,
+                                          std::uint32_t w) noexcept -> std::uint64_t {
                 if (w == 0u || in.n_ctx == 0u || page_tokens == 0u) {
                     return 0ULL;
                 }
                 const std::uint64_t warm_cells = static_cast<std::uint64_t>(w) * page_tokens;
-                const std::uint64_t kv_b = (dev_f16_kv / in.n_ctx) * warm_cells +
-                                           ((dev_f16_kv % in.n_ctx) * warm_cells) / in.n_ctx;
+                std::uint64_t kv_b = 0ULL;
+                if (eff_warm_dtype == KvB3WarmDtype::quant_ext) {
+                    if (!dev_geoms.empty()) {
+                        for (const auto & g : dev_geoms) {
+                            const std::uint64_t pb = kv_b3_layer_page_encoded_bytes(
+                                dev_cold, page_tokens, g.n_embd_k_gqa, g.n_embd_v_gqa);
+                            kv_b = sat_add(kv_b, pb * w);
+                        }
+                    } else {
+                        const std::uint64_t f16_w = (dev_f16_kv / in.n_ctx) * warm_cells +
+                                                    ((dev_f16_kv % in.n_ctx) * warm_cells) / in.n_ctx;
+                        // Conservative fallback when per-layer geometries are omitted (covers G=32 worst case):
+                        // q3_ppr G=32: 16B / 64B = 8/32 (25.0%); q2_ppr G=32: 12B / 64B = 6/32 (18.75%).
+                        const std::uint64_t num = (dev_cold == KvB3ColdDtype::q2_ppr) ? 6ULL : 8ULL;
+                        kv_b = (f16_w * num + 31ULL) / 32ULL;
+                    }
+                } else if (eff_warm_dtype == KvB3WarmDtype::q8_0) {
+                    if (dev_q8_kv > 0ULL) {
+                        kv_b = (dev_q8_kv / in.n_ctx) * warm_cells +
+                               ((dev_q8_kv % in.n_ctx) * warm_cells) / in.n_ctx;
+                    } else {
+                        const std::uint64_t f16_w = (dev_f16_kv / in.n_ctx) * warm_cells +
+                                                    ((dev_f16_kv % in.n_ctx) * warm_cells) / in.n_ctx;
+                        kv_b = (f16_w * 34ULL + 63ULL) / 64ULL;
+                    }
+                } else {
+                    kv_b = (dev_f16_kv / in.n_ctx) * warm_cells +
+                           ((dev_f16_kv % in.n_ctx) * warm_cells) / in.n_ctx;
+                }
                 const std::uint64_t rows_b = static_cast<std::uint64_t>(dev_layers) * warm_cells * 4ULL;
                 return sat_add(kv_b, rows_b);
             };
@@ -1289,8 +1385,24 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                 res.warm_pages = *in.explicit_warm_pages;
                 res.warm_lag1 = (res.warm_pages > 0u) && in.explicit_warm_lag1.value_or(false);
                 if (res.warm_lag1) {
-                    res.est_warm_gpu_bytes = est_warm_bytes_for(f16_kv, in.n_kv_layers, res.warm_pages);
+                    res.est_warm_gpu_bytes = est_warm_bytes_for(
+                        f16_kv, q8_0_kv_bytes, in.n_kv_layers, in.layer_kv_geoms, cold, res.warm_dtype, res.warm_pages);
                     res.est_gpu_kv_bytes = sat_add(res.est_gpu_kv_bytes, res.est_warm_gpu_bytes);
+                    if (in.per_gpu.size() >= 2u && res.per_gpu.size() == in.per_gpu.size()) {
+                        for (std::size_t d = 0; d < in.per_gpu.size(); ++d) {
+                            auto & pg = res.per_gpu[d];
+                            if (pg.cold_dtype == KvB3ColdDtype::q3_ppr || pg.cold_dtype == KvB3ColdDtype::q2_ppr) {
+                                const auto & dev = in.per_gpu[d];
+                                const std::uint64_t d_f16_kv = (dev.f16_equiv_kv_bytes > 0) ? dev.f16_equiv_kv_bytes : dev.full_kv_bytes;
+                                const KvB3WarmDtype d_wdtype = resolve_kv_b3_warm_dtype(
+                                    in.requested_warm_dtype, dev.warm_quant_ext_supported, dev.warm_q8_0_eligible);
+                                pg.est_gpu_kv_bytes = sat_add(
+                                    pg.est_gpu_kv_bytes,
+                                    est_warm_bytes_for(d_f16_kv, dev.q8_0_equiv_kv_bytes, dev.n_kv_layers,
+                                                       dev.layer_kv_geoms, pg.cold_dtype, d_wdtype, res.warm_pages));
+                            }
+                        }
+                    }
                 } else if (res.warm_pages > 0u) {
                     res.est_host_kv_bytes = sat_add(res.est_host_kv_bytes, est_host_warm_bytes_for(res.warm_pages));
                 }
@@ -1407,6 +1519,16 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                         out_tag = in.disk_spill_enabled ? "auto_r2_paged_disk_spill" : "auto_r2_paged_low_crowding";
                         return true;
                     }
+                    // Stage 3B ultra-low crowding (<= 1% of expert VRAM, e.g. quant_ext ~80 MiB on 9+ GiB
+                    // expert budget): slot cost is <= ~1% (~10 slots), while eliminating CPU cold-page
+                    // decode + graph splits wins +17 ms/tok on GLM-4.5-Air 53K and +260 ms/tok on 235B 36K.
+                    const bool ultra_low_crowding =
+                        (d_warm_b * 100ULL <= exp_avail * 1ULL) &&
+                        (exp_avail * 100ULL >= d_paged_exp * 5ULL);
+                    if (ultra_low_crowding) {
+                        out_tag = "auto_r2_paged_ultra_low_crowding";
+                        return true;
+                    }
                     const bool in_ram_low_crowding =
                         (d_env == EnvClass::type_c) &&
                         paged_experts_fit_host_ram &&
@@ -1432,7 +1554,10 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                             }
                             const auto & dev = in.per_gpu[d];
                             const std::uint64_t d_f16_kv = (dev.f16_equiv_kv_bytes > 0) ? dev.f16_equiv_kv_bytes : dev.full_kv_bytes;
-                            const std::uint64_t d_warm = est_warm_bytes_for(d_f16_kv, dev.n_kv_layers, w);
+                            const KvB3WarmDtype d_wdtype = resolve_kv_b3_warm_dtype(
+                                in.requested_warm_dtype, dev.warm_quant_ext_supported, dev.warm_q8_0_eligible);
+                            const std::uint64_t d_warm = est_warm_bytes_for(
+                                d_f16_kv, dev.q8_0_equiv_kv_bytes, dev.n_kv_layers, dev.layer_kv_geoms, pg.cold_dtype, d_wdtype, w);
                             std::string d_tag;
                             if (!check_single_dev(dev.env_class, pg.vram_avail_bytes, pg.est_gpu_kv_bytes,
                                                   pg.est_host_kv_bytes, dev.paged_expert_bytes, d_warm, d_tag)) {
@@ -1454,7 +1579,12 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                                     if (pg.cold_dtype == KvB3ColdDtype::q3_ppr || pg.cold_dtype == KvB3ColdDtype::q2_ppr) {
                                         const auto & dev = in.per_gpu[d];
                                         const std::uint64_t d_f16_kv = (dev.f16_equiv_kv_bytes > 0) ? dev.f16_equiv_kv_bytes : dev.full_kv_bytes;
-                                        pg.est_gpu_kv_bytes = sat_add(pg.est_gpu_kv_bytes, est_warm_bytes_for(d_f16_kv, dev.n_kv_layers, w));
+                                        const KvB3WarmDtype d_wdtype = resolve_kv_b3_warm_dtype(
+                                            in.requested_warm_dtype, dev.warm_quant_ext_supported, dev.warm_q8_0_eligible);
+                                        pg.est_gpu_kv_bytes = sat_add(
+                                            pg.est_gpu_kv_bytes,
+                                            est_warm_bytes_for(d_f16_kv, dev.q8_0_equiv_kv_bytes, dev.n_kv_layers,
+                                                               dev.layer_kv_geoms, pg.cold_dtype, d_wdtype, w));
                                     }
                                 }
                             } else {
@@ -1465,7 +1595,8 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                             break;
                         }
                     } else {
-                        const std::uint64_t w_b = est_warm_bytes_for(f16_kv, in.n_kv_layers, w);
+                        const std::uint64_t w_b = est_warm_bytes_for(
+                            f16_kv, q8_0_kv_bytes, in.n_kv_layers, in.layer_kv_geoms, cold, res.warm_dtype, w);
                         std::string tag;
                         if (check_single_dev(in.env_class, v_avail, gpu_b, host_b, in.paged_expert_bytes, w_b, tag)) {
                             res.warm_pages = w;

@@ -379,6 +379,10 @@ struct HeteroExpertStats {
     std::uint64_t nvme_coalesced_blocks = 0;
     std::uint64_t nvme_uring_submits = 0;
     std::uint64_t nvme_uring_reqs = 0;
+    bool aos_cache_active = false;
+    bool aos_direct_io_active = false;
+    std::uint64_t aos_reads = 0;
+    std::uint64_t aos_bytes = 0;
     std::uint64_t prefill_direct_reads = 0;
     std::uint64_t prefill_direct_bytes = 0;
     std::uint64_t prefill_buffered_reads = 0;
@@ -610,7 +614,11 @@ public:
     ggml_tensor * merge_miss_branch(ggml_context * ctx,
                                     ggml_tensor * hot_experts,
                                     ggml_tensor * miss_experts) const;
-    void clear_miss_branches() noexcept { miss_branch_nodes_.clear(); }
+    void clear_miss_branches() noexcept {
+        for (auto & v : miss_branch_nodes_) {
+            v.clear();
+        }
+    }
     void register_miss_branch_nodes(std::size_t layer, const std::vector<ggml_tensor *> & nodes) {
         if (layer >= miss_branch_nodes_.size()) {
             miss_branch_nodes_.resize(layer + 1);
@@ -1032,6 +1040,7 @@ private:
         std::uint32_t shard = 0;
         std::uint64_t offset = 0;
         std::size_t span_bytes = 0;
+        bool from_aos = false;
         std::vector<CoalescedSubItem> items;
     };
 
@@ -1061,6 +1070,12 @@ private:
                                unsigned char * dst_staging, unsigned char * dst_hs,
                                std::size_t bytes, std::size_t worker_idx,
                                bool use_direct, HeteroBatchPhase phase) const;
+    void read_expert_from_source(std::size_t layer, std::size_t expert,
+                                 const std::array<unsigned char *, 3> & dst_staging,
+                                 const std::array<unsigned char *, 3> & dst_hs,
+                                 const std::array<std::size_t, 3> & role_bytes,
+                                 std::size_t worker_idx,
+                                 bool use_direct, HeteroBatchPhase phase) const;
     void launch_cold_nvme_into_lease(std::size_t il, std::size_t dev_idx, std::size_t cid,
                                      const std::vector<std::int32_t> & cold_ids,
                                      const SlotPool::DecodeLease & lease,
@@ -1290,6 +1305,7 @@ private:
         std::size_t read_len = 0;
         unsigned char * buf_ptr = nullptr;
         bool direct_into_dst = false;
+        bool is_direct = false;
     };
     bool cold_wave_uring_active_ = false;
     bool cold_wave_uring_use_direct_ = false;
@@ -1553,6 +1569,7 @@ private:
                                           std::size_t n_tokens,
                                           std::size_t top_k,
                                           const std::int32_t * ids) noexcept;
+    int last_lookup_node_idx_ = 0; // P1-3: wrap-around forward cursor for O(1) amortized GET_ROWS lookup
     bool has_failure_ = false;
     Failure last_failure_ = Failure::compute;
     std::string last_error_;

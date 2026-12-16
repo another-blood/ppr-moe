@@ -273,6 +273,19 @@ enum class KvAutoTier : std::uint8_t {
 
 const char * kv_auto_tier_name(KvAutoTier tier) noexcept;
 
+enum class KvB3WarmDtype : std::uint8_t {
+    auto_select = 0, // quant_ext if GPU op supported, else f16
+    f16         = 1, // Stage 2B baseline F16 warm cache (0 ggml/ diff)
+    q8_0        = 2, // Stage 3A Q8_0 warm cache (0 ggml/ diff, -47% VRAM)
+    quant_ext   = 3, // Stage 3B packed 2/3-bit warm cache (optional ggml-ext, -78%..-81% VRAM, 0 CPU decode)
+};
+
+const char * kv_b3_warm_dtype_name(KvB3WarmDtype dtype) noexcept;
+KvB3WarmDtype parse_kv_b3_warm_dtype(const char * value, bool * valid_out = nullptr) noexcept;
+KvB3WarmDtype resolve_kv_b3_warm_dtype(KvB3WarmDtype requested,
+                                       bool quant_ext_supported,
+                                       bool q8_0_eligible) noexcept;
+
 struct KvLayerGeometry {
     std::uint32_t n_embd_k_gqa = 0;
     std::uint32_t n_embd_v_gqa = 0;
@@ -293,6 +306,8 @@ struct GpuDeviceKvBudget {
     std::uint64_t f16_equiv_k_bytes = 0;
     std::uint64_t q8_0_equiv_kv_bytes = 0;     // Exact Q8_0 K+V bytes on this GPU (0 => derive 34/64 * f16)
     bool q3_k_eligible = false;                // All KV layers on this GPU satisfy n_embd % 256 == 0
+    bool warm_quant_ext_supported = false;     // Stage 3B: GPU supports ppr_ext_kv_quant_warm_gather
+    bool warm_q8_0_eligible = true;            // Stage 3A: all KV layers on this GPU satisfy n_embd % 32 == 0
     std::vector<KvLayerGeometry> layer_kv_geoms; // Exact per-layer K/V widths on this GPU (optional)
 };
 
@@ -363,6 +378,9 @@ struct KvAutoPlanInput {
     std::optional<KvB2ExecMode>  explicit_exec_mode;
     std::optional<std::uint32_t> explicit_warm_pages; // Explicit --kv-b3-warm-pages (0 forces Route 2 off)
     std::optional<bool>          explicit_warm_lag1;  // Explicit --kv-b3-warm-lag1
+    KvB3WarmDtype                requested_warm_dtype = KvB3WarmDtype::auto_select; // From PPR_KV_B3_WARM_DTYPE
+    bool                         warm_quant_ext_supported = false; // Stage 3B GPU op available
+    bool                         warm_q8_0_eligible = true;        // Stage 3A Q8_0 alignment ok
 };
 
 struct KvAutoPlanResult {
@@ -386,6 +404,7 @@ struct KvAutoPlanResult {
     KvB3SummaryDtype summary_dtype = KvB3SummaryDtype::q8_0;
     std::uint32_t warm_pages = 0;                // Conditional Route 2 L3/L4 GPU Warm Cache (0 = off)
     bool          warm_lag1 = false;             // Route 2 Stage 2B Lag-1 zero-split enable
+    KvB3WarmDtype warm_dtype = KvB3WarmDtype::f16; // Resolved GPU warm cache dtype (f16 / q8_0 / quant_ext)
     std::uint64_t est_warm_gpu_bytes = 0;        // Estimated extra GPU VRAM for Route 2 Warm Cache
     std::string   warm_reason;                   // Gate telemetry for Route 2 auto decision
 

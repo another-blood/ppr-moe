@@ -785,6 +785,62 @@ std::uint32_t KvPagedPool::padded_selected_rows(std::int32_t seq_id, std::uint32
 
 namespace {
 
+struct SparsePartitionCounts {
+    std::uint32_t total_cells = 0;
+    std::uint32_t pinned_hot_tokens = 0;
+    std::uint32_t pinned_cold_tokens = 0;
+    std::uint32_t middle_hot_tokens = 0;
+    std::size_t   middle_total_pages = 0;
+    std::size_t   middle_cold_pages = 0;
+};
+
+// P1-2: Zero-allocation two-pass scan matching partition_pages_for_sparse() identically.
+SparsePartitionCounts count_pages_for_sparse(const std::vector<KvPageDescriptor> & pages,
+                                             std::uint32_t page_tokens,
+                                             std::uint32_t sink_pages,
+                                             std::uint32_t recent_pages) noexcept {
+    SparsePartitionCounts out{};
+    std::size_t n_full = 0;
+    for (const auto & p : pages) {
+        if (p.n_valid_tokens == 0) {
+            continue;
+        }
+        out.total_cells += p.n_valid_tokens;
+        if (p.sealed && p.n_valid_tokens == page_tokens) {
+            ++n_full;
+        }
+    }
+    const std::size_t n_sink = std::min<std::size_t>(sink_pages, n_full);
+    const std::size_t n_recent = std::min<std::size_t>(recent_pages, n_full - n_sink);
+    const std::size_t mid_end = n_full - n_recent;
+
+    std::size_t full_idx = 0;
+    for (const auto & p : pages) {
+        if (p.n_valid_tokens == 0) {
+            continue;
+        }
+        if (p.sealed && p.n_valid_tokens == page_tokens) {
+            const bool is_mid = (full_idx >= n_sink && full_idx < mid_end);
+            ++full_idx;
+            if (is_mid) {
+                ++out.middle_total_pages;
+                if (p.is_cold) {
+                    ++out.middle_cold_pages;
+                } else {
+                    out.middle_hot_tokens += p.n_valid_tokens;
+                }
+                continue;
+            }
+        }
+        if (p.is_cold) {
+            out.pinned_cold_tokens += p.n_valid_tokens;
+        } else {
+            out.pinned_hot_tokens += p.n_valid_tokens;
+        }
+    }
+    return out;
+}
+
 void partition_pages_for_sparse(const std::vector<KvPageDescriptor> & pages,
                                 std::uint32_t page_tokens,
                                 std::uint32_t sink_pages,
@@ -794,36 +850,68 @@ void partition_pages_for_sparse(const std::vector<KvPageDescriptor> & pages,
     pinned_indices.clear();
     middle_cand_indices.clear();
 
-    std::vector<std::size_t> full_sealed;
-    full_sealed.reserve(pages.size());
+    std::size_t n_full = 0;
+    for (const auto & p : pages) {
+        if (p.n_valid_tokens > 0 && p.sealed && p.n_valid_tokens == page_tokens) {
+            ++n_full;
+        }
+    }
+    const std::size_t n_sink = std::min<std::size_t>(sink_pages, n_full);
+    const std::size_t n_recent = std::min<std::size_t>(recent_pages, n_full - n_sink);
+    const std::size_t mid_end = n_full - n_recent;
+
+    std::size_t full_idx = 0;
     for (std::size_t i = 0; i < pages.size(); ++i) {
         const auto & p = pages[i];
         if (p.n_valid_tokens == 0) {
             continue;
         }
         if (p.sealed && p.n_valid_tokens == page_tokens) {
-            full_sealed.push_back(i);
+            if (full_idx >= n_sink && full_idx < mid_end) {
+                middle_cand_indices.push_back(i);
+            } else {
+                pinned_indices.push_back(i);
+            }
+            ++full_idx;
         } else {
             // Writable tail or partial-hole sealed page: always pinned so all middle candidates
             // have identical size == page_tokens.
             pinned_indices.push_back(i);
         }
     }
-
-    const std::size_t n_full = full_sealed.size();
-    const std::size_t n_sink = std::min<std::size_t>(sink_pages, n_full);
-    const std::size_t n_recent = std::min<std::size_t>(recent_pages, n_full - n_sink);
-
-    for (std::size_t i = 0; i < n_sink; ++i) {
-        pinned_indices.push_back(full_sealed[i]);
-    }
-    for (std::size_t i = n_sink; i + n_recent < n_full; ++i) {
-        middle_cand_indices.push_back(full_sealed[i]);
-    }
-    for (std::size_t i = n_full - n_recent; i < n_full; ++i) {
-        pinned_indices.push_back(full_sealed[i]);
-    }
 }
+
+struct CellEpochDeduper {
+    std::vector<std::uint16_t> & epoch;
+    std::uint16_t & stamp;
+    std::unordered_set<std::int32_t> & overflow;
+    std::uint32_t max_fast_cell = 0;
+
+    void reset(std::uint32_t max_cell_hint) {
+        max_fast_cell = std::min<std::uint32_t>(max_cell_hint, 1u << 20); // cap epoch array <= 2 MiB
+        if (epoch.size() < max_fast_cell) {
+            epoch.assign(max_fast_cell, 0u);
+            stamp = 0u;
+        }
+        if (++stamp == 0u) {
+            std::fill(epoch.begin(), epoch.end(), 0u);
+            stamp = 1u;
+        }
+        overflow.clear();
+    }
+
+    bool insert(std::int32_t cell) {
+        if (cell >= 0 && static_cast<std::uint32_t>(cell) < epoch.size()) {
+            auto & e = epoch[static_cast<std::size_t>(cell)];
+            if (e == stamp) {
+                return false;
+            }
+            e = stamp;
+            return true;
+        }
+        return overflow.insert(cell).second;
+    }
+};
 
 } // namespace
 
@@ -836,25 +924,14 @@ bool KvPagedPool::should_use_sparse_decode(std::int32_t seq_id, std::uint32_t ub
     if (it == seq_pages_.end()) {
         return false;
     }
-    std::uint32_t total_cells = 0;
-    for (const auto & p : it->second) {
-        total_cells += p.n_valid_tokens;
-    }
-    if (total_cells <= cfg_.bypass_tokens) {
+    const auto cnt = count_pages_for_sparse(it->second, cfg_.page_tokens, cfg_.sink_pages, cfg_.recent_pages);
+    if (cnt.total_cells <= cfg_.bypass_tokens) {
         return false;
     }
-    std::vector<std::size_t> pinned, middle;
-    partition_pages_for_sparse(it->second, cfg_.page_tokens, cfg_.sink_pages, cfg_.recent_pages, pinned, middle);
     if (cfg_.b3_cold_dtype != KvB3ColdDtype::off) {
-        std::size_t cold_middle = 0;
-        for (std::size_t idx : middle) {
-            if (it->second[idx].is_cold) {
-                ++cold_middle;
-            }
-        }
-        return cold_middle > cfg_.topk_pages;
+        return cnt.middle_cold_pages > cfg_.topk_pages;
     }
-    return middle.size() > cfg_.topk_pages;
+    return cnt.middle_total_pages > cfg_.topk_pages;
 }
 
 std::uint32_t KvPagedPool::sparse_selected_valid_rows(std::int32_t seq_id) const noexcept {
@@ -863,26 +940,15 @@ std::uint32_t KvPagedPool::sparse_selected_valid_rows(std::int32_t seq_id) const
     if (it == seq_pages_.end()) {
         return 0;
     }
-    std::vector<std::size_t> pinned, middle;
-    partition_pages_for_sparse(it->second, cfg_.page_tokens, cfg_.sink_pages, cfg_.recent_pages, pinned, middle);
-    std::uint32_t total = 0;
-    for (std::size_t idx : pinned) {
-        total += it->second[idx].n_valid_tokens;
-    }
+    const auto cnt = count_pages_for_sparse(it->second, cfg_.page_tokens, cfg_.sink_pages, cfg_.recent_pages);
+    std::uint32_t total = cnt.pinned_hot_tokens + cnt.pinned_cold_tokens;
     if (cfg_.b3_cold_dtype != KvB3ColdDtype::off) {
-        std::size_t cold_mid = 0;
-        for (std::size_t idx : middle) {
-            if (it->second[idx].is_cold) {
-                ++cold_mid;
-            } else {
-                // Un-demoted hot middle pages stay pinned in the hot pool until demoted.
-                total += it->second[idx].n_valid_tokens;
-            }
-        }
-        const std::size_t k_mid = std::min<std::size_t>(cold_mid, cfg_.topk_pages);
+        // Un-demoted hot middle pages stay pinned in the hot pool until demoted.
+        total += cnt.middle_hot_tokens;
+        const std::size_t k_mid = std::min<std::size_t>(cnt.middle_cold_pages, cfg_.topk_pages);
         total += static_cast<std::uint32_t>(k_mid * cfg_.page_tokens);
     } else {
-        const std::size_t k_mid = std::min<std::size_t>(middle.size(), cfg_.topk_pages);
+        const std::size_t k_mid = std::min<std::size_t>(cnt.middle_total_pages, cfg_.topk_pages);
         total += static_cast<std::uint32_t>(k_mid * cfg_.page_tokens);
     }
     return std::min<std::uint32_t>(total, cfg_.kv_size);
@@ -1401,45 +1467,21 @@ void KvPagedPool::padded_mixed_rows_for_ubatch(std::int32_t seq_id,
     }
     const auto & pages = it->second;
 
-    // Check sparse mode inline while holding mu_
-    bool is_sparse = false;
-    std::vector<std::size_t> pinned, middle;
+    // Check sparse mode inline while holding mu_ (P1-2: zero heap allocations)
     if (cfg_.sparse_enabled && ubatch_n_tokens == 1) {
-        std::uint32_t total_cells = 0;
-        for (const auto & p : pages) total_cells += p.n_valid_tokens;
-        if (total_cells > cfg_.bypass_tokens) {
-            partition_pages_for_sparse(pages, cfg_.page_tokens, cfg_.sink_pages, cfg_.recent_pages, pinned, middle);
-            std::size_t cold_mid = 0;
-            for (std::size_t idx : middle) {
-                if (pages[idx].is_cold) ++cold_mid;
-            }
-            is_sparse = (cold_mid > cfg_.topk_pages);
+        const auto cnt = count_pages_for_sparse(pages, cfg_.page_tokens, cfg_.sink_pages, cfg_.recent_pages);
+        if (cnt.total_cells > cfg_.bypass_tokens && cnt.middle_cold_pages > cfg_.topk_pages) {
+            const std::uint32_t n_cold_pinned = cnt.pinned_cold_tokens;
+            const std::uint32_t n_hot_pinned  = cnt.pinned_hot_tokens + cnt.middle_hot_tokens;
+            const std::uint32_t n_mid_rows = cfg_.topk_pages * cfg_.page_tokens;
+            out_cold_pinned_rows = n_cold_pinned;
+            out_cold_rows = n_mid_rows + n_cold_pinned;
+            const std::uint32_t n_valid = out_cold_rows + n_hot_pinned;
+            const std::uint32_t n_total = std::min<std::uint32_t>(
+                std::max<std::uint32_t>(256u, pad_up_u32(n_valid, 256u)), cfg_.kv_size);
+            out_hot_rows = (n_total > out_cold_rows) ? (n_total - out_cold_rows) : 0u;
+            return;
         }
-    }
-
-    if (is_sparse) {
-        std::uint32_t n_cold_pinned = 0;
-        std::uint32_t n_hot_pinned = 0;
-        for (std::size_t idx : pinned) {
-            if (pages[idx].is_cold) {
-                n_cold_pinned += pages[idx].n_valid_tokens;
-            } else {
-                n_hot_pinned += pages[idx].n_valid_tokens;
-            }
-        }
-        for (std::size_t idx : middle) {
-            if (!pages[idx].is_cold) {
-                n_hot_pinned += pages[idx].n_valid_tokens;
-            }
-        }
-        const std::uint32_t n_mid_rows = cfg_.topk_pages * cfg_.page_tokens;
-        out_cold_pinned_rows = n_cold_pinned;
-        out_cold_rows = n_mid_rows + n_cold_pinned;
-        const std::uint32_t n_valid = out_cold_rows + n_hot_pinned;
-        const std::uint32_t n_total = std::min<std::uint32_t>(
-            std::max<std::uint32_t>(256u, pad_up_u32(n_valid, 256u)), cfg_.kv_size);
-        out_hot_rows = (n_total > out_cold_rows) ? (n_total - out_cold_rows) : 0u;
-        return;
     }
 
     // Dense / Bypass mixed Hot + Cold layout
@@ -1474,8 +1516,10 @@ void KvPagedPool::build_mixed_dense_tables(std::int32_t seq_id,
     n_cold_valid_out = 0;
     n_hot_valid_out = 0;
 
-    std::vector<std::pair<std::int32_t, std::int32_t>> cold_pc;
-    std::vector<std::pair<std::int32_t, std::int32_t>> hot_pc;
+    auto & cold_pc = scratch_pc_a_;
+    auto & hot_pc  = scratch_pc_b_;
+    cold_pc.clear();
+    hot_pc.clear();
     std::uint32_t sel_pages = 0;
 
     auto it = seq_pages_.find(seq_id);
@@ -1492,23 +1536,23 @@ void KvPagedPool::build_mixed_dense_tables(std::int32_t seq_id,
         }
     }
 
-    auto emit_sorted = [](std::vector<std::pair<std::int32_t, std::int32_t>> & pc,
-                          std::int32_t * rows_out,
-                          std::int32_t * pos_out,
-                          std::uint32_t n_padded,
-                          std::uint32_t & n_valid_out) {
+    CellEpochDeduper dedup{scratch_cell_epoch_, scratch_cell_stamp_, scratch_cell_overflow_seen_};
+    auto emit_sorted = [&](std::vector<std::pair<std::int32_t, std::int32_t>> & pc,
+                           std::int32_t * rows_out,
+                           std::int32_t * pos_out,
+                           std::uint32_t n_padded,
+                           std::uint32_t & n_valid_out) {
         std::sort(pc.begin(), pc.end(),
                   [](const auto & a, const auto & b) {
                       return (a.first != b.first) ? (a.first < b.first) : (a.second < b.second);
                   });
-        std::unordered_set<std::int32_t> seen;
-        seen.reserve(pc.size() + 1);
+        dedup.reset(cfg_.kv_size);
         std::uint32_t w = 0;
         for (const auto & [pos, cell] : pc) {
             if (w >= n_padded) {
                 break;
             }
-            if (!seen.insert(cell).second) {
+            if (!dedup.insert(cell)) {
                 continue;
             }
             if (rows_out) rows_out[w] = cell;
@@ -1555,11 +1599,14 @@ std::uint32_t KvPagedPool::build_gpu_sparse_inputs_mixed(std::int32_t seq_id,
     }
 
     const auto & pages = it->second;
-    std::vector<std::size_t> pinned, middle;
+    auto & pinned = scratch_pinned_;
+    auto & middle = scratch_middle_;
     partition_pages_for_sparse(pages, cfg_.page_tokens, cfg_.sink_pages, cfg_.recent_pages, pinned, middle);
 
-    std::vector<std::pair<std::int32_t, std::int32_t>> cold_pinned_pc;
-    std::vector<std::pair<std::int32_t, std::int32_t>> hot_pinned_pc;
+    auto & cold_pinned_pc = scratch_pc_a_;
+    auto & hot_pinned_pc  = scratch_pc_b_;
+    cold_pinned_pc.clear();
+    hot_pinned_pc.clear();
     std::size_t n_cold_middle = 0;
 
     for (std::size_t idx : middle) {
@@ -1583,19 +1630,19 @@ std::uint32_t KvPagedPool::build_gpu_sparse_inputs_mixed(std::int32_t seq_id,
         }
     }
 
-    auto emit_cells = [](std::vector<std::pair<std::int32_t, std::int32_t>> & pc,
-                         std::int32_t * out,
-                         std::uint32_t cap) -> std::uint32_t {
+    CellEpochDeduper dedup{scratch_cell_epoch_, scratch_cell_stamp_, scratch_cell_overflow_seen_};
+    auto emit_cells = [&](std::vector<std::pair<std::int32_t, std::int32_t>> & pc,
+                          std::int32_t * out,
+                          std::uint32_t cap) -> std::uint32_t {
         std::sort(pc.begin(), pc.end(),
                   [](const auto & a, const auto & b) {
                       return (a.first != b.first) ? (a.first < b.first) : (a.second < b.second);
                   });
-        std::unordered_set<std::int32_t> seen;
-        seen.reserve(pc.size() + 1);
+        dedup.reset(cfg_.kv_size);
         std::uint32_t w = 0;
         for (const auto & [pos, cell] : pc) {
             (void) pos;
-            if (!seen.insert(cell).second) continue;
+            if (!dedup.insert(cell)) continue;
             if (out && w < cap) out[w] = cell;
             ++w;
         }
@@ -1656,7 +1703,8 @@ std::uint32_t KvPagedPool::build_compact_row_table(std::int32_t seq_id,
     if (!out_rows || n_rows_padded == 0) {
         return 0;
     }
-    std::vector<std::pair<std::int32_t, std::int32_t>> pos_cell; // (pos, phys_cell)
+    auto & pos_cell = scratch_pc_a_; // (pos, phys_cell)
+    pos_cell.clear();
     std::uint32_t sel_pages = 0;
     auto it = seq_pages_.find(seq_id);
     if (it != seq_pages_.end()) {
@@ -1675,15 +1723,15 @@ std::uint32_t KvPagedPool::build_compact_row_table(std::int32_t seq_id,
                   return (a.first != b.first) ? (a.first < b.first) : (a.second < b.second);
               });
 
-    std::unordered_set<std::int32_t> seen;
-    seen.reserve(pos_cell.size() + 1);
+    CellEpochDeduper dedup{scratch_cell_epoch_, scratch_cell_stamp_, scratch_cell_overflow_seen_};
+    dedup.reset(cfg_.kv_size);
     std::uint32_t written = 0;
     for (const auto & [pos, cell] : pos_cell) {
         (void) pos;
         if (written >= n_rows_padded) {
             break;
         }
-        if (!seen.insert(cell).second) {
+        if (!dedup.insert(cell)) {
             continue;
         }
         out_rows[written++] = cell;

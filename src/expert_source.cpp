@@ -1,6 +1,7 @@
 #include "ppr/expert_source.hpp"
 #include "ppr/runtime_config.hpp"
 #include "ppr/startup_capacity.hpp"
+#include "sha256_port.hpp"
 
 #include "gguf.h"
 
@@ -907,7 +908,8 @@ std::shared_ptr<const ExpertSource> ExpertSource::open(const char * path) {
     }
     return std::unique_ptr<ExpertSource>(new ExpertSource(
         std::move(handles), fadv_random, requested_direct, gguf0.get(),
-        path ? std::string(path) : std::string{}));
+        path ? std::string(path) : std::string{},
+        direct_mode != DirectOpenMode::off));
 }
 
 std::shared_ptr<const ExpertSource> ExpertSource::open(const std::vector<std::string> & paths) {
@@ -932,7 +934,8 @@ std::shared_ptr<const ExpertSource> ExpertSource::open(const std::vector<std::st
         handles.push_back({s.fd.release(), s.direct_fd.release(), s.identity});
     }
     return std::unique_ptr<ExpertSource>(new ExpertSource(
-        std::move(handles), fadv_random, requested_direct, nullptr, paths[0]));
+        std::move(handles), fadv_random, requested_direct, nullptr, paths[0],
+        direct_mode != DirectOpenMode::off));
 }
 
 std::shared_ptr<const ExpertSource> ExpertSource::open(FILE * file) {
@@ -958,13 +961,15 @@ std::shared_ptr<const ExpertSource> ExpertSource::open(const std::vector<FILE *>
         handles.push_back({s.fd.release(), s.direct_fd.release(), s.identity});
     }
     return std::unique_ptr<ExpertSource>(new ExpertSource(
-        std::move(handles), fadv_random, requested_direct));
+        std::move(handles), fadv_random, requested_direct, nullptr, {},
+        direct_mode != DirectOpenMode::off));
 }
 
 ExpertSource::ExpertSource(std::vector<ShardHandle> shards, bool fadv_random_applied,
                            IoDirectMode requested_direct_mode,
                            const ::gguf_context * pre_parsed_shard0,
-                           std::string model_path)
+                           std::string model_path,
+                           bool allow_aos_direct_probe)
     : model_path_(std::move(model_path)),
       shards_(std::move(shards)),
       fadv_random_applied_(fadv_random_applied),
@@ -1511,7 +1516,16 @@ ExpertSource::ExpertSource(std::vector<ShardHandle> shards, bool fadv_random_app
         }
         resident_tensor_bytes_ = total_tensor_bytes - expert_bytes_ - expert_scale_bytes_;
         verify_identity();
+        try_open_aos_sidecar(allow_aos_direct_probe);
     } catch (...) {
+        if (aos_direct_fd_ >= 0) {
+            ::close(aos_direct_fd_);
+            aos_direct_fd_ = -1;
+        }
+        if (aos_fd_ >= 0) {
+            ::close(aos_fd_);
+            aos_fd_ = -1;
+        }
         for (auto & s : shards_) {
             if (s.direct_fd >= 0) {
                 ::close(s.direct_fd);
@@ -1527,6 +1541,12 @@ ExpertSource::ExpertSource(std::vector<ShardHandle> shards, bool fadv_random_app
 }
 
 ExpertSource::~ExpertSource() {
+    if (aos_direct_fd_ >= 0) {
+        ::close(aos_direct_fd_);
+    }
+    if (aos_fd_ >= 0) {
+        ::close(aos_fd_);
+    }
     for (auto & s : shards_) {
         if (s.direct_fd >= 0) {
             ::close(s.direct_fd);
@@ -1758,6 +1778,9 @@ void ExpertSource::verify_identity() const {
     for (std::size_t s = 0; s < shards_.size(); ++s) {
         verify_shard_identity(static_cast<std::uint32_t>(s));
     }
+    if (aos_fd_ >= 0) {
+        verify_aos_identity();
+    }
 }
 
 void ExpertSource::check_pre_read_identity(std::uint64_t offset, std::size_t total_bytes,
@@ -1892,6 +1915,441 @@ std::size_t ExpertSource::read_contiguous(std::size_t layer, std::size_t first_e
     validate_and_advise_extent(layer, first_expert, count, role, destination, result.bytes,
                                verify_block_identity, !direct_read);
     return result.bytes;
+}
+
+void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
+    try {
+        const char * env_val = std::getenv("PPR_AOS_CACHE");
+        bool explicit_mode = false;
+        std::string cand_path;
+        if (!env_val || *env_val == '\0' || std::strcmp(env_val, "auto") == 0) {
+            if (model_path_.empty()) {
+                return;
+            }
+            cand_path = model_path_ + ".ppr-aos";
+        } else if (std::strcmp(env_val, "off") == 0 ||
+                   std::strcmp(env_val, "0") == 0 ||
+                   std::strcmp(env_val, "none") == 0) {
+            return;
+        } else {
+            explicit_mode = true;
+            cand_path = env_val;
+        }
+
+        auto warn_fallback = [&](const std::string & reason) {
+            std::fprintf(stderr,
+                         "[ppr-aos] warning: failed to load %s AoS sidecar '%s' (%s); "
+                         "falling back to original GGUF\n",
+                         explicit_mode ? "explicit" : "auto",
+                         cand_path.c_str(), reason.c_str());
+        };
+
+        const int raw_fd = ::open(cand_path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        if (raw_fd < 0) {
+            const int err = errno;
+            if (!explicit_mode && err == ENOENT) {
+                return;
+            }
+            warn_fallback(std::string("open failed: ") + std::strerror(err));
+            return;
+        }
+        FileDescriptor guard(raw_fd);
+
+        struct stat st{};
+        if (::fstat(raw_fd, &st) != 0) {
+            warn_fallback(std::string("fstat failed: ") + std::strerror(errno));
+            return;
+        }
+        if (!S_ISREG(st.st_mode) || st.st_size < static_cast<off_t>(kAosHeaderBytes + kAosTrailerBytes)) {
+            warn_fallback("not a regular file or too small");
+            return;
+        }
+        const FileIdentity ident = get_identity(raw_fd);
+        const std::uint64_t file_size = ident.size;
+
+        std::uint8_t hdr_raw[kAosHeaderBytes];
+        const auto hr = pread_all(raw_fd, hdr_raw, 0, sizeof(hdr_raw));
+        if (hr.error != 0 || hr.bytes != sizeof(hdr_raw)) {
+            warn_fallback("short or failed header read");
+            return;
+        }
+
+        AosHeader hdr{};
+        if (!decode_aos_header(hdr_raw, hdr)) {
+            warn_fallback("bad magic (expected PPRAOS01)");
+            return;
+        }
+        if (hdr.version != kAosVersion) {
+            warn_fallback("unsupported version " + std::to_string(hdr.version));
+            return;
+        }
+        if (hdr.align_bytes < kAosDefaultAlign || (hdr.align_bytes & (hdr.align_bytes - 1U)) != 0U) {
+            warn_fallback("invalid align_bytes " + std::to_string(hdr.align_bytes));
+            return;
+        }
+        if (hdr.n_layers != layers_.size() || hdr.n_experts != experts_) {
+            warn_fallback("model geometry mismatch (layers/experts)");
+            return;
+        }
+        const std::uint64_t expected_entries =
+            static_cast<std::uint64_t>(hdr.n_layers) * static_cast<std::uint64_t>(hdr.n_experts);
+        if (hdr.dir_offset != kAosHeaderBytes ||
+            static_cast<std::uint64_t>(hdr.dir_entries) != expected_entries) {
+            warn_fallback("invalid directory offset or entry count");
+            return;
+        }
+
+        const auto expected_fp = compute_aos_model_fingerprint(*this);
+        if (hdr.model_fingerprint != expected_fp) {
+            warn_fallback("model_fingerprint mismatch (sidecar belongs to a different GGUF)");
+            return;
+        }
+
+        const std::uint64_t dir_bytes = expected_entries * kAosDirEntryBytes;
+        const std::uint64_t align_u64 = static_cast<std::uint64_t>(hdr.align_bytes);
+        const std::uint64_t raw_after_dir = static_cast<std::uint64_t>(hdr.dir_offset) + dir_bytes;
+        const std::uint64_t rem = raw_after_dir % align_u64;
+        const std::uint64_t data_start = rem == 0 ? raw_after_dir : (raw_after_dir + (align_u64 - rem));
+        if (file_size < data_start + kAosTrailerBytes) {
+            warn_fallback("truncated file (smaller than header + directory + trailer)");
+            return;
+        }
+
+        std::vector<std::uint8_t> dir_raw(static_cast<std::size_t>(dir_bytes));
+        if (!dir_raw.empty()) {
+            const auto dr = pread_all(raw_fd, dir_raw.data(), hdr.dir_offset, dir_raw.size());
+            if (dr.error != 0 || dr.bytes != dir_raw.size()) {
+                warn_fallback("short or failed directory read");
+                return;
+            }
+        }
+
+        std::uint8_t trailer_disk[kAosTrailerBytes];
+        const auto tr = pread_all(raw_fd, trailer_disk, file_size - kAosTrailerBytes, sizeof(trailer_disk));
+        if (tr.error != 0 || tr.bytes != sizeof(trailer_disk)) {
+            warn_fallback("short or failed trailer SHA-256 read");
+            return;
+        }
+
+        Sha256 sha;
+        sha.update(hdr_raw, sizeof(hdr_raw));
+        if (!dir_raw.empty()) {
+            sha.update(dir_raw.data(), dir_raw.size());
+        }
+        std::uint8_t trailer_calc[kAosTrailerBytes];
+        sha.finish(trailer_calc);
+        std::uint8_t diff = 0;
+        for (std::size_t i = 0; i < kAosTrailerBytes; ++i) {
+            diff |= static_cast<std::uint8_t>(trailer_disk[i] ^ trailer_calc[i]);
+        }
+        if (diff != 0) {
+            warn_fallback("SHA-256 integrity check failed (corrupted or truncated sidecar)");
+            return;
+        }
+
+        const std::uint64_t data_end = file_size - kAosTrailerBytes;
+        std::vector<AosDirEntry> dir(static_cast<std::size_t>(expected_entries));
+        std::uint64_t max_end = data_start;
+        std::size_t packed_count = 0;
+
+        for (std::size_t l = 0; l < layers_.size(); ++l) {
+            const bool moe = is_moe_layer(l);
+            bool has_any_scale = false;
+            if (moe) {
+                for (const auto role : roles) {
+                    if (has_role(l, role) &&
+                        (scale_info(l, role, ScaleKind::weight).present ||
+                         scale_info(l, role, ScaleKind::input).present)) {
+                        has_any_scale = true;
+                        break;
+                    }
+                }
+            }
+            for (std::size_t e = 0; e < experts_; ++e) {
+                const std::size_t idx = l * experts_ + e;
+                AosDirEntry ent{};
+                decode_aos_dir_entry(dir_raw.data() + idx * kAosDirEntryBytes, ent);
+                if (!ent.packed()) {
+                    if (ent.file_offset != 0 || ent.role_size[0] != 0 ||
+                        ent.role_size[1] != 0 || ent.role_size[2] != 0) {
+                        warn_fallback("malformed unpacked directory entry");
+                        return;
+                    }
+                    dir[idx] = ent;
+                    continue;
+                }
+                if (!moe || e >= layer_experts_[l] || has_any_scale) {
+                    warn_fallback("directory entry marks non-MoE, out-of-range, or scaled expert as packed");
+                    return;
+                }
+                if (ent.file_offset < data_start ||
+                    (ent.file_offset % align_u64) != 0 ||
+                    (static_cast<std::uint64_t>(ent.total_aligned_bytes) % align_u64) != 0 ||
+                    ent.file_offset > data_end ||
+                    static_cast<std::uint64_t>(ent.total_aligned_bytes) > data_end - ent.file_offset) {
+                    warn_fallback("directory entry offset/length unaligned or out of bounds");
+                    return;
+                }
+                for (std::size_t r = 0; r < 3; ++r) {
+                    if (has_role(l, roles[r])) {
+                        const std::size_t expect_sz = layers_[l][r].bytes;
+                        if (ent.role_size[r] != expect_sz ||
+                            static_cast<std::uint64_t>(ent.role_off[r]) +
+                            static_cast<std::uint64_t>(ent.role_size[r]) > ent.total_aligned_bytes) {
+                            warn_fallback("directory role offset/size mismatch with GGUF");
+                            return;
+                        }
+                    } else if (ent.role_size[r] != 0) {
+                        warn_fallback("directory contains unexpected inactive role");
+                        return;
+                    }
+                }
+                for (std::size_t i = 0; i < 3; ++i) {
+                    if (ent.role_size[i] == 0) continue;
+                    const std::uint64_t a0 = ent.role_off[i];
+                    const std::uint64_t a1 = a0 + ent.role_size[i];
+                    for (std::size_t j = i + 1; j < 3; ++j) {
+                        if (ent.role_size[j] == 0) continue;
+                        const std::uint64_t b0 = ent.role_off[j];
+                        const std::uint64_t b1 = b0 + ent.role_size[j];
+                        if (!(a1 <= b0 || b1 <= a0)) {
+                            warn_fallback("overlapping role ranges in directory entry");
+                            return;
+                        }
+                    }
+                }
+                max_end = std::max(max_end, ent.file_offset + static_cast<std::uint64_t>(ent.total_aligned_bytes));
+                dir[idx] = ent;
+                ++packed_count;
+            }
+        }
+
+        if (packed_count == 0) {
+            warn_fallback("sidecar contains 0 packed experts");
+            return;
+        }
+        if (data_end != max_end) {
+            warn_fallback("file size does not match directory payload bounds (truncated or trailing data)");
+            return;
+        }
+
+        if (fadv_random_applied_) {
+#ifdef POSIX_FADV_RANDOM
+            (void) ::posix_fadvise(raw_fd, 0, 0, POSIX_FADV_RANDOM);
+#elif defined(__APPLE__) && defined(F_RDAHEAD)
+            (void) ::fcntl(raw_fd, F_RDAHEAD, 0);
+#endif
+        }
+
+        int direct_fd = -1;
+        if (allow_direct_probe && hdr.align_bytes >= page_size_ && (hdr.align_bytes % page_size_) == 0) {
+            direct_fd = open_direct_clone(raw_fd, DirectOpenMode::auto_probe);
+        }
+
+        aos_fd_ = guard.release();
+        aos_direct_fd_ = direct_fd;
+        aos_identity_ = ident;
+        aos_cache_path_ = std::move(cand_path);
+        aos_align_bytes_ = hdr.align_bytes;
+        aos_packed_experts_ = packed_count;
+        aos_dir_ = std::move(dir);
+
+        std::fprintf(stderr,
+                     "[ppr-aos] loaded sidecar '%s' (packed_experts=%zu, direct_io=%d, size=%.1f MiB)\n",
+                     aos_cache_path_.c_str(), aos_packed_experts_,
+                     aos_direct_fd_ >= 0 ? 1 : 0,
+                     static_cast<double>(file_size) / (1024.0 * 1024.0));
+    } catch (const std::exception & ex) {
+        std::fprintf(stderr,
+                     "[ppr-aos] warning: exception while loading AoS sidecar (%s); "
+                     "falling back to original GGUF\n", ex.what());
+    } catch (...) {
+        std::fprintf(stderr,
+                     "[ppr-aos] warning: unknown error while loading AoS sidecar; "
+                     "falling back to original GGUF\n");
+    }
+}
+
+bool ExpertSource::has_aos_expert(std::size_t layer, std::size_t expert) const noexcept {
+    const auto * ent = aos_entry_ptr(layer, expert);
+    return ent != nullptr && ent->packed();
+}
+
+const AosDirEntry * ExpertSource::aos_entry_ptr(std::size_t layer, std::size_t expert) const noexcept {
+    if (aos_fd_ < 0 || aos_dir_.empty() || layer >= layers_.size() || expert >= experts_) {
+        return nullptr;
+    }
+    const std::size_t idx = layer * experts_ + expert;
+    if (idx >= aos_dir_.size()) {
+        return nullptr;
+    }
+    return &aos_dir_[idx];
+}
+
+std::array<std::uint8_t, 32> ExpertSource::aos_model_fingerprint() const {
+    return compute_aos_model_fingerprint(*this);
+}
+
+void ExpertSource::record_aos_read(std::uint64_t reqs, std::uint64_t bytes) const noexcept {
+    if (reqs) {
+        aos_reads_.fetch_add(reqs, std::memory_order_relaxed);
+    }
+    if (bytes) {
+        aos_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+    }
+}
+
+void ExpertSource::verify_aos_identity() const {
+    if (aos_fd_ < 0) {
+        return;
+    }
+    fstat_calls_.fetch_add(1, std::memory_order_relaxed);
+    if (!(aos_identity_ == get_identity(aos_fd_))) {
+        throw Error(Failure::source_changed, "AoS sidecar file identity changed");
+    }
+}
+
+std::size_t ExpertSource::read_aos_expert(std::size_t layer, std::size_t expert,
+                                          void * gate_dst, void * up_dst, void * down_dst,
+                                          bool use_direct, std::uint64_t & bytes_read_out,
+                                          void * aligned_bounce,
+                                          std::size_t aligned_bounce_capacity,
+                                          bool verify_block_identity) const {
+    bytes_read_out = 0;
+    const auto * ent = aos_entry_ptr(layer, expert);
+    if (!ent || !ent->packed()) {
+        throw Error(Failure::out_of_range,
+                    "expert is not packed in AoS sidecar (layer=" + std::to_string(layer) +
+                    ", expert=" + std::to_string(expert) + ")");
+    }
+    void * dsts[3] = {gate_dst, up_dst, down_dst};
+    std::size_t payload_bytes = 0;
+    std::size_t payload_span = 0;
+    int first_role = -1;
+    for (std::size_t r = 0; r < 3; ++r) {
+        if (ent->role_size[r] == 0) {
+            continue;
+        }
+        if (dsts[r] == nullptr) {
+            throw Error(Failure::out_of_range,
+                        "null destination buffer for AoS role " + std::string(role_name(roles[r])));
+        }
+        if (first_role < 0 && ent->role_off[r] == 0) {
+            first_role = static_cast<int>(r);
+        }
+        payload_bytes += ent->role_size[r];
+        payload_span = std::max<std::size_t>(
+            payload_span, static_cast<std::size_t>(ent->role_off[r]) + ent->role_size[r]);
+    }
+    if (payload_bytes == 0 || payload_span == 0) {
+        throw Error(Failure::invalid_metadata, "empty AoS directory entry");
+    }
+
+    if (verify_block_identity) {
+        verify_aos_identity();
+    }
+
+    const bool direct_read = use_direct && aos_direct_fd_ >= 0;
+    const int fd = direct_read ? aos_direct_fd_ : aos_fd_;
+    const std::size_t align = std::max<std::size_t>(
+        static_cast<std::size_t>(page_size_), static_cast<std::size_t>(aos_align_bytes_));
+    const std::size_t aligned_len = static_cast<std::size_t>(ent->total_aligned_bytes);
+
+    // Check whether destination pointers form one contiguous [role0 | role1 | role2] region.
+    bool dsts_contiguous = (first_role >= 0);
+    unsigned char * contig_base = dsts_contiguous
+        ? static_cast<unsigned char *>(dsts[first_role])
+        : nullptr;
+    if (dsts_contiguous) {
+        for (std::size_t r = 0; r < 3; ++r) {
+            if (ent->role_size[r] == 0) continue;
+            if (static_cast<unsigned char *>(dsts[r]) != contig_base + ent->role_off[r]) {
+                dsts_contiguous = false;
+                break;
+            }
+        }
+    }
+
+    record_read_request(1);
+    ReadResult res{};
+    std::size_t read_len = 0;
+    bool zero_bounce = false;
+
+    if (!direct_read && dsts_contiguous) {
+        // Buffered 0-bounce fast path: read exact contiguous payload directly into caller buffer.
+        read_len = payload_span;
+        res = pread_all(fd, contig_base, ent->file_offset, read_len);
+        zero_bounce = true;
+    } else if (direct_read && dsts_contiguous &&
+               aligned_bounce != nullptr && aligned_bounce == contig_base &&
+               aligned_bounce_capacity >= aligned_len &&
+               (reinterpret_cast<std::uintptr_t>(contig_base) & (align - 1U)) == 0) {
+        // O_DIRECT 0-bounce fast path: caller explicitly provided a 4K-aligned staging buffer
+        // with >= total_aligned_bytes capacity.
+        read_len = aligned_len;
+        res = pread_all(fd, contig_base, ent->file_offset, read_len);
+        zero_bounce = true;
+    } else {
+        read_len = direct_read ? aligned_len : payload_span;
+        unsigned char * buf = nullptr;
+        if (aligned_bounce != nullptr && aligned_bounce_capacity >= read_len &&
+            (!direct_read || (reinterpret_cast<std::uintptr_t>(aligned_bounce) & (align - 1U)) == 0)) {
+            buf = static_cast<unsigned char *>(aligned_bounce);
+        } else {
+            thread_local ThreadDirectBounce bounce;
+            buf = bounce.ensure(std::max(read_len, align), align);
+            if (!buf) {
+                throw Error(Failure::allocation, "failed to allocate AoS aligned bounce buffer", 0, ENOMEM);
+            }
+        }
+        res = pread_all(fd, buf, ent->file_offset, read_len);
+        if (res.error == 0 && res.bytes >= payload_span) {
+            for (std::size_t r = 0; r < 3; ++r) {
+                if (ent->role_size[r] == 0) continue;
+                std::memcpy(dsts[r], buf + ent->role_off[r], ent->role_size[r]);
+            }
+        }
+    }
+    (void) zero_bounce;
+
+    if (res.error != 0 || res.bytes < (direct_read ? aligned_len : payload_span)) {
+        throw Error(res.error ? Failure::io : Failure::short_read,
+                    "AoS expert read failed for layer " + std::to_string(layer) +
+                    ", expert " + std::to_string(expert),
+                    res.bytes, res.error, ent->file_offset);
+    }
+
+    bytes_read_out = read_len;
+    record_aos_read(1, read_len);
+
+    if (verify_block_identity) {
+        verify_aos_identity();
+    }
+    for (std::size_t r = 0; r < 3; ++r) {
+        if (ent->role_size[r] == 0) continue;
+        const auto & blk = layers_[layer][r];
+        if (!ggml_validate_row_data(blk.type, dsts[r], ent->role_size[r])) {
+            throw Error(Failure::invalid_payload,
+                        "invalid quantized AoS expert payload for layer " + std::to_string(layer) +
+                        ", expert " + std::to_string(expert) + ", role " + role_name(roles[r]),
+                        read_len, 0, ent->file_offset + ent->role_off[r]);
+        }
+    }
+    if (!direct_read && fadv_dontneed_enabled_) {
+#ifdef POSIX_FADV_DONTNEED
+        const int rc = ::posix_fadvise(aos_fd_,
+                                       static_cast<off_t>(ent->file_offset),
+                                       static_cast<off_t>(ent->total_aligned_bytes),
+                                       POSIX_FADV_DONTNEED);
+        if (rc != 0) {
+            fadv_dontneed_failed_.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            fadv_dontneed_calls_.fetch_add(1, std::memory_order_relaxed);
+            fadv_dontneed_bytes_.fetch_add(ent->total_aligned_bytes, std::memory_order_relaxed);
+        }
+#endif
+    }
+    return payload_bytes;
 }
 
 } // namespace ppr
