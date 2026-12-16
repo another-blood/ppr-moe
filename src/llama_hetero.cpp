@@ -742,7 +742,8 @@ void AdrenoQuantRiskSummary::record_tensor(int ggml_type_id, bool is_expert) noe
 }
 
 std::vector<std::string> format_adreno_quant_risk_warnings(const AdrenoQuantRiskSummary & summary,
-                                                           bool has_adreno_q4k_ext) {
+                                                           bool has_adreno_q4k_ext,
+                                                           bool has_full_unpack8_ext) {
     std::vector<std::string> warnings;
     auto append_part = [](std::string & dst, const char * name, std::size_t non_exp, std::size_t exp) {
         const std::size_t tot = non_exp + exp;
@@ -775,7 +776,7 @@ std::vector<std::string> format_adreno_quant_risk_warnings(const AdrenoQuantRisk
             "or run with -ngl 0 (ARM64 CPU).");
     }
 
-    if (summary.total_unpatched_unpack8() > 0) {
+    if (!has_full_unpack8_ext && summary.total_unpatched_unpack8() > 0) {
         std::string detail;
         append_part(detail, "Q8_0", summary.q8_0_non_expert, summary.q8_0_expert);
         append_part(detail, "Q2_K", summary.q2_k_non_expert, summary.q2_k_expert);
@@ -792,13 +793,19 @@ std::vector<std::string> format_adreno_quant_risk_warnings(const AdrenoQuantRisk
         warnings.push_back(
             "[ppr-adreno] WARNING: " + std::to_string(summary.total_unpatched_unpack8()) +
             " tensor(s) placed on Adreno Vulkan use unpatched GLSL unpack8 quant types [" + detail +
-            "] and exhibit silent numerical corruption on Adreno (not covered by vulkan:adreno_q4k). "
-            "Use -ngl 0 (ARM64 CPU) or Q4_K/Q6_K/Q4_0/IQ4_NL weights.");
+            "] and exhibit silent numerical corruption on Adreno. Rebuild with PPR_GGML_EXT=vulkan:adreno_q4k "
+            "(ABI >= 2) or run with -ngl 0 (ARM64 CPU).");
     }
     return warnings;
 }
 
 bool has_vulkan_adreno_q4k_ext() noexcept {
+    return ggml_ext::kCaps.vulkan_adreno_q4k;
+}
+
+bool has_vulkan_adreno_full_unpack8_ext() noexcept {
+    // Compile-time check in ggml_ext_bridge.cpp enforces GGML_PPR_EXT_VULKAN_ADRENO_Q4K_ABI >= 2
+    // (unified types.glsl unpack8 workaround covering all quant types and Q8_0 FlashAttention).
     return ggml_ext::kCaps.vulkan_adreno_q4k;
 }
 
@@ -2022,14 +2029,12 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                     mem_avail, paged_expert_bytes,
                     capacity_add(static_cast<std::uint64_t>(staging_bytes), source_->expert_scale_bytes()),
                     resolved_guard_.guard_active);
-                // Enforce Type A contract: never expand auto Host HS to full-model overflow;
-                // retain only a verifiable small bounded host buffer (<= 256 MiB when HS is
-                // unusable, <= 512 MiB when VRAM-dominant >= 80%).
-                if (env_class_ == EnvClass::type_a && effective_hs_budget > 0) {
-                    const std::uint64_t type_a_cap = env_host_hs_usable_
-                        ? (512ULL << 20)
-                        : (256ULL << 20);
-                    effective_hs_budget = std::min(effective_hs_budget, type_a_cap);
+                // Preserve Type A small-buffer contract ONLY when Host HS is unusable (< 25% of overflow).
+                // When VRAM >= 80% AND env_host_hs_usable_ == true, compute_auto_host_hs_budget_bytes()
+                // already bounds effective_hs_budget <= paged_expert_bytes within safe RAM headroom.
+                if (env_class_ == EnvClass::type_a && !env_host_hs_usable_ && effective_hs_budget > 0) {
+                    constexpr std::uint64_t kTypeAUnusableCap = 256ULL << 20;
+                    effective_hs_budget = std::min(effective_hs_budget, kTypeAUnusableCap);
                     constexpr std::uint64_t kGranularity = 16ULL << 20;
                     effective_hs_budget = (effective_hs_budget / kGranularity) * kGranularity;
                     const std::uint64_t min_top_k_bytes =

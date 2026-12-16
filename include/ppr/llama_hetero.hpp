@@ -546,8 +546,10 @@ struct AdrenoQuantRiskSummary {
 };
 
 std::vector<std::string> format_adreno_quant_risk_warnings(const AdrenoQuantRiskSummary & summary,
-                                                           bool has_adreno_q4k_ext);
+                                                           bool has_adreno_q4k_ext,
+                                                           bool has_full_unpack8_ext = false);
 bool has_vulkan_adreno_q4k_ext() noexcept;
+bool has_vulkan_adreno_full_unpack8_ext() noexcept;
 
 class HeteroExperts {
 public:

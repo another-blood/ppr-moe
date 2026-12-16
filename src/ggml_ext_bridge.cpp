@@ -56,8 +56,8 @@
 #endif
 
 #if PPR_GGML_EXT_VULKAN_ADRENO_Q4K
-#ifndef GGML_PPR_EXT_VULKAN_ADRENO_Q4K_ABI
-#error "PPR_GGML_EXT_VULKAN_ADRENO_Q4K=ON requires the matching ggml-ext/backends/vulkan patch applied to ggml/"
+#if !defined(GGML_PPR_EXT_VULKAN_ADRENO_Q4K_ABI) || (GGML_PPR_EXT_VULKAN_ADRENO_Q4K_ABI < 2)
+#error "PPR_GGML_EXT_VULKAN_ADRENO_Q4K=ON requires ABI >= 2 ggml-ext/backends/vulkan/adreno-q4k.patch applied to ggml/"
 #endif
 #endif
 

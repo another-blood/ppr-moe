@@ -869,13 +869,32 @@ std::uint32_t KvPagedPool::sparse_selected_valid_rows(std::int32_t seq_id) const
     for (std::size_t idx : pinned) {
         total += it->second[idx].n_valid_tokens;
     }
-    const std::size_t k_mid = std::min<std::size_t>(middle.size(), cfg_.topk_pages);
-    total += static_cast<std::uint32_t>(k_mid * cfg_.page_tokens);
+    if (cfg_.b3_cold_dtype != KvB3ColdDtype::off) {
+        std::size_t cold_mid = 0;
+        for (std::size_t idx : middle) {
+            if (it->second[idx].is_cold) {
+                ++cold_mid;
+            } else {
+                // Un-demoted hot middle pages stay pinned in the hot pool until demoted.
+                total += it->second[idx].n_valid_tokens;
+            }
+        }
+        const std::size_t k_mid = std::min<std::size_t>(cold_mid, cfg_.topk_pages);
+        total += static_cast<std::uint32_t>(k_mid * cfg_.page_tokens);
+    } else {
+        const std::size_t k_mid = std::min<std::size_t>(middle.size(), cfg_.topk_pages);
+        total += static_cast<std::uint32_t>(k_mid * cfg_.page_tokens);
+    }
     return std::min<std::uint32_t>(total, cfg_.kv_size);
 }
 
 std::uint32_t KvPagedPool::padded_selected_rows_for_ubatch(std::int32_t seq_id,
                                                            std::uint32_t ubatch_n_tokens) const noexcept {
+    if (cfg_.b3_cold_dtype != KvB3ColdDtype::off) {
+        std::uint32_t n_cold = 0, n_hot = 0, n_cold_pinned = 0;
+        padded_mixed_rows_for_ubatch(seq_id, ubatch_n_tokens, n_cold, n_hot, n_cold_pinned);
+        return std::min<std::uint32_t>(std::max<std::uint32_t>(256u, n_cold + n_hot), cfg_.kv_size);
+    }
     if (should_use_sparse_decode(seq_id, ubatch_n_tokens)) {
         const std::uint32_t n_valid = sparse_selected_valid_rows(seq_id);
         const std::uint32_t padded = std::max<std::uint32_t>(256u, pad_up_u32(n_valid, 256u));
@@ -1433,8 +1452,12 @@ void KvPagedPool::padded_mixed_rows_for_ubatch(std::int32_t seq_id,
             n_hot += p.n_valid_tokens;
         }
     }
-    out_cold_rows = (n_cold == 0) ? 0u : pad_up_u32(n_cold, 256u);
-    const std::uint32_t n_total = std::max<std::uint32_t>(256u, pad_up_u32(out_cold_rows + n_hot, 256u));
+    // Cap cold row padding so it never encroaches on hot rows near kv_size (P1-2 review fix).
+    const std::uint32_t max_cold_for_hot = (cfg_.kv_size > n_hot) ? (cfg_.kv_size - n_hot) : 0u;
+    const std::uint32_t cold_cap = std::min<std::uint32_t>(cfg_.kv_size, std::max<std::uint32_t>(n_cold, max_cold_for_hot));
+    out_cold_rows = (n_cold == 0) ? 0u : std::min<std::uint32_t>(pad_up_u32(n_cold, 256u), cold_cap);
+    const std::uint32_t n_total = std::min<std::uint32_t>(
+        std::max<std::uint32_t>(256u, pad_up_u32(out_cold_rows + n_hot, 256u)), cfg_.kv_size);
     out_hot_rows = (n_total > out_cold_rows) ? (n_total - out_cold_rows) : 0u;
 }
 

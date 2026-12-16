@@ -1,6 +1,6 @@
 # 测试与验证结果
 
-本文档汇总当前主线 `v0.6.6`（基于 `llama.cpp b12992`，默认主线严格 `0 ggml/` diff；标注可选 `ggml-ext` 扩展处均严守 `0 ggml/include/ggml.h` diff）在多平台硬件配置上的数值一致性、长上下文召回（NIAH）、并发稳定性与吞吐实测结果。说明中仅保留无品牌的硬件芯片型号、内存/显存容量及操作系统类型与版本，已剥离整机/厂商/平台品牌、设备标识、网络地址与本地路径。
+本文档汇总当前主线 `v0.6.7`（基于 `llama.cpp b12992`，默认主线严格 `0 ggml/` diff；标注可选 `ggml-ext` 扩展处均严守 `0 ggml/include/ggml.h` diff）在多平台硬件配置上的数值一致性、长上下文召回（NIAH）、并发稳定性与吞吐实测结果。说明中仅保留无品牌的硬件芯片型号、内存/显存容量及操作系统类型与版本，已剥离整机/厂商/平台品牌、设备标识、网络地址与本地路径。
 
 ---
 
@@ -20,7 +20,7 @@
 
 1. **构建、差异与内存安全门禁**：
    - 默认构建在全部平台均通过 `reference_tree:ggml == tree:ggml` 校验（严格 **`0 ggml/` diff**）；全部可选 `ggml-ext` 扩展均通过 **`0 ggml/include/ggml.h` diff** 校验。
-   - 核心单元、并发、满盘/慢盘换页与弹性 KV 压测在 `Ubuntu 26.04.1 LTS`（4 KiB 页）与 `macOS 15.8`（16 KiB 页）通过 **Normal**、**ASan + UBSan (+ LSan)** 与 **TSan** 三档检查（全套三模回归 + 521/521 编解码几何黄金单测全绿），零数据竞争、零越界访问、零内存泄漏。
+   - 核心单元、并发、满盘/慢盘换页与弹性 KV 压测在 `Ubuntu 26.04.1 LTS`（4 KiB 页）与 `macOS 15.8`（16 KiB 页）通过 **Normal**、**ASan + UBSan (+ LSan)** 与 **TSan** 三档检查（`v0.6.7` 27/27 三模回归 + `-Wl,--wrap=pwritev` 故障注入 + 521/521 编解码几何黄金单测全绿），零数据竞争、零越界访问、零内存泄漏。
 2. **可审计数值合同（`[ppr-numeric]`）**：
    - **同后端精确档**（`--ppr-preset exact` / `PPR_PRESET=exact`，`kv_exact=1`、`cold_cpu=0`）：在**同后端、相同有效 KV 类型、微批、线程及 token 轨迹**的已验证配置下（纯 CPU 需同时加 `--no-repack`），全词表原始 logits 与原生 `llama.cpp` 参考基线达成 **100% 原始 SHA-256 逐字节一致**（`bit_diffs = 0`, `max_abs_diff = 0.0`, `cos = 1.0`）。
    - **Type C 低覆盖 Cold-CPU 协作档**：不做舍入后“达标”表述，直接如实报告未舍入 `min_cosine`、argmax 一致数与非有限值计数（`0 non-finite`）。
@@ -42,7 +42,18 @@
 
 ---
 
-## 4. `v0.6.6` 跨平台实测吞吐基线
+## 4. `v0.6.6`–`v0.6.7` 跨平台实测吞吐基线
+
+### 4.0 `v0.6.7` Paged KV Warm Cache 与重分页 `AUTO` 专项实测增益
+
+在 Env-1（Vulkan UMA）与 Env-2（RX 7900 XT HIP，100ms DRM `< 19,200 MiB`）完成 4 模型 280 条等槽/微剖析消融及三项数据驱动优化（严格 `0 ggml/` diff）的 A/B 实测：
+
+| 优化项与平台 | 模型与上下文 | 基线表现 | `v0.6.7` 实测表现 | 收益与核验 |
+|---|---|---|---|---|
+| **Stage 2B 步后持久池 + 批上传**（Env-1 Vulkan / Env-2 HIP） | `30B-A3B` 16K（`M3-2 q3_ppr, W=32`） | 8060S `step0=148.8 ms` / Code `P95=35.70 ms`；7900 XT `step0=158.1 ms` | 8060S **`step0=93.8 ms`** / Code **`P95=33.20 ms`**；7900 XT **`step0=87.6 ms`** | 冷启动 Step 0 降 **`-37% ~ -45%`（`1.81×`）**；8060S 固定轨迹回放 `64/66`（NIAH）与 `66/66`（Code）100% 逐 token 一致 |
+| **`type_a >= 80%` Host HS 悬崖修复**（Env-2 HIP） | `30B-A3B` 4K（`4,947` 槽 = `80.52%`） | 旧 `type_a` 截断 `host_hs=188` 槽：`A_W0=70.86 ms`（`NVMe ~2,281`）、`C_S2B=55.38 ms` | **`host_hs=1,761` 槽**：**`A_W0=51.54 ms`**（`NVMe=226`）、**`C_S2B=34.15 ms`**（`warm_hit=98.7%`） | `host_hs` 扩 `9.4×`、NVMe 降 **~10×**，`A_W0` / `C_S2B` 分别快 **`-19.3 / -21.2 ms/tok`** |
+| **重分页独显 `AUTO` 优选 `L3 M3-2`**（Env-2 HIP） | **68 GiB MoE** 53K `AUTO`（16K NIAH） | `L2 M3-1 Q4_0`：`491` 槽，`pp=32.2 t/s (413.4s)`，`decode=295.0 ms`（`P95=430.7 ms`） | **`L3 M3-2 q3_ppr, W=0`**：**`819–821` 槽**，**`pp=42.0 t/s (317.2s)`**，**`decode=253.1 ms`**（`P95=345.5 ms`） | **回收 `+329` 专家槽**，Prefill **`+30.4%`（`-96.2 s`）**，Decode **`+41.9 ms/tok`**（`P95 -85.1 ms`），NIAH 100% 命中 |
+| **重分页独显 `AUTO` 优选 `L3 M3-2`**（Env-2 HIP） | **235B-A22B** 36K `AUTO`（16K NIAH） | `L2 M3-1 Q4_0`：`646` 槽 | **`L3 M3-2 q3_ppr, W=0`**：**`821` 槽**（`peak=18,330 MiB`） | **回收 `+175` GPU 专家槽**，自动保持 `W=0` 防超主存负载挤槽，NIAH 100% 命中 |
 
 以下均在 `llama-server` 生产入口与统一推荐预设 `--ppr-preset balanced`（零手工 KV/投机参数，除非显式注明）下实测：
 
@@ -93,5 +104,5 @@
 - **Metal 分页 `F8_E4M3`**：常驻模式已通过 100% SHA-256 验证；分页模式受上游 Metal 分页 `MUL_MAT_ID` 算子限制自动 fail-closed 拦截。
 - **Adreno 735 闭源 Vulkan 驱动**：
   - 需保持默认 `safe_ubatch = 8` 与 `-fa auto` F16 FA 护栏（`n_tokens > 8` 会切入含 22 处 `unpack8` 的 `mul_mm_funcs.glsl` 及易编译失败的 `mul_mm.comp`）；
-  - 默认 `core-0diff` 下 `Q4_0` / `IQ4_NL` / `F16` / `F32` 可直跑 Vulkan；运行 `Q4_K` / `Q6_K` 请启用可选 `PPR_GGML_EXT=vulkan:adreno_q4k`（完整闭合 `NUM_COLS=1..8`）；`Q8_0` / `Q2_K` / `Q3_K` / `Q5_K` / `IQ4_XS` 在该驱动上存在 GLSL `unpack8` 静默数值损坏，启动时会显式告警，请改用 `-ngl 0` ARM64 CPU。
+  - 默认 `core-0diff` 下 `Q4_0` / `IQ4_NL` / `F16` / `F32` 可直跑 Vulkan；启用可选 `PPR_GGML_EXT=vulkan:adreno_q4k`（`v0.6.7` 升级至 `ABI 2`）可统一修复 `Q4_K` / `Q6_K` / `Q8_0` / `Q2_K` / `Q3_K` / `Q5_K` / `IQ4_XS` 与 `Q8_0` FA 并闭合 `NUM_COLS=1..8`；未启用该扩展时启动会按最终设备放置显式告警受影响张量，建议启用扩展或改用 `-ngl 0` ARM64 CPU。
 - **并行与覆盖限制**：多卡支持按层切分（`-sm layer`）；`-sm tensor` / `-sm row`、自定义 `-ot` 与 `--override-kv` 会显式 fail-closed 拒绝。

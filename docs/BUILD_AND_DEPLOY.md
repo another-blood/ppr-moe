@@ -1,6 +1,6 @@
 # 编译与部署说明
 
-本文档说明如何从源码构建 PPR-MoE（`v0.6.6`），并部署运行 `llama-server` 与 `llama-cli`。  
+本文档说明如何从源码构建 PPR-MoE（`v0.6.7`），并部署运行 `llama-server` 与 `llama-cli`。  
 当前引擎固定上游基线为 `llama.cpp b12992`（见 [scripts/llama-pin.env](../scripts/llama-pin.env)），默认主线严格维持 **`0 ggml/` diff**，全平台零 SQLite3 / OpenSSL 外部依赖。
 
 ---
@@ -57,7 +57,7 @@ PPR_GGML_EXT="vulkan:adreno_q4k" PPR_BUILD_CLI_SERVER=1 \
 | `hip:async_h2d` | `engine/ggml-ext/backends/hip/sched-async-h2d.patch` | ROCm HIP 确定性零预测异步 H2D 重叠与可选单核页锁定同步（`ABI 3`） |
 | `cuda:async_h2d` | `engine/ggml-ext/backends/cuda/sched-async-h2d.patch` | CUDA 确定性零预测异步 H2D 重叠与可选单核页锁定同步（`ABI 3`） |
 | `vulkan:async_h2d` | `engine/ggml-ext/backends/vulkan/sched-async-h2d.patch` | 独显 Vulkan 专用传输队列合批异步 H2D（`ABI 2`，UMA 自动静态旁路） |
-| `vulkan:adreno_q4k` | `engine/ggml-ext/backends/vulkan/adreno-q4k.patch` | Adreno Vulkan `Q4_K`/`Q6_K` 补丁（`manual_unpack8` + 运行期 `min(NUM_COLS, p.ncols)` 闭合 `NUM_COLS=1..8`） |
+| `vulkan:adreno_q4k` | `engine/ggml-ext/backends/vulkan/adreno-q4k.patch` | Adreno Vulkan `ABI 2` 全量化 `unpack8` 统一补丁（含 `Q4_K`/`Q6_K`/`Q8_0`/`Q2_K`/`Q3_K`/`Q5_K`/`IQ4_XS`、`Q8_0` FA 与运行期 `min(NUM_COLS, p.ncols)` 闭合 `NUM_COLS=1..8`） |
 
 > **离线或镜像仓库构建提示**：若本地已有 `llama.cpp` 仓库副本，可传入本地路径作为仓库参数避免重复网络拉取；将 `<mode>` 设为 `reference` 可构建同提交原生参考基线用于对照验证。
 
@@ -151,7 +151,7 @@ LD_LIBRARY_PATH=./bin PPR_EXPERTS=1 PPR_AUTO_OPT=on \
   --host 127.0.0.1 --port 8080
 ```
 
-- Adreno Vulkan 自动启用 `safe_ubatch = 8` 与 `-fa auto` F16 FlashAttention 护栏，并将 `auto` 分级 KV 摘要设为 `f16`、禁用 `auto q8_0`；启动时会按最终设备放置扫描全模型张量（含非专家 Attention/Output/Embedding 与 MoE 专家权重），对落于 Adreno Vulkan 的 `Q8_0 / Q2_K / Q3_K / Q5_K / IQ4_XS / IQ2_* / IQ3_* / TQ2_0 / MXFP4` 显式汇总受影响类型与张量数告警并建议改用 `-ngl 0` ARM64 CPU（`-ngl 0` 零误报）。
+- Adreno Vulkan 自动启用 `safe_ubatch = 8` 与 `-fa auto` F16 FlashAttention 护栏，并将 `auto` 分级 KV 摘要设为 `f16`；使用可选 `PPR_GGML_EXT="vulkan:adreno_q4k"`（`v0.6.7` 升级至 `ABI 2`）可统一修复 `Q4_K`/`Q6_K`/`Q8_0`/`Q2_K`/`Q3_K`/`Q5_K`/`IQ4_XS` 及 `Q8_0` FA 的 `unpack8` 精度问题；默认 `core-0diff` 构建启动时会按最终设备放置扫描全模型张量（含非专家 Attention/Output/Embedding 与 MoE 专家权重），对落于 Adreno Vulkan 的未修补量化类型显式告警并建议启用 `vulkan:adreno_q4k` 或改用 `-ngl 0` ARM64 CPU（`-ngl 0` 零误报）。
 - **Android 动态库部署提醒**：请将同一次构建产出的整个 `build/android-*/ondemand/cmake/bin/lib*.so` 一并推送至设备 `./bin/` 目录（`llama-server` 至少需要 `libllama.so`、`libggml*.so`、`libllama-server-impl.so`、`libllama-common.so`、`libmtmd.so`；`llama-cli` 另需 `libllama-cli-impl.so`），先运行 `LD_LIBRARY_PATH=./bin ./bin/llama-server --help` 确认链接完整后再加载模型。
 
 ### 3.6 OpenAI 兼容接口调用验证

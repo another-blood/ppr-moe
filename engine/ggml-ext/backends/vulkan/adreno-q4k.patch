@@ -1,61 +1,22 @@
 diff --git a/ggml/include/ggml-vulkan.h b/ggml/include/ggml-vulkan.h
+index ed5ea5f..1c2d14d 100644
 --- a/ggml/include/ggml-vulkan.h
 +++ b/ggml/include/ggml-vulkan.h
-@@ -10,6 +10,9 @@
+@@ -10,6 +10,9 @@ extern "C" {
  #define GGML_VK_NAME "Vulkan"
  #define GGML_VK_MAX_DEVICES 16
  
-+// PPR optional Vulkan Adreno Q4_K/Q6_K workaround extension (ggml-ext/backends/vulkan/adreno-q4k.patch)
-+#define GGML_PPR_EXT_VULKAN_ADRENO_Q4K_ABI 1
++// PPR optional Vulkan Adreno full unpack8 + Q4_K NUM_COLS workaround extension (ggml-ext/backends/vulkan/adreno-q4k.patch)
++#define GGML_PPR_EXT_VULKAN_ADRENO_Q4K_ABI 2
 +
  // backend API
  GGML_BACKEND_API ggml_backend_t ggml_backend_vk_init(size_t dev_num);
  
 diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp
+index 93fbacc..e6692e8 100644
 --- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp
 +++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp
-@@ -5,6 +5,14 @@
- #include "mul_mat_vec_base.glsl"
- 
- layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
-+
-+vec4 manual_unpack8(uint packed) {
-+    return vec4(
-+        packed & 255u,
-+        (packed >> 8) & 255u,
-+        (packed >> 16) & 255u,
-+        packed >> 24);
-+}
- 
- FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
- 
-@@ -22,8 +30,8 @@
- 
-         const uint32_t scale_0_4_l = (scale4_u32 << 16) | scale0_u32;
-         const uint32_t scale_0_4_h = (scale_0_4_l & 0xC0C0C0C0) >> 2;
--        const vec4 scale_0_4_l_f = vec4(unpack8(scale_0_4_l & 0x3F3F3F3F));
--        const vec4 scale8_f = vec4(unpack8((((scale8_u32 << 12) | scale8_u32) & 0x0F0F0F0F) | scale_0_4_h));
-+        const vec4 scale_0_4_l_f = vec4(manual_unpack8(scale_0_4_l & 0x3F3F3F3F));
-+        const vec4 scale8_f = vec4(manual_unpack8((((scale8_u32 << 12) | scale8_u32) & 0x0F0F0F0F) | scale_0_4_h));
- 
-         const FLOAT_TYPE sc0 = scale_0_4_l_f.x;
-         const FLOAT_TYPE sc1 = scale_0_4_l_f.y;
-@@ -42,10 +50,10 @@
-         const uint32_t qs64_u32_lo4 = qs64_u32 & 0x0F0F0F0F;
-         const uint32_t qs64_u32_hi4 = (qs64_u32 >> 4) & 0x0F0F0F0F;
- 
--        const vec4 qs0_lo4 = vec4(unpack8(qs0_u32_lo4));
--        const vec4 qs64_lo4 = vec4(unpack8(qs64_u32_lo4));
--        const vec4 qs0_hi4 = vec4(unpack8(qs0_u32_hi4));
--        const vec4 qs64_hi4 = vec4(unpack8(qs64_u32_hi4));
-+        const vec4 qs0_lo4 = vec4(manual_unpack8(qs0_u32_lo4));
-+        const vec4 qs64_lo4 = vec4(manual_unpack8(qs64_u32_lo4));
-+        const vec4 qs0_hi4 = vec4(manual_unpack8(qs0_u32_hi4));
-+        const vec4 qs64_hi4 = vec4(manual_unpack8(qs64_u32_hi4));
- 
-         const FLOAT_TYPE q4_0  = qs0_lo4.x;
-         const FLOAT_TYPE q4_1  = qs0_lo4.y;
-@@ -64,7 +72,8 @@
+@@ -64,7 +64,8 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im,
          const FLOAT_TYPE q4_14 = qs64_hi4.z;
          const FLOAT_TYPE q4_15 = qs64_hi4.w;
  
@@ -65,36 +26,43 @@ diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp b/ggml/sr
              vec4 by10 =  vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y1_idx) / 4    ]);
              vec4 by132 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y1_idx) / 4 + 8]);
              vec4 by20 =  vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y2_idx) / 4    ]);
-diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k.comp
---- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k.comp
-+++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k.comp
-@@ -7,6 +7,14 @@
- layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/types.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/types.glsl
+index a5dd7fd..ef356a4 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/types.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/types.glsl
+@@ -7,6 +7,35 @@
+ #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+ #extension GL_EXT_shader_16bit_storage : require
  
- shared FLOAT_TYPE sccache[2][BLOCK_SIZE/16][16];
-+
-+vec4 manual_unpack8(uint packed) {
-+    return vec4(
-+        packed & 255u,
-+        (packed >> 8) & 255u,
-+        (packed >> 16) & 255u,
-+        packed >> 24);
++// PPR optional Adreno Vulkan workaround (ggml-ext/backends/vulkan/adreno-q4k.patch, ABI 2):
++// Avoid GLSL unpack8() (OpBitcast to v4uchar/v4char/v2uchar/v2char), which causes silent
++// numerical corruption on Qualcomm Adreno Vulkan compilers across Q4_K/Q6_K/Q8_0/Q2_K/Q3_K/
++// Q5_K/IQ4_XS/IQ2_*/IQ3_*/TQ2_0/MXFP4 and Q8_0 FlashAttention.
++u8vec4 ppr_adreno_unpack8(uint32_t v) {
++    return u8vec4(
++        uint8_t(v & 255u),
++        uint8_t((v >> 8u) & 255u),
++        uint8_t((v >> 16u) & 255u),
++        uint8_t(v >> 24u));
 +}
- 
- FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
- uint csel = 0;
-@@ -46,10 +54,10 @@
-         const uint32_t q2_u32 = ql0_u32_hi4  | qh4_u32;
-         const uint32_t q3_u32 = ql32_u32_hi4 | qh6_u32;
- 
--        const vec4 q0 = vec4(unpack8(q0_u32)) - 32;
--        const vec4 q1 = vec4(unpack8(q1_u32)) - 32;
--        const vec4 q2 = vec4(unpack8(q2_u32)) - 32;
--        const vec4 q3 = vec4(unpack8(q3_u32)) - 32;
-+        const vec4 q0 = vec4(manual_unpack8(q0_u32)) - 32;
-+        const vec4 q1 = vec4(manual_unpack8(q1_u32)) - 32;
-+        const vec4 q2 = vec4(manual_unpack8(q2_u32)) - 32;
-+        const vec4 q3 = vec4(manual_unpack8(q3_u32)) - 32;
- 
-         if (all_threads) {
-             sccache[csel][ix][itid] = FLOAT_TYPE(data_a[ib0 + i].scales[itid]);
++i8vec4 ppr_adreno_unpack8(int32_t v) {
++    const uint32_t u = uint32_t(v);
++    return i8vec4(
++        int8_t(u & 255u),
++        int8_t((u >> 8u) & 255u),
++        int8_t((u >> 16u) & 255u),
++        int8_t(u >> 24u));
++}
++u8vec2 ppr_adreno_unpack8(uint16_t v) {
++    const uint32_t u = uint32_t(v);
++    return u8vec2(uint8_t(u & 255u), uint8_t((u >> 8u) & 255u));
++}
++i8vec2 ppr_adreno_unpack8(int16_t v) {
++    const uint32_t u = uint32_t(v);
++    return i8vec2(int8_t(u & 255u), int8_t((u >> 8u) & 255u));
++}
++#define unpack8 ppr_adreno_unpack8
++
+ #ifdef USE_OCP_FP4
+ #extension GL_EXT_float_e2m1 : require
+ #extension GL_EXT_float_e4m3 : require

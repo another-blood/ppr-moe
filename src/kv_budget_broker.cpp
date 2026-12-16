@@ -438,11 +438,17 @@ std::uint64_t PprHostBudgetBroker::reserve_expert_hs(const ExpertHsLeaseRequest 
     const HostBudgetPlan plan = plan_host_budgets(in);
     std::uint64_t granted = plan.expert_hs_budget_bytes;
 
-    // Preserve Type A contract when caller did not pass explicit HS budget:
-    // retain only a small verifiable host buffer (<= 256 MiB / <= 512 MiB).
-    if (!req.explicit_hs_bytes.has_value() && req.env_class == EnvClass::type_a && granted > 0) {
-        const std::uint64_t type_a_cap = req.env_host_hs_usable ? (512ULL * kMiB) : (256ULL * kMiB);
-        granted = align_down(std::min(granted, type_a_cap), kHsAlignGranularity);
+    // Preserve Type A small-buffer contract ONLY when Host HS is unusable (< 25% of overflow).
+    // When VRAM >= 80% AND Host RAM can comfortably hold the remaining <= 20% overflow
+    // (env_host_hs_usable == true), do NOT artificially chop granted down to 512 MiB —
+    // plan_host_budgets() already bounds granted <= paged_expert_bytes within safe RAM headroom,
+    // preventing the 80% residency NVMe cliff (+26 ms/tok on 30B @ 20 GiB dGPU).
+    if (!req.explicit_hs_bytes.has_value() &&
+        req.env_class == EnvClass::type_a &&
+        !req.env_host_hs_usable &&
+        granted > 0) {
+        constexpr std::uint64_t kTypeAUnusableCap = 256ULL * kMiB;
+        granted = align_down(std::min(granted, kTypeAUnusableCap), kHsAlignGranularity);
         if (req.min_top_k_bytes > 0 && granted < req.min_top_k_bytes) {
             granted = 0;
         }
@@ -1343,6 +1349,23 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                     }
                 }
 
+                std::uint64_t total_paged_exp_all_devs = in.paged_expert_bytes;
+                if (in.per_gpu.size() >= 2) {
+                    total_paged_exp_all_devs = 0ULL;
+                    for (const auto & dev : in.per_gpu) {
+                        total_paged_exp_all_devs = sat_add(total_paged_exp_all_devs, dev.paged_expert_bytes);
+                    }
+                }
+                // True Upload-Bound regime (all paged experts fit in Host RAM, matching over_ram_disk_bound == 0).
+                // Live RX 7900 XT GLM-4.5-Air verification confirmed:
+                // - When over_ram_disk_bound == 0 (Upload-Bound), Stage 2B W=32 wins +21..+26 ms/tok;
+                // - When over_ram_disk_bound == 1 (85% cap_residency, O_DIRECT NVMe active), W=0 (249.8 ms,
+                //   819 slots) beats W=32 (261.3 ms, 783 slots) because 36 freed slots cut O_DIRECT NVMe reads.
+                const bool paged_experts_fit_host_ram =
+                    (in.host_avail_bytes > 0ULL) &&
+                    (total_paged_exp_all_devs > 0ULL) &&
+                    (total_paged_exp_all_devs <= in.host_avail_bytes);
+
                 auto check_single_dev = [&](EnvClass d_env,
                                             std::uint64_t d_v_avail,
                                             std::uint64_t d_gpu_kv,
@@ -1368,23 +1391,32 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                         out_tag = (d_paged_exp == 0ULL) ? "auto_r2_dense" : "auto_r2_high_residency";
                         return true;
                     }
-                    // Frequent-paging MoE regime: require crowding <= 2% AND (residency >= 20% || disk_spill)
+                    // Frequent-paging MoE regime:
+                    // 1) In-RAM Upload-Bound discrete GPU (all paged experts fit in Host RAM, NOT over-RAM NVMe-bound):
+                    //    empirical 4-model ablation (GLM-4.5-Air 16K–48K) proved Stage 2B saves +21..+26 ms/tok
+                    //    while expert-slot cost is only 1.2..8.7 ms/tok -> allow crowding <= 6% & residency >= 10%.
+                    // 2) General / over-RAM NVMe-bound regime (e.g., 235B on 96 GiB RAM):
+                    //    keep strict guard (crowding <= 2% AND (residency >= 20% || disk_spill)).
                     if (exp_avail == 0ULL) {
                         out_tag = "blocked_expert_crowding";
                         return false;
                     }
                     const bool low_crowding = (d_warm_b * 100ULL <= exp_avail * 2ULL);
-                    if (!low_crowding) {
-                        out_tag = "blocked_expert_crowding";
-                        return false;
-                    }
                     const bool not_starved = (exp_avail * 100ULL >= d_paged_exp * 20ULL) || in.disk_spill_enabled;
-                    if (!not_starved) {
-                        out_tag = "blocked_low_residency";
-                        return false;
+                    if (low_crowding && not_starved) {
+                        out_tag = in.disk_spill_enabled ? "auto_r2_paged_disk_spill" : "auto_r2_paged_low_crowding";
+                        return true;
                     }
-                    out_tag = in.disk_spill_enabled ? "auto_r2_paged_disk_spill" : "auto_r2_paged_low_crowding";
-                    return true;
+                    const bool in_ram_low_crowding =
+                        (d_env == EnvClass::type_c) &&
+                        paged_experts_fit_host_ram &&
+                        (d_warm_b * 100ULL <= exp_avail * 6ULL);
+                    if (in_ram_low_crowding && (exp_avail * 100ULL >= d_paged_exp * 10ULL)) {
+                        out_tag = "auto_r2_paged_in_ram_low_crowding";
+                        return true;
+                    }
+                    out_tag = (!low_crowding && !in_ram_low_crowding) ? "blocked_expert_crowding" : "blocked_low_residency";
+                    return false;
                 };
 
                 std::string last_block = "blocked_vram_headroom";
@@ -1835,23 +1867,99 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                 can_auto_q8_0 ? "q8_0_exceeds_tight_cap" : q8_0_block_reason);
         }
 
-        // Per-GPU independent optimal cold tier selection (Regime A vs Regime B)
-        for (auto & ev : evals) {
+        // Per-GPU independent optimal cold tier selection (Regime A vs Regime B).
+        // Two-pass selection (v0.6.7 Review P1-1):
+        //   Pass 1 assigns mandatory GPUs (cannot fit L2 Q4_0/Q3_K within kv_tight) to q3_ppr.
+        //   Pass 2 promotes optional paged-MoE GPUs from L2 M3-1 to L3 M3-2 ONLY when the resulting
+        //   combined Host Q3 footprint fits cleanly inside eff_q3_cap without forcing disk spill,
+        //   q2_ppr downgrade, or spurious fail-closed (respecting both Phase 5a uniform & Phase 5b hetero).
+        const std::uint64_t host_q3_cap = (in.host_avail_bytes * 60ULL) / 100ULL;
+        const std::uint64_t host_q2_cap = (in.host_avail_bytes * 75ULL) / 100ULL;
+        const std::uint64_t eff_q3_cap = (in.disk_spill_enabled && in.disk_spill_ram_cap_bytes > 0ULL)
+            ? std::min<std::uint64_t>(host_q3_cap, in.disk_spill_ram_cap_bytes)
+            : host_q3_cap;
+
+        std::uint64_t mandatory_q3_bytes = 0ULL;
+        std::vector<bool> want_opt_m3_2(evals.size(), false);
+        bool any_opt_m3_2 = false;
+        for (std::size_t idx = 0; idx < evals.size(); ++idx) {
+            auto & ev = evals[idx];
             if (ev.dev->full_kv_bytes == 0 || (ev.q4_0_eligible && ev.est_q4_gpu <= ev.kv_tight)) {
                 ev.chosen_cold = KvB3ColdDtype::q4_0;
                 ev.why = "gpu_l2_m3_1_q4_zero_splits";
+                const std::uint64_t dev_m3_1_cold = sat_sub(ev.est_q4_gpu, ev.est_m3_2_gpu);
+                if (ev.dev->full_kv_bytes > 0ULL &&
+                    ev.dev->env_class == EnvClass::type_c &&
+                    ev.dev->paged_expert_bytes > 0ULL &&
+                    ev.v_avail > 0ULL &&
+                    (ev.v_avail * 100ULL < ev.dev->paged_expert_bytes * 25ULL) &&
+                    (dev_m3_1_cold * 100ULL > ev.v_avail * 15ULL) &&
+                    (ev.est_m3_2_gpu <= ev.kv_hard) &&
+                    (in.host_avail_bytes > 0ULL) &&
+                    cold_dtype_geoms_supported(KvB3ColdDtype::q3_ppr, ev.dev->layer_kv_geoms)) {
+                    want_opt_m3_2[idx] = true;
+                    any_opt_m3_2 = true;
+                }
             } else if (ev.q3_k_eligible && ev.est_q3k_gpu <= ev.kv_tight) {
                 ev.chosen_cold = KvB3ColdDtype::q3_k;
                 ev.why = "gpu_l2_m3_1_q3k_zero_splits";
+                const std::uint64_t dev_m3_1_cold = sat_sub(ev.est_q3k_gpu, ev.est_m3_2_gpu);
+                if (ev.dev->env_class == EnvClass::type_c &&
+                    ev.dev->paged_expert_bytes > 0ULL &&
+                    ev.v_avail > 0ULL &&
+                    (ev.v_avail * 100ULL < ev.dev->paged_expert_bytes * 25ULL) &&
+                    (dev_m3_1_cold * 100ULL > ev.v_avail * 15ULL) &&
+                    (ev.est_m3_2_gpu <= ev.kv_hard) &&
+                    (in.host_avail_bytes > 0ULL) &&
+                    cold_dtype_geoms_supported(KvB3ColdDtype::q3_ppr, ev.dev->layer_kv_geoms)) {
+                    want_opt_m3_2[idx] = true;
+                    any_opt_m3_2 = true;
+                }
             } else if (ev.est_m3_2_gpu <= ev.kv_hard) {
                 ev.chosen_cold = KvB3ColdDtype::q3_ppr;
                 ev.why = "gpu_l3_m3_2_q3_preserve_expert_vram";
+                mandatory_q3_bytes = sat_add(mandatory_q3_bytes, ev.cold_q3);
             } else {
                 return make_fail_result(
                     "multi_gpu_vram_insufficient_even_m3_2",
                     "Multi-GPU fail-closed: GPU " + std::to_string(ev.dev->device_index) +
                     " cannot fit even M3-2 hot+summary KV within safe VRAM",
                     can_auto_q8_0 ? "routed_to_paged_tiered" : q8_0_block_reason);
+            }
+        }
+
+        if (any_opt_m3_2 && eff_q3_cap > 0ULL) {
+            if (!in.allow_hetero_per_gpu_cold) {
+                // Phase 5a uniform mode: promote only if ALL GPUs support q3_ppr geometry, fit est_m3_2_gpu,
+                // and their combined cold_q3 fits cleanly inside eff_q3_cap (zero spill / zero q2 downgrade).
+                bool all_ok_uniform = true;
+                std::uint64_t all_q3_bytes = 0ULL;
+                for (const auto & ev : evals) {
+                    if (ev.est_m3_2_gpu > ev.kv_hard ||
+                        !cold_dtype_geoms_supported(KvB3ColdDtype::q3_ppr, ev.dev->layer_kv_geoms)) {
+                        all_ok_uniform = false;
+                        break;
+                    }
+                    all_q3_bytes = sat_add(all_q3_bytes, ev.cold_q3);
+                }
+                if (all_ok_uniform && all_q3_bytes <= eff_q3_cap) {
+                    for (std::size_t idx = 0; idx < evals.size(); ++idx) {
+                        if (want_opt_m3_2[idx]) {
+                            evals[idx].chosen_cold = KvB3ColdDtype::q3_ppr;
+                            evals[idx].why = "gpu_l3_m3_2_q3_preserve_paged_experts";
+                        }
+                    }
+                }
+            } else {
+                // Phase 5b hetero mode: promote optional GPUs only within remaining eff_q3_cap above mandatory GPUs.
+                std::uint64_t used_q3 = mandatory_q3_bytes;
+                for (std::size_t idx = 0; idx < evals.size(); ++idx) {
+                    if (want_opt_m3_2[idx] && sat_add(used_q3, evals[idx].cold_q3) <= eff_q3_cap) {
+                        evals[idx].chosen_cold = KvB3ColdDtype::q3_ppr;
+                        evals[idx].why = "gpu_l3_m3_2_q3_preserve_paged_experts";
+                        used_q3 = sat_add(used_q3, evals[idx].cold_q3);
+                    }
+                }
             }
         }
 
@@ -1889,9 +1997,6 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                 any_gpu_cold = true;
             }
         }
-
-        const std::uint64_t host_q3_cap = (in.host_avail_bytes * 60ULL) / 100ULL;
-        const std::uint64_t host_q2_cap = (in.host_avail_bytes * 75ULL) / 100ULL;
 
         if (!any_host_cold) {
             bool all_q4 = true;
@@ -2416,6 +2521,34 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
             can_auto_q8_0 ? "q8_0_exceeds_tight_cap" : q8_0_block_reason);
     }
 
+    // v0.6.7 (Candidate 3): On VRAM-constrained discrete GPU (type_c) running heavily paged MoE
+    // (< 25% estimated expert VRAM residency), keeping cold KV on GPU (L2 M3-1 Q4_0/Q3_K) when cold KV
+    // alone consumes > 15% of v_avail severely starves expert VRAM slots (e.g., GLM-4.5-Air 53K:
+    // 2.95 GiB L2 M3-1 halved expert slots 881 -> 491 and regressed decode 213 -> 295 ms/tok).
+    // Prefer Host-RAM L3 M3-2 q3_ppr whenever it fits cleanly in Host RAM without disk spill.
+    const std::uint64_t host_q3_cap = (in.host_avail_bytes * 60ULL) / 100ULL;
+    const std::uint64_t host_q2_cap = (in.host_avail_bytes * 75ULL) / 100ULL;
+    const std::uint64_t l2_target_gpu = q4_0_eligible
+        ? est_m3_1_gpu
+        : (q3_k_eligible_eff ? est_m3_q3k_gpu : est_m3_1_gpu);
+    const std::uint64_t m3_1_cold_vram = sat_sub(l2_target_gpu, est_m3_2_gpu);
+    const bool prefer_m3_2_for_paged_experts =
+        is_moe_paged &&
+        in.env_class == EnvClass::type_c &&
+        (in.host_avail_bytes > 0ULL) &&
+        (v_avail > 0ULL) &&
+        (v_avail * 100ULL < in.paged_expert_bytes * 25ULL) &&
+        (m3_1_cold_vram * 100ULL > v_avail * 15ULL) &&
+        (est_m3_2_gpu <= kv_hard);
+    if (prefer_m3_2_for_paged_experts) {
+        const auto c3_pref = evaluate_cold_candidate(
+            KvB3ColdDtype::q3_ppr, std::make_optional(host_q3_cap), in.layer_kv_geoms, in.n_kv_layers, f16_kv);
+        if (c3_pref.feasible && !c3_pref.needs_disk_spill) {
+            return apply_b2_tier(KvAutoTier::l3_m3_2_q3, KvB3ColdDtype::q3_ppr, est_m3_2_gpu,
+                                 c3_pref.host_resident_bytes, "dgpu_l3_m3_2_q3_preserve_paged_experts");
+        }
+    }
+
     // L2: M3-1 GPU Q4_0 / Q3_K + Q8_0 summaries (preferred compressed tiers: pure GPU zero splits)
     if (q4_0_eligible && est_m3_1_gpu <= kv_tight) {
         return apply_b2_tier(KvAutoTier::l2_m3_1_q4, KvB3ColdDtype::q4_0, est_m3_1_gpu, 0ULL,
@@ -2427,8 +2560,6 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
     }
 
     // L3 / L4: M3-2 Host 3-bit / 2-bit K/V (0 GPU cold VRAM) + Q8_0 summaries
-    const std::uint64_t host_q3_cap = (in.host_avail_bytes * 60ULL) / 100ULL;
-    const std::uint64_t host_q2_cap = (in.host_avail_bytes * 75ULL) / 100ULL;
 
     bool dgpu_m3_2_geom_failed = false;
     std::string dgpu_m3_2_geom_error;
