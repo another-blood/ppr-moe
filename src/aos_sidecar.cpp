@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <climits>
 #include <cstring>
 #include <fcntl.h>
@@ -33,6 +34,10 @@ void write_u64_le(std::uint8_t * p, std::uint64_t v) noexcept {
     }
 }
 
+void write_i64_le(std::uint8_t * p, std::int64_t v) noexcept {
+    write_u64_le(p, static_cast<std::uint64_t>(v));
+}
+
 std::uint16_t read_u16_le(const std::uint8_t * p) noexcept {
     return static_cast<std::uint16_t>(p[0]) |
            static_cast<std::uint16_t>(static_cast<std::uint16_t>(p[1]) << 8U);
@@ -48,28 +53,32 @@ std::uint32_t read_u32_le(const std::uint8_t * p) noexcept {
 std::uint64_t read_u64_le(const std::uint8_t * p) noexcept {
     std::uint64_t v = 0;
     for (std::size_t i = 0; i < 8; ++i) {
-        v |= static_cast<std::uint64_t>(p[i]) << (i * 8U);
+        v |= (static_cast<std::uint64_t>(p[i]) << (i * 8U));
     }
     return v;
 }
 
-void hash_u8(Sha256 & sha, std::uint8_t v) {
+std::int64_t read_i64_le(const std::uint8_t * p) noexcept {
+    return static_cast<std::int64_t>(read_u64_le(p));
+}
+
+void hash_u8(Sha256 & sha, std::uint8_t v) noexcept {
     sha.update(&v, 1);
 }
 
-void hash_u32(Sha256 & sha, std::uint32_t v) {
-    std::uint8_t buf[4];
-    write_u32_le(buf, v);
-    sha.update(buf, sizeof(buf));
+void hash_u32(Sha256 & sha, std::uint32_t v) noexcept {
+    std::uint8_t b[4];
+    write_u32_le(b, v);
+    sha.update(b, sizeof(b));
 }
 
-void hash_u64(Sha256 & sha, std::uint64_t v) {
-    std::uint8_t buf[8];
-    write_u64_le(buf, v);
-    sha.update(buf, sizeof(buf));
+void hash_u64(Sha256 & sha, std::uint64_t v) noexcept {
+    std::uint8_t b[8];
+    write_u64_le(b, v);
+    sha.update(b, sizeof(b));
 }
 
-void hash_i64(Sha256 & sha, std::int64_t v) {
+void hash_i64(Sha256 & sha, std::int64_t v) noexcept {
     hash_u64(sha, static_cast<std::uint64_t>(v));
 }
 
@@ -106,6 +115,44 @@ bool write_all_fd(int fd, const void * data, std::size_t bytes, int & err_out) n
     return true;
 }
 
+bool pwrite_all_fd(int fd, const void * data, std::size_t bytes, std::uint64_t offset, int & err_out) noexcept {
+    const auto * p = static_cast<const std::uint8_t *>(data);
+    std::size_t done = 0;
+    while (done < bytes) {
+        constexpr std::size_t kMaxChunk = 0x7ffff000ULL;
+        const ssize_t n = ::pwrite(fd, p + done, std::min(bytes - done, kMaxChunk),
+                                   static_cast<off_t>(offset + done));
+        if (n > 0) {
+            done += static_cast<std::size_t>(n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            err_out = (n < 0) ? errno : EIO;
+            return false;
+        }
+    }
+    return true;
+}
+
+bool pread_exact_fd(int fd, void * dst, std::size_t bytes, std::uint64_t offset) noexcept {
+    if (fd < 0) {
+        return false;
+    }
+    auto * p = static_cast<std::uint8_t *>(dst);
+    std::size_t done = 0;
+    while (done < bytes) {
+        const ssize_t n = ::pread(fd, p + done, bytes - done, static_cast<off_t>(offset + done));
+        if (n > 0) {
+            done += static_cast<std::size_t>(n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool layer_has_scales(const ExpertSource & source, std::size_t layer) {
     for (const auto role : roles) {
         if (!source.has_role(layer, role)) {
@@ -131,28 +178,130 @@ void fsync_parent_dir_best_effort(const std::string & path) noexcept {
     }
 }
 
-bool pread_exact_fd(int fd, void * dst, std::size_t bytes, std::uint64_t offset) noexcept {
-    if (fd < 0) {
-        return false;
-    }
-    auto * p = static_cast<std::uint8_t *>(dst);
-    std::size_t done = 0;
-    while (done < bytes) {
-        const ssize_t n = ::pread(fd, p + done, bytes - done, static_cast<off_t>(offset + done));
-        if (n > 0) {
-            done += static_cast<std::size_t>(n);
-        } else if (n < 0 && errno == EINTR) {
-            continue;
-        } else {
-            return false;
-        }
-    }
-    return true;
+std::int64_t realtime_now_ns() noexcept {
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+}
+
+inline std::uint64_t rotl64(std::uint64_t x, unsigned r) noexcept {
+    return (x << r) | (x >> (64U - r));
+}
+
+inline std::uint64_t xxh64_round(std::uint64_t acc, std::uint64_t input) noexcept {
+    constexpr std::uint64_t kP1 = 0x9E3779B185EBCA87ULL;
+    constexpr std::uint64_t kP2 = 0xC2B2AE3D27D4EB4FULL;
+    acc += input * kP2;
+    acc = rotl64(acc, 31);
+    acc *= kP1;
+    return acc;
+}
+
+inline std::uint64_t xxh64_merge_round(std::uint64_t acc, std::uint64_t val) noexcept {
+    constexpr std::uint64_t kP1 = 0x9E3779B185EBCA87ULL;
+    constexpr std::uint64_t kP4 = 0x85EBCA77C2B2AE63ULL;
+    val = xxh64_round(0, val);
+    acc ^= val;
+    acc = acc * kP1 + kP4;
+    return acc;
 }
 
 std::atomic<std::uint64_t> g_tmp_seq{0};
 
 } // namespace
+
+std::uint64_t aos_hash_role_bytes(const void * data, std::size_t bytes) noexcept {
+    constexpr std::uint64_t kP1 = 0x9E3779B185EBCA87ULL;
+    constexpr std::uint64_t kP2 = 0xC2B2AE3D27D4EB4FULL;
+    constexpr std::uint64_t kP3 = 0x165667B19E3779F9ULL;
+    constexpr std::uint64_t kP4 = 0x85EBCA77C2B2AE63ULL;
+    constexpr std::uint64_t kP5 = 0x27D4EB2F165667C5ULL;
+    constexpr std::uint64_t kSeed = 0x505052414F533032ULL; // "PPRAOS02"
+
+    const auto * p = static_cast<const std::uint8_t *>(data);
+    const auto * const end = p + bytes;
+    std::uint64_t h64 = 0;
+
+    if (bytes >= 32U) {
+        const auto * const limit = end - 32U;
+        std::uint64_t v1 = kSeed + kP1 + kP2;
+        std::uint64_t v2 = kSeed + kP2;
+        std::uint64_t v3 = kSeed;
+        std::uint64_t v4 = kSeed - kP1;
+        do {
+            std::uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+            std::memcpy(&w0, p + 0, 8);
+            std::memcpy(&w1, p + 8, 8);
+            std::memcpy(&w2, p + 16, 8);
+            std::memcpy(&w3, p + 24, 8);
+            v1 = xxh64_round(v1, w0);
+            v2 = xxh64_round(v2, w1);
+            v3 = xxh64_round(v3, w2);
+            v4 = xxh64_round(v4, w3);
+            p += 32U;
+        } while (p <= limit);
+        h64 = rotl64(v1, 1) + rotl64(v2, 7) + rotl64(v3, 12) + rotl64(v4, 18);
+        h64 = xxh64_merge_round(h64, v1);
+        h64 = xxh64_merge_round(h64, v2);
+        h64 = xxh64_merge_round(h64, v3);
+        h64 = xxh64_merge_round(h64, v4);
+    } else {
+        h64 = kSeed + kP5;
+    }
+
+    h64 += static_cast<std::uint64_t>(bytes);
+    while (p + 8U <= end) {
+        std::uint64_t k1 = 0;
+        std::memcpy(&k1, p, 8);
+        k1 = xxh64_round(0, k1);
+        h64 ^= k1;
+        h64 = rotl64(h64, 27) * kP1 + kP4;
+        p += 8U;
+    }
+    if (p + 4U <= end) {
+        std::uint32_t k1 = 0;
+        std::memcpy(&k1, p, 4);
+        h64 ^= static_cast<std::uint64_t>(k1) * kP1;
+        h64 = rotl64(h64, 23) * kP2 + kP3;
+        p += 4U;
+    }
+    while (p < end) {
+        h64 ^= static_cast<std::uint64_t>(*p) * kP5;
+        h64 = rotl64(h64, 11) * kP1;
+        ++p;
+    }
+
+    h64 ^= h64 >> 33;
+    h64 *= kP2;
+    h64 ^= h64 >> 29;
+    h64 *= kP3;
+    h64 ^= h64 >> 32;
+    return h64;
+}
+
+bool capture_aos_shard_ident_fd(int fd, AosShardIdent & out) noexcept {
+    if (fd < 0) {
+        return false;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+        return false;
+    }
+    out.device = static_cast<std::uint64_t>(st.st_dev);
+    out.inode = static_cast<std::uint64_t>(st.st_ino);
+    out.size = st.st_size >= 0 ? static_cast<std::uint64_t>(st.st_size) : 0ULL;
+#if defined(__APPLE__)
+    out.mtime_sec = static_cast<std::int64_t>(st.st_mtimespec.tv_sec);
+    out.mtime_nsec = static_cast<std::int64_t>(st.st_mtimespec.tv_nsec);
+    out.ctime_sec = static_cast<std::int64_t>(st.st_ctimespec.tv_sec);
+    out.ctime_nsec = static_cast<std::int64_t>(st.st_ctimespec.tv_nsec);
+#else
+    out.mtime_sec = static_cast<std::int64_t>(st.st_mtim.tv_sec);
+    out.mtime_nsec = static_cast<std::int64_t>(st.st_mtim.tv_nsec);
+    out.ctime_sec = static_cast<std::int64_t>(st.st_ctim.tv_sec);
+    out.ctime_nsec = static_cast<std::int64_t>(st.st_ctim.tv_nsec);
+#endif
+    return true;
+}
 
 std::array<std::uint8_t, 32> compute_aos_model_fingerprint(const ExpertSource & source) {
     Sha256 sha;
@@ -203,9 +352,6 @@ std::array<std::uint8_t, 32> compute_aos_model_fingerprint(const ExpertSource & 
         }
     }
 
-    // P1-2: Hash deterministic weight payload samples (first & last MoE block slices per shard,
-    // plus shard header/tail 4 KiB) so replacing a GGUF with a same-shape/same-quant fine-tune
-    // can never alias an existing PPRAOS01 sidecar.
     constexpr std::size_t kSampleBytes = 4096;
     std::uint8_t sample_buf[kSampleBytes];
     struct ShardSpan {
@@ -285,7 +431,7 @@ std::array<std::uint8_t, 32> compute_aos_model_fingerprint(const ExpertSource & 
 }
 
 void encode_aos_header(const AosHeader & hdr, std::uint8_t out[kAosHeaderBytes]) noexcept {
-    std::memcpy(out, hdr.magic.data(), 8);
+    std::memcpy(out + 0, hdr.magic.data(), 8);
     write_u16_le(out + 8, hdr.version);
     write_u16_le(out + 10, hdr.flags);
     write_u32_le(out + 12, hdr.align_bytes);
@@ -294,10 +440,16 @@ void encode_aos_header(const AosHeader & hdr, std::uint8_t out[kAosHeaderBytes])
     write_u32_le(out + 24, hdr.dir_offset);
     write_u32_le(out + 28, hdr.dir_entries);
     std::memcpy(out + 32, hdr.model_fingerprint.data(), 32);
+    std::memcpy(out + 64, hdr.packed_payload_sha256.data(), 32);
+    write_u32_le(out + 96, hdr.n_shards);
+    write_u32_le(out + 100, hdr.reserved);
+    write_i64_le(out + 104, hdr.pack_start_ns);
+    write_u64_le(out + 112, hdr.packed_payload_bytes);
+    write_u64_le(out + 120, hdr.reserved2);
 }
 
 bool decode_aos_header(const std::uint8_t in[kAosHeaderBytes], AosHeader & out) noexcept {
-    std::memcpy(out.magic.data(), in, 8);
+    std::memcpy(out.magic.data(), in + 0, 8);
     out.version = read_u16_le(in + 8);
     out.flags = read_u16_le(in + 10);
     out.align_bytes = read_u32_le(in + 12);
@@ -306,7 +458,33 @@ bool decode_aos_header(const std::uint8_t in[kAosHeaderBytes], AosHeader & out) 
     out.dir_offset = read_u32_le(in + 24);
     out.dir_entries = read_u32_le(in + 28);
     std::memcpy(out.model_fingerprint.data(), in + 32, 32);
+    std::memcpy(out.packed_payload_sha256.data(), in + 64, 32);
+    out.n_shards = read_u32_le(in + 96);
+    out.reserved = read_u32_le(in + 100);
+    out.pack_start_ns = read_i64_le(in + 104);
+    out.packed_payload_bytes = read_u64_le(in + 112);
+    out.reserved2 = read_u64_le(in + 120);
     return out.magic == kAosMagic;
+}
+
+void encode_aos_shard_ident(const AosShardIdent & sid, std::uint8_t out[kAosShardIdentBytes]) noexcept {
+    write_u64_le(out + 0, sid.device);
+    write_u64_le(out + 8, sid.inode);
+    write_u64_le(out + 16, sid.size);
+    write_i64_le(out + 24, sid.mtime_sec);
+    write_i64_le(out + 32, sid.mtime_nsec);
+    write_i64_le(out + 40, sid.ctime_sec);
+    write_i64_le(out + 48, sid.ctime_nsec);
+}
+
+void decode_aos_shard_ident(const std::uint8_t in[kAosShardIdentBytes], AosShardIdent & out) noexcept {
+    out.device = read_u64_le(in + 0);
+    out.inode = read_u64_le(in + 8);
+    out.size = read_u64_le(in + 16);
+    out.mtime_sec = read_i64_le(in + 24);
+    out.mtime_nsec = read_i64_le(in + 32);
+    out.ctime_sec = read_i64_le(in + 40);
+    out.ctime_nsec = read_i64_le(in + 48);
 }
 
 void encode_aos_dir_entry(const AosDirEntry & ent, std::uint8_t out[kAosDirEntryBytes]) noexcept {
@@ -319,6 +497,9 @@ void encode_aos_dir_entry(const AosDirEntry & ent, std::uint8_t out[kAosDirEntry
     write_u32_le(out + 28, ent.role_size[2]);
     write_u32_le(out + 32, ent.total_aligned_bytes);
     write_u32_le(out + 36, ent.flags);
+    write_u64_le(out + 40, ent.role_hash[0]);
+    write_u64_le(out + 48, ent.role_hash[1]);
+    write_u64_le(out + 56, ent.role_hash[2]);
 }
 
 void decode_aos_dir_entry(const std::uint8_t in[kAosDirEntryBytes], AosDirEntry & out) noexcept {
@@ -331,6 +512,9 @@ void decode_aos_dir_entry(const std::uint8_t in[kAosDirEntryBytes], AosDirEntry 
     out.role_size[2] = read_u32_le(in + 28);
     out.total_aligned_bytes = read_u32_le(in + 32);
     out.flags = read_u32_le(in + 36);
+    out.role_hash[0] = read_u64_le(in + 40);
+    out.role_hash[1] = read_u64_le(in + 48);
+    out.role_hash[2] = read_u64_le(in + 56);
 }
 
 AosPackStats pack_aos_sidecar(const ExpertSource & source,
@@ -365,11 +549,22 @@ AosPackStats pack_aos_sidecar(const ExpertSource & source,
     }
     const std::size_t n_layers = source.layers();
     const std::size_t n_experts = source.experts();
-    if (n_layers == 0 || n_experts == 0 ||
+    const std::size_t n_shards = source.shard_count();
+    if (n_layers == 0 || n_experts == 0 || n_shards == 0 ||
         n_layers > std::numeric_limits<std::uint32_t>::max() ||
         n_experts > std::numeric_limits<std::uint32_t>::max() ||
+        n_shards > 65536U ||
         n_layers > std::numeric_limits<std::uint32_t>::max() / n_experts) {
         throw Error(Failure::invalid_metadata, "model dimensions exceed PPRAOS01 directory bounds");
+    }
+
+    // Capture pack_start_ns and per-shard source identities BEFORE reading any expert payload.
+    const std::int64_t pack_start_ns = realtime_now_ns();
+    std::vector<AosShardIdent> shard_idents(n_shards);
+    for (std::size_t s = 0; s < n_shards; ++s) {
+        if (!capture_aos_shard_ident_fd(source.shard_fd(s), shard_idents[s])) {
+            throw Error(Failure::io, "failed to fstat source GGUF shard " + std::to_string(s), 0, errno);
+        }
     }
 
     std::vector<bool> pack_layer(n_layers, false);
@@ -395,8 +590,13 @@ AosPackStats pack_aos_sidecar(const ExpertSource & source,
     }
 
     const std::size_t dir_entries = n_layers * n_experts;
+    const std::uint64_t shard_table_bytes = static_cast<std::uint64_t>(n_shards) * kAosShardIdentBytes;
+    const std::uint64_t dir_offset_u64 = kAosHeaderBytes + shard_table_bytes;
+    if (dir_offset_u64 > std::numeric_limits<std::uint32_t>::max()) {
+        throw Error(Failure::invalid_metadata, "AoS sidecar directory offset overflow");
+    }
     const std::uint64_t dir_bytes = static_cast<std::uint64_t>(dir_entries) * kAosDirEntryBytes;
-    const std::uint64_t data_start = align_up_u64(kAosHeaderBytes + dir_bytes, align);
+    const std::uint64_t data_start = align_up_u64(dir_offset_u64 + dir_bytes, align);
 
     AosPackStats stats{};
     stats.model_fingerprint = compute_aos_model_fingerprint(source);
@@ -478,34 +678,6 @@ AosPackStats pack_aos_sidecar(const ExpertSource & source,
                     "no packable unscaled MoE experts selected for AoS sidecar (0 experts)");
     }
 
-    AosHeader hdr{};
-    hdr.magic = kAosMagic;
-    hdr.version = kAosVersion;
-    hdr.flags = is_partial ? kAosHeaderFlagPartialLayers : 0U;
-    hdr.align_bytes = align;
-    hdr.n_layers = static_cast<std::uint32_t>(n_layers);
-    hdr.n_experts = static_cast<std::uint32_t>(n_experts);
-    hdr.dir_offset = static_cast<std::uint32_t>(kAosHeaderBytes);
-    hdr.dir_entries = static_cast<std::uint32_t>(dir_entries);
-    hdr.model_fingerprint = stats.model_fingerprint;
-
-    std::uint8_t hdr_raw[kAosHeaderBytes];
-    encode_aos_header(hdr, hdr_raw);
-
-    std::vector<std::uint8_t> dir_raw(static_cast<std::size_t>(dir_bytes));
-    for (std::size_t i = 0; i < dir_entries; ++i) {
-        encode_aos_dir_entry(dir[i], dir_raw.data() + i * kAosDirEntryBytes);
-    }
-
-    // Compute trailing SHA-256 over Header || Directory Table.
-    Sha256 trailer_sha;
-    trailer_sha.update(hdr_raw, sizeof(hdr_raw));
-    if (!dir_raw.empty()) {
-        trailer_sha.update(dir_raw.data(), dir_raw.size());
-    }
-    std::uint8_t trailer_digest[kAosTrailerBytes];
-    trailer_sha.finish(trailer_digest);
-
     const std::uint64_t seq = g_tmp_seq.fetch_add(1, std::memory_order_relaxed);
     const std::string tmp_path =
         out_path + ".tmp." + std::to_string(static_cast<long long>(::getpid())) +
@@ -536,22 +708,28 @@ AosPackStats pack_aos_sidecar(const ExpertSource & source,
         throw Error(Failure::io, std::string("failed writing AoS sidecar ") + stage, 0, err);
     };
 
+    // Reserve [0, data_start) with zeroed placeholder before streaming payload;
+    // finalized header + shard_idents + dir (with per-role XXH64 + packed_payload_sha256)
+    // are written back at offset 0 once payload streaming finishes.
     int werr = 0;
-    if (!write_all_fd(fd, hdr_raw, sizeof(hdr_raw), werr)) {
-        fail_write(werr, "header");
-    }
-    if (!dir_raw.empty() && !write_all_fd(fd, dir_raw.data(), dir_raw.size(), werr)) {
-        fail_write(werr, "directory");
-    }
-    const std::size_t pad_bytes = static_cast<std::size_t>(data_start - (kAosHeaderBytes + dir_bytes));
-    if (pad_bytes > 0) {
-        std::vector<std::uint8_t> zeros(pad_bytes, 0);
-        if (!write_all_fd(fd, zeros.data(), zeros.size(), werr)) {
-            fail_write(werr, "header padding");
+    {
+        std::vector<std::uint8_t> zeros(std::min<std::size_t>(static_cast<std::size_t>(data_start), 1ULL << 20), 0);
+        std::uint64_t rem = data_start;
+        while (rem > 0) {
+            const std::size_t n = static_cast<std::size_t>(std::min<std::uint64_t>(rem, zeros.size()));
+            if (!write_all_fd(fd, zeros.data(), n, werr)) {
+                fail_write(werr, "header/directory reservation");
+            }
+            rem -= n;
         }
     }
 
-    // Stream layer-by-layer with bounded RAM (read_buf + write_buf <= max_ram_bytes).
+    // Stream layer-by-layer with bounded RAM (read_buf + write_buf <= max_ram_bytes),
+    // computing per-role XXH64 digests and canonical packed_payload_sha256 on the fly.
+    Sha256 packed_payload_sha;
+    static constexpr char kPayloadDomain[] = "PPRAOS01-PAYLOAD-V2";
+    packed_payload_sha.update(kPayloadDomain, sizeof(kPayloadDomain));
+
     const std::size_t ram_cap = std::max<std::size_t>(options.max_ram_bytes, 8ULL << 20);
     const std::size_t half_ram = ram_cap / 2U;
     std::vector<std::uint8_t> read_buf;
@@ -568,8 +746,6 @@ AosPackStats pack_aos_sidecar(const ExpertSource & source,
         for (std::size_t r = 0; r < 3; ++r) {
             max_role_sz = std::max<std::size_t>(max_role_sz, ent0.role_size[r]);
         }
-        // Choose chunk_exps so both write_buf (chunk * blk_aligned) and read_buf (chunk * max_role_sz)
-        // stay strictly within half_ram (total <= max_ram_bytes).
         const std::size_t max_by_write = std::max<std::size_t>(1, half_ram / std::max<std::size_t>(1, blk_aligned));
         const std::size_t max_by_read = std::max<std::size_t>(1, half_ram / std::max<std::size_t>(1, max_role_sz));
         const std::size_t chunk_exps = std::min<std::size_t>(n_exp_l, std::min(max_by_write, max_by_read));
@@ -607,6 +783,26 @@ AosPackStats pack_aos_sidecar(const ExpertSource & source,
                 }
             }
 
+            // Compute per-role XXH64 and canonical (l, e, r) payload SHA-256 over packed expert bytes.
+            for (std::size_t i = 0; i < count; ++i) {
+                const std::size_t e = e0 + i;
+                auto & ent = dir[l * n_experts + e];
+                for (std::size_t r = 0; r < 3; ++r) {
+                    const std::size_t rsz = ent.role_size[r];
+                    if (rsz == 0) {
+                        ent.role_hash[r] = 0;
+                        continue;
+                    }
+                    const std::uint8_t * rptr = write_buf.data() + i * blk_aligned + ent.role_off[r];
+                    ent.role_hash[r] = aos_hash_role_bytes(rptr, rsz);
+                    hash_u32(packed_payload_sha, static_cast<std::uint32_t>(l));
+                    hash_u32(packed_payload_sha, static_cast<std::uint32_t>(e));
+                    hash_u8(packed_payload_sha, static_cast<std::uint8_t>(r));
+                    hash_u32(packed_payload_sha, static_cast<std::uint32_t>(rsz));
+                    packed_payload_sha.update(rptr, rsz);
+                }
+            }
+
             if (!write_all_fd(fd, write_buf.data(), out_chunk_bytes, werr)) {
                 fail_write(werr, "expert payload");
             }
@@ -618,11 +814,73 @@ AosPackStats pack_aos_sidecar(const ExpertSource & source,
         }
     }
 
+    // Confirm source GGUF shards did not change during packing.
+    source.verify_identity();
+    for (std::size_t s = 0; s < n_shards; ++s) {
+        AosShardIdent post_sid{};
+        if (!capture_aos_shard_ident_fd(source.shard_fd(s), post_sid) || post_sid != shard_idents[s]) {
+            throw Error(Failure::source_changed,
+                        "source GGUF shard " + std::to_string(s) + " changed while packing AoS sidecar");
+        }
+    }
+
+    packed_payload_sha.finish(stats.packed_payload_sha256.data());
+
+    AosHeader hdr{};
+    hdr.magic = kAosMagic;
+    hdr.version = kAosVersion;
+    hdr.flags = is_partial ? kAosHeaderFlagPartialLayers : 0U;
+    hdr.align_bytes = align;
+    hdr.n_layers = static_cast<std::uint32_t>(n_layers);
+    hdr.n_experts = static_cast<std::uint32_t>(n_experts);
+    hdr.dir_offset = static_cast<std::uint32_t>(dir_offset_u64);
+    hdr.dir_entries = static_cast<std::uint32_t>(dir_entries);
+    hdr.model_fingerprint = stats.model_fingerprint;
+    hdr.packed_payload_sha256 = stats.packed_payload_sha256;
+    hdr.n_shards = static_cast<std::uint32_t>(n_shards);
+    hdr.pack_start_ns = pack_start_ns;
+    hdr.packed_payload_bytes = stats.payload_bytes;
+
+    std::uint8_t hdr_raw[kAosHeaderBytes];
+    encode_aos_header(hdr, hdr_raw);
+
+    std::vector<std::uint8_t> shard_raw(static_cast<std::size_t>(shard_table_bytes));
+    for (std::size_t s = 0; s < n_shards; ++s) {
+        encode_aos_shard_ident(shard_idents[s], shard_raw.data() + s * kAosShardIdentBytes);
+    }
+
+    std::vector<std::uint8_t> dir_raw(static_cast<std::size_t>(dir_bytes));
+    for (std::size_t i = 0; i < dir_entries; ++i) {
+        encode_aos_dir_entry(dir[i], dir_raw.data() + i * kAosDirEntryBytes);
+    }
+
+    // Trailing SHA-256 commits Header (incl. packed_payload_sha256 & pack_start_ns) || ShardTable || Directory (incl. role_hash[3]).
+    Sha256 trailer_sha;
+    trailer_sha.update(hdr_raw, sizeof(hdr_raw));
+    if (!shard_raw.empty()) {
+        trailer_sha.update(shard_raw.data(), shard_raw.size());
+    }
+    if (!dir_raw.empty()) {
+        trailer_sha.update(dir_raw.data(), dir_raw.size());
+    }
+    std::uint8_t trailer_digest[kAosTrailerBytes];
+    trailer_sha.finish(trailer_digest);
+
     if (!write_all_fd(fd, trailer_digest, sizeof(trailer_digest), werr)) {
         fail_write(werr, "SHA-256 trailer");
     }
     bytes_written += sizeof(trailer_digest);
     stats.final_file_bytes = bytes_written;
+
+    if (!pwrite_all_fd(fd, hdr_raw, sizeof(hdr_raw), 0, werr)) {
+        fail_write(werr, "finalized header");
+    }
+    if (!shard_raw.empty() && !pwrite_all_fd(fd, shard_raw.data(), shard_raw.size(), kAosHeaderBytes, werr)) {
+        fail_write(werr, "finalized shard identity table");
+    }
+    if (!dir_raw.empty() && !pwrite_all_fd(fd, dir_raw.data(), dir_raw.size(), dir_offset_u64, werr)) {
+        fail_write(werr, "finalized directory");
+    }
 
     if (::fsync(fd) != 0) {
         throw Error(Failure::io, "fsync failed on temporary AoS sidecar " + tmp_path, 0, errno);

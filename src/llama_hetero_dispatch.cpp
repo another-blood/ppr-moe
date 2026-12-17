@@ -1787,6 +1787,19 @@ void HeteroExperts::execute_demand_miss_uploads(ggml_backend_t backend,
                         }
                         try {
                             const unsigned char * base_hot = inf.buf_ptr + inf.head;
+                            bool aos_ok = true;
+                            if (grp.from_aos) {
+                                for (const auto & it : grp.items) {
+                                    const unsigned char * src_hot = base_hot + it.rel_offset;
+                                    if (!source_->verify_aos_role_payload(il, it.expert, it.role_idx, src_hot, it.bytes)) {
+                                        aos_ok = false;
+                                        break;
+                                    }
+                                }
+                                if (!aos_ok) {
+                                    source_->disable_aos_runtime("dispatch io_uring AoS payload checksum mismatch");
+                                }
+                            }
                             for (const auto & it : grp.items) {
                                 const unsigned char * src_hot = base_hot + it.rel_offset;
                                 unsigned char * st_ptr = staging_base_ + it.staging_slot * staging_slot_stride_;
@@ -1797,7 +1810,17 @@ void HeteroExperts::execute_demand_miss_uploads(ggml_backend_t backend,
                                 };
                                 const auto & lease = wave_retain_leases_[it.item_idx];
                                 unsigned char * hs_dst = lease.valid() ? lease.dest_ptrs()[it.role_idx] : nullptr;
-                                if (inf.direct_into_dst) {
+                                if (!aos_ok) {
+                                    // P1-1: Discard corrupted AoS bytes and re-read from intact GGUF
+                                    // before caching in Host HS, uploading to GPU, or setting wave_ready_.
+                                    (void) source_->read_contiguous(
+                                        il, it.expert, 1, roles[it.role_idx],
+                                        role_ptrs[it.role_idx], it.bytes,
+                                        /*verify_block_identity=*/true, /*use_direct=*/false);
+                                    if (hs_dst) {
+                                        std::memcpy(hs_dst, role_ptrs[it.role_idx], it.bytes);
+                                    }
+                                } else if (inf.direct_into_dst) {
                                     if (hs_dst && hs_dst == inf.buf_ptr) {
                                         std::memcpy(role_ptrs[it.role_idx], hs_dst, it.bytes);
                                     } else if (hs_dst) {
@@ -1809,9 +1832,11 @@ void HeteroExperts::execute_demand_miss_uploads(ggml_backend_t backend,
                                         std::memcpy(hs_dst, src_hot, it.bytes);
                                     }
                                 }
-                                source_->validate_and_advise_extent(
-                                    il, it.expert, 1, roles[it.role_idx],
-                                    role_ptrs[it.role_idx], it.bytes, false, false);
+                                if (aos_ok) {
+                                    source_->validate_and_advise_extent(
+                                        il, it.expert, 1, roles[it.role_idx],
+                                        role_ptrs[it.role_idx], it.bytes, false, false);
+                                }
                                 // Mechanism 1: stream completed NVMe role immediately to ppr_h2d_stream!
                                 if (use_async_h2d &&
                                     (wave_role_issued_[it.item_idx] & static_cast<std::uint8_t>(1U << it.role_idx)) == 0) {

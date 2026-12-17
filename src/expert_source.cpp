@@ -1980,20 +1980,24 @@ void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
             return;
         }
         if (hdr.version != kAosVersion) {
-            warn_fallback("unsupported version " + std::to_string(hdr.version));
+            warn_fallback("unsupported version " + std::to_string(hdr.version) +
+                          " (expected v" + std::to_string(kAosVersion) + "; re-pack with ppr-pack-aos)");
             return;
         }
         if (hdr.align_bytes < kAosDefaultAlign || (hdr.align_bytes & (hdr.align_bytes - 1U)) != 0U) {
             warn_fallback("invalid align_bytes " + std::to_string(hdr.align_bytes));
             return;
         }
-        if (hdr.n_layers != layers_.size() || hdr.n_experts != experts_) {
-            warn_fallback("model geometry mismatch (layers/experts)");
+        if (hdr.n_layers != layers_.size() || hdr.n_experts != experts_ || hdr.n_shards != shards_.size()) {
+            warn_fallback("model geometry or shard count mismatch");
             return;
         }
         const std::uint64_t expected_entries =
             static_cast<std::uint64_t>(hdr.n_layers) * static_cast<std::uint64_t>(hdr.n_experts);
-        if (hdr.dir_offset != kAosHeaderBytes ||
+        const std::uint64_t shard_table_bytes =
+            static_cast<std::uint64_t>(hdr.n_shards) * kAosShardIdentBytes;
+        const std::uint64_t expected_dir_offset = kAosHeaderBytes + shard_table_bytes;
+        if (static_cast<std::uint64_t>(hdr.dir_offset) != expected_dir_offset ||
             static_cast<std::uint64_t>(hdr.dir_entries) != expected_entries) {
             warn_fallback("invalid directory offset or entry count");
             return;
@@ -2011,8 +2015,17 @@ void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
         const std::uint64_t rem = raw_after_dir % align_u64;
         const std::uint64_t data_start = rem == 0 ? raw_after_dir : (raw_after_dir + (align_u64 - rem));
         if (file_size < data_start + kAosTrailerBytes) {
-            warn_fallback("truncated file (smaller than header + directory + trailer)");
+            warn_fallback("truncated file (smaller than header + shard table + directory + trailer)");
             return;
+        }
+
+        std::vector<std::uint8_t> shard_raw(static_cast<std::size_t>(shard_table_bytes));
+        if (!shard_raw.empty()) {
+            const auto sr = pread_all(raw_fd, shard_raw.data(), kAosHeaderBytes, shard_raw.size());
+            if (sr.error != 0 || sr.bytes != shard_raw.size()) {
+                warn_fallback("short or failed shard identity table read");
+                return;
+            }
         }
 
         std::vector<std::uint8_t> dir_raw(static_cast<std::size_t>(dir_bytes));
@@ -2033,6 +2046,9 @@ void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
 
         Sha256 sha;
         sha.update(hdr_raw, sizeof(hdr_raw));
+        if (!shard_raw.empty()) {
+            sha.update(shard_raw.data(), shard_raw.size());
+        }
         if (!dir_raw.empty()) {
             sha.update(dir_raw.data(), dir_raw.size());
         }
@@ -2047,9 +2063,15 @@ void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
             return;
         }
 
+        std::vector<AosShardIdent> stored_shards(hdr.n_shards);
+        for (std::size_t s = 0; s < hdr.n_shards; ++s) {
+            decode_aos_shard_ident(shard_raw.data() + s * kAosShardIdentBytes, stored_shards[s]);
+        }
+
         const std::uint64_t data_end = file_size - kAosTrailerBytes;
         std::vector<AosDirEntry> dir(static_cast<std::size_t>(expected_entries));
         std::uint64_t max_end = data_start;
+        std::uint64_t sum_payload_bytes = 0;
         std::size_t packed_count = 0;
 
         for (std::size_t l = 0; l < layers_.size(); ++l) {
@@ -2071,7 +2093,8 @@ void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
                 decode_aos_dir_entry(dir_raw.data() + idx * kAosDirEntryBytes, ent);
                 if (!ent.packed()) {
                     if (ent.file_offset != 0 || ent.role_size[0] != 0 ||
-                        ent.role_size[1] != 0 || ent.role_size[2] != 0) {
+                        ent.role_size[1] != 0 || ent.role_size[2] != 0 ||
+                        ent.role_hash[0] != 0 || ent.role_hash[1] != 0 || ent.role_hash[2] != 0) {
                         warn_fallback("malformed unpacked directory entry");
                         return;
                     }
@@ -2099,7 +2122,8 @@ void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
                             warn_fallback("directory role offset/size mismatch with GGUF");
                             return;
                         }
-                    } else if (ent.role_size[r] != 0) {
+                        sum_payload_bytes += ent.role_size[r];
+                    } else if (ent.role_size[r] != 0 || ent.role_hash[r] != 0) {
                         warn_fallback("directory contains unexpected inactive role");
                         return;
                     }
@@ -2128,9 +2152,132 @@ void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
             warn_fallback("sidecar contains 0 packed experts");
             return;
         }
-        if (data_end != max_end) {
-            warn_fallback("file size does not match directory payload bounds (truncated or trailing data)");
+        if (data_end != max_end || sum_payload_bytes != hdr.packed_payload_bytes) {
+            warn_fallback("file size or payload total does not match directory bounds");
             return;
+        }
+
+        // P1-1 & P1-2: Verify source GGUF binding and sidecar payload integrity.
+        // 1) Check per-shard nanosecond source identities with a 2s racy-timestamp guard.
+        // 2) If any shard identity changed/is racy (or PPR_AOS_VERIFY=full), re-verify packed
+        //    weights directly from source GGUF against hdr.packed_payload_sha256 & role_hash[3]
+        //    (automatic up to 256 MiB; fail-closed for >256 MiB unless PPR_AOS_VERIFY=full).
+        // 3) For sidecars <= 256 MiB (or PPR_AOS_VERIFY=full), also verify sidecar weight bytes
+        //    at open time; larger sidecars verify per-role XXH64 on every read with GGUF fallback.
+        bool force_full_verify = false;
+        if (const char * v_env = std::getenv("PPR_AOS_VERIFY")) {
+            std::string vs(v_env);
+            std::transform(vs.begin(), vs.end(), vs.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (vs == "full" || vs == "strict" || vs == "1") {
+                force_full_verify = true;
+            }
+        }
+
+        constexpr std::int64_t kRacyWindowNs = 2000000000LL;
+        auto to_ns = [](std::int64_t sec, std::int64_t nsec) noexcept -> std::int64_t {
+            if (sec > (std::numeric_limits<std::int64_t>::max() / 1000000000LL) - 2LL) {
+                return std::numeric_limits<std::int64_t>::max();
+            }
+            return sec * 1000000000LL + nsec;
+        };
+        bool all_shards_trusted = (hdr.pack_start_ns > 0);
+        if (all_shards_trusted) {
+            for (std::size_t s = 0; s < shards_.size(); ++s) {
+                AosShardIdent live_sid{};
+                if (!capture_aos_shard_ident_fd(shards_[s].fd, live_sid) || live_sid != stored_shards[s]) {
+                    all_shards_trusted = false;
+                    break;
+                }
+                const std::int64_t m_ns = to_ns(live_sid.mtime_sec, live_sid.mtime_nsec);
+                const std::int64_t c_ns = to_ns(live_sid.ctime_sec, live_sid.ctime_nsec);
+                const std::int64_t latest_mod_ns = std::max(m_ns, c_ns);
+                if (hdr.pack_start_ns <= latest_mod_ns || (hdr.pack_start_ns - latest_mod_ns) < kRacyWindowNs) {
+                    all_shards_trusted = false;
+                    break;
+                }
+            }
+        }
+
+        constexpr std::uint64_t kAutoFullVerifyMaxBytes = 256ULL << 20;
+        const bool can_auto_verify = (hdr.packed_payload_bytes <= kAutoFullVerifyMaxBytes);
+
+        auto verify_packed_stream = [&](bool from_source_gguf, const char * label) -> bool {
+            Sha256 psha;
+            static constexpr char kPayloadDomain[] = "PPRAOS01-PAYLOAD-V2";
+            psha.update(kPayloadDomain, sizeof(kPayloadDomain));
+            auto put_u32 = [&](std::uint32_t v) {
+                std::uint8_t b[4] = {
+                    static_cast<std::uint8_t>(v & 0xFFU),
+                    static_cast<std::uint8_t>((v >> 8) & 0xFFU),
+                    static_cast<std::uint8_t>((v >> 16) & 0xFFU),
+                    static_cast<std::uint8_t>((v >> 24) & 0xFFU),
+                };
+                psha.update(b, 4);
+            };
+            std::vector<std::uint8_t> vbuf;
+            for (std::size_t l = 0; l < layers_.size(); ++l) {
+                for (std::size_t e = 0; e < experts_; ++e) {
+                    const auto & ent = dir[l * experts_ + e];
+                    if (!ent.packed()) {
+                        continue;
+                    }
+                    for (std::size_t r = 0; r < 3; ++r) {
+                        const std::size_t rsz = ent.role_size[r];
+                        if (rsz == 0) {
+                            continue;
+                        }
+                        if (vbuf.size() < rsz) {
+                            vbuf.resize(rsz);
+                        }
+                        ReadResult rr{};
+                        if (from_source_gguf) {
+                            const auto blk = block(l, e, roles[r]);
+                            rr = pread_all(shards_[blk.shard].fd, vbuf.data(), blk.offset, rsz);
+                        } else {
+                            rr = pread_all(raw_fd, vbuf.data(), ent.file_offset + ent.role_off[r], rsz);
+                        }
+                        if (rr.error != 0 || rr.bytes != rsz) {
+                            warn_fallback(std::string(label) + " read failed during integrity verification");
+                            return false;
+                        }
+                        if (aos_hash_role_bytes(vbuf.data(), rsz) != ent.role_hash[r]) {
+                            warn_fallback(std::string(label) + " per-role checksum mismatch (layer=" +
+                                          std::to_string(l) + ", expert=" + std::to_string(e) + ")");
+                            return false;
+                        }
+                        put_u32(static_cast<std::uint32_t>(l));
+                        put_u32(static_cast<std::uint32_t>(e));
+                        const std::uint8_t rb = static_cast<std::uint8_t>(r);
+                        psha.update(&rb, 1);
+                        put_u32(static_cast<std::uint32_t>(rsz));
+                        psha.update(vbuf.data(), rsz);
+                    }
+                }
+            }
+            std::array<std::uint8_t, 32> calc{};
+            psha.finish(calc.data());
+            if (calc != hdr.packed_payload_sha256) {
+                warn_fallback(std::string(label) + " packed payload SHA-256 mismatch");
+                return false;
+            }
+            return true;
+        };
+
+        if (!all_shards_trusted || force_full_verify) {
+            if (!can_auto_verify && !force_full_verify) {
+                warn_fallback("source GGUF shard identity changed or within racy timestamp window; "
+                              "re-pack sidecar or set PPR_AOS_VERIFY=full to verify large sidecar");
+                return;
+            }
+            if (!verify_packed_stream(/*from_source_gguf=*/true, "source GGUF")) {
+                return;
+            }
+        }
+        if (can_auto_verify || force_full_verify) {
+            if (!verify_packed_stream(/*from_source_gguf=*/false, "AoS sidecar")) {
+                return;
+            }
         }
 
         if (fadv_random_applied_) {
@@ -2176,7 +2323,7 @@ bool ExpertSource::has_aos_expert(std::size_t layer, std::size_t expert) const n
 }
 
 const AosDirEntry * ExpertSource::aos_entry_ptr(std::size_t layer, std::size_t expert) const noexcept {
-    if (aos_fd_ < 0 || aos_dir_.empty() || layer >= layers_.size() || expert >= experts_) {
+    if (!has_aos_cache() || layer >= layers_.size() || expert >= experts_) {
         return nullptr;
     }
     const std::size_t idx = layer * experts_ + expert;
@@ -2184,6 +2331,32 @@ const AosDirEntry * ExpertSource::aos_entry_ptr(std::size_t layer, std::size_t e
         return nullptr;
     }
     return &aos_dir_[idx];
+}
+
+bool ExpertSource::verify_aos_role_payload(std::size_t layer, std::size_t expert, std::size_t role_idx,
+                                           const void * data, std::size_t bytes) const noexcept {
+    if (role_idx >= 3 || data == nullptr || layer >= layers_.size() || expert >= experts_) {
+        return false;
+    }
+    const std::size_t idx = layer * experts_ + expert;
+    if (idx >= aos_dir_.size()) {
+        return false;
+    }
+    const auto & ent = aos_dir_[idx];
+    if (!ent.packed() || ent.role_size[role_idx] != bytes) {
+        return false;
+    }
+    return aos_hash_role_bytes(data, bytes) == ent.role_hash[role_idx];
+}
+
+void ExpertSource::disable_aos_runtime(const char * reason) const noexcept {
+    const bool was_disabled = aos_runtime_disabled_.exchange(true, std::memory_order_acq_rel);
+    if (!was_disabled) {
+        std::fprintf(stderr,
+                     "[ppr-aos] ERROR: %s; disabling AoS sidecar '%s' and falling back to original GGUF\n",
+                     reason ? reason : "payload verification failed",
+                     aos_cache_path_.c_str());
+    }
 }
 
 std::array<std::uint8_t, 32> ExpertSource::aos_model_fingerprint() const {
@@ -2325,15 +2498,31 @@ std::size_t ExpertSource::read_aos_expert(std::size_t layer, std::size_t expert,
     if (verify_block_identity) {
         verify_aos_identity();
     }
+    // P1-1: Verify per-role XXH64 content digest BEFORE returning to caller.
+    // On any mismatch or invalid quantized row, discard ALL AoS bytes for this expert,
+    // disable AoS for the remainder of the process, and transparently re-read from intact GGUF.
+    bool aos_payload_ok = true;
     for (std::size_t r = 0; r < 3; ++r) {
         if (ent->role_size[r] == 0) continue;
         const auto & blk = layers_[layer][r];
-        if (!ggml_validate_row_data(blk.type, dsts[r], ent->role_size[r])) {
-            throw Error(Failure::invalid_payload,
-                        "invalid quantized AoS expert payload for layer " + std::to_string(layer) +
-                        ", expert " + std::to_string(expert) + ", role " + role_name(roles[r]),
-                        read_len, 0, ent->file_offset + ent->role_off[r]);
+        if (!verify_aos_role_payload(layer, expert, r, dsts[r], ent->role_size[r]) ||
+            !ggml_validate_row_data(blk.type, dsts[r], ent->role_size[r])) {
+            aos_payload_ok = false;
+            break;
         }
+    }
+    if (!aos_payload_ok) {
+        disable_aos_runtime("runtime AoS expert payload checksum mismatch");
+        std::size_t fallback_total = 0;
+        for (std::size_t r = 0; r < 3; ++r) {
+            if (ent->role_size[r] == 0) continue;
+            const std::size_t got = read_contiguous(
+                layer, expert, 1, roles[r], dsts[r], ent->role_size[r],
+                /*verify_block_identity=*/true, /*use_direct=*/false);
+            fallback_total += got;
+        }
+        bytes_read_out = fallback_total;
+        return fallback_total;
     }
     if (!direct_read && fadv_dontneed_enabled_) {
 #ifdef POSIX_FADV_DONTNEED

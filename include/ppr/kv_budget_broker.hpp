@@ -286,6 +286,22 @@ KvB3WarmDtype resolve_kv_b3_warm_dtype(KvB3WarmDtype requested,
                                        bool quant_ext_supported,
                                        bool q8_0_eligible) noexcept;
 
+struct EffectiveWarmPagesResult {
+    std::uint32_t effective_pages = 0;
+    std::uint32_t min_lag1_pages = 0;
+    bool          lag1_enabled = false;
+};
+
+// Shared effective warm-page calculation used by both VramPlacementPlanner and llama_kv_cache
+// so planned VRAM/RAM reservations match actual Lag-1 / Stage 2A allocations exactly.
+EffectiveWarmPagesResult resolve_effective_warm_pages(
+    std::uint32_t requested_pages,
+    bool          requested_lag1,
+    bool          sparse_enabled,
+    std::uint32_t total_pages,
+    std::uint32_t topk_pages,
+    std::uint32_t sink_pages) noexcept;
+
 struct KvLayerGeometry {
     std::uint32_t n_embd_k_gqa = 0;
     std::uint32_t n_embd_v_gqa = 0;
@@ -418,6 +434,7 @@ struct KvAutoPlanResult {
     std::uint64_t est_disk_staging_bytes = 0;        // Bounded disk-spill staging RAM reserve included in est_host_kv_bytes
     std::uint64_t est_disk_spill_kv_bytes = 0;       // Logical cold KV bytes expected to spill to disk (0 for RAM-only)
     std::uint64_t est_disk_arena_req_bytes = 0;      // 32 KiB slot-aligned disk arena requirement for spilled cold pages
+    bool          cold_disk_spill_active = false;    // P2-2: true ONLY when planner requires and budgets M3-2 cold-KV disk spilling
     std::vector<PerGpuKvPlan> per_gpu;               // Populated when multi-GPU Layer-Split planner runs
     std::string reason;
     std::string error;

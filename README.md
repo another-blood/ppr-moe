@@ -6,7 +6,7 @@
 
 ## 核心能力（`v0.6.8`）
 
-- **按需专家分页、多级缓存与 4K AoS 侧车**：支持单/多片 GGUF 路由专家按需加载、S3-FIFO 防乒乓、有界锁页直连 DMA、`PPRHOT01` 热点画像热启、离线 4 KiB 对齐只读 AoS 侧车（`ppr-pack-aos` / `PPRAOS01` / `PPR_AOS_CACHE`，单专家 1 次读降 `3×` IOPS）与低覆盖独显 Cold-CPU 协作；支持多架构（`qwen3moe` / `qwen3next` / `qwen2moe` / `glm4moe` / `gpt-oss MXFP4` / `olmoe` / Mamba-2 Hybrid）与缩放专家（`NVFP4` / `F8_E4M3`）。
+- **按需专家分页、多级缓存与 4K AoS 侧车**：支持单/多片 GGUF 路由专家按需加载、S3-FIFO 防乒乓、有界锁页直连 DMA、`PPRHOT01` 热点画像热启、离线 4 KiB 对齐只读 AoS 侧车（`ppr-pack-aos` / `PPRAOS01 v2` / `PPR_AOS_CACHE`，逐角色 64-bit XXH64 运行期校验与源 GGUF 纳秒身份绑定，单专家 1 次读降 `3×` IOPS）与低覆盖独显 Cold-CPU 协作；支持多架构（`qwen3moe` / `qwen3next` / `qwen2moe` / `glm4moe` / `gpt-oss MXFP4` / `olmoe` / Mamba-2 Hybrid）与缩放专家（`NVFP4` / `F8_E4M3`）。
 - **分级 KV 卸载、量化 Warm Cache 与弹性 `-c` KV 尾段借用**：启动期联合规划自动落档（`L0` 原生 / 有限 `auto q8_0` / `L2 M3-1 q4_0|q3_k` GPU 零切图 / `L3–L4 M3-2 q3_ppr|q2_ppr` + 可选 `KvSpillArena` 4 KiB `O_DIRECT` 磁盘换页），重分页独显自动优选 `L3 M3-2` 归还 2–3 GiB 专家显存；热路径全面池化（`std::shared_mutex` 并发读、锁外磁盘回读/编码、独显 `<= 16 MiB` 锁页暂存、全路径 `get_n`/`set_n` 批传输与零分配 `WarmLru`/`KvPagedPool`）；支持 Stage 3A `Q8_0` 0-diff 压缩 Warm Cache（`-46.9%` VRAM）与弹性 `-c` KV 尾段借用，全面支持 `-np > 1` 多并发。
 - **自动投机串联与两阶段 KV 退让**：`--ppr-preset balanced|throughput` 自动按模型能力选入 `ngram-mod`、`ngram-mod,draft-mtp`（内置 NextN）或 `ngram-mod,draft-simple`（外挂 `-md`），支持逐 slot `D=0` 休眠/唤醒与超预算两阶段自动退让至 `L3/L4` 长上下文。
 - **可选编译期 `PPR_GGML_EXT` 扩展（默认全关闭，全部 7 份均严守 `0 ggml/include/ggml.h` diff）**：支持 `common:sched`、`{hip,cuda,vulkan}:async_h2d`（确定性零预测异步 H2D 重叠）、`vulkan:adreno_q4k`（`ABI 2` 移动端 Adreno Vulkan 全量化 `unpack8` 与 `Q8_0` FA 修复）与 **`{hip,cuda}:kv_quant_warm`**（`ABI 2` GPU 量化 Warm Cache + 4-输入融合 `Warm+Hot -> F16` Gather，Warm VRAM & H2D 降 `-78.1%`、0 CPU 解码、自动解锁长上下文 `AUTO W=32`）。

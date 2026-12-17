@@ -2192,12 +2192,12 @@ void KvB3ColdPageStore::proactive_async_spill_locked(std::int32_t protect_il, st
     if (resident_ram_bytes_ < soft_watermark) {
         return;
     }
-    // Bound combined staged + in-flight writeback bytes to the planner-aligned staging cap
-    // (checking both local tracking and live KvSpillArena staged+in_flight stats).
+    // Bound combined staged + in-flight + O_DIRECT aligned bounce workspace to the planner staging cap.
     const std::uint64_t async_budget = effective_staging_cap_locked();
     const auto arena_st0 = spill_arena_->stats();
+    const std::uint64_t direct_reserve = arena_st0.live_direct_bounce_bytes;
     std::uint64_t cur_staged_live = std::max<std::uint64_t>(
-        async_inflight_bytes_, arena_st0.live_staged_bytes + arena_st0.live_in_flight_bytes);
+        async_inflight_bytes_, arena_st0.live_staged_bytes + arena_st0.live_in_flight_bytes) + direct_reserve;
     if (cur_staged_live >= async_budget) {
         return;
     }
@@ -2252,11 +2252,14 @@ void KvB3ColdPageStore::proactive_async_spill_locked(std::int32_t protect_il, st
         std::string compat_key = "g" + std::to_string(gen);
         const std::uint64_t rec_ram_bytes =
             blob_bytes + 2ULL * sizeof(std::int32_t) + compat_key.size();
-        // Refresh live arena counter right before submit to stay strictly within staging cap.
+        // Refresh live arena counter right before submit to stay strictly within staging cap
+        // (including KvSegmentedRecord struct overhead and O_DIRECT aligned bounce reserve).
         const auto ast_now = spill_arena_->stats();
-        cur_staged_live = std::max<std::uint64_t>(
-            cur_staged_live, ast_now.live_staged_bytes + ast_now.live_in_flight_bytes);
-        if (cur_staged_live + rec_ram_bytes > async_budget) {
+        const std::uint64_t live_now =
+            ast_now.live_staged_bytes + ast_now.live_in_flight_bytes + ast_now.live_direct_bounce_bytes;
+        cur_staged_live = std::max<std::uint64_t>(cur_staged_live, live_now);
+        const std::uint64_t full_rec_ram = rec_ram_bytes + sizeof(KvSegmentedRecord);
+        if (cur_staged_live + full_rec_ram > async_budget) {
             break; // whole record would breach staging cap; rely on synchronous flush if needed
         }
         KvSegmentedRecord rec;

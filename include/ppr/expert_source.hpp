@@ -175,15 +175,23 @@ public:
     std::uint64_t page_size() const { return page_size_; }
 
     // Optional offline 4 KiB-aligned AoS ([gate|up|down]) sidecar cache (PPRAOS01).
-    bool has_aos_cache() const noexcept { return aos_fd_ >= 0 && !aos_dir_.empty(); }
+    bool has_aos_cache() const noexcept {
+        return aos_fd_ >= 0 && !aos_dir_.empty() &&
+               !aos_runtime_disabled_.load(std::memory_order_acquire);
+    }
     const std::string & aos_cache_path() const noexcept { return aos_cache_path_; }
-    bool aos_direct_io_active() const noexcept { return aos_fd_ >= 0 && aos_direct_fd_ >= 0; }
+    bool aos_direct_io_active() const noexcept {
+        return has_aos_cache() && aos_direct_fd_ >= 0;
+    }
     std::size_t aos_packed_experts() const noexcept { return aos_packed_experts_; }
     std::uint32_t aos_align_bytes() const noexcept { return aos_align_bytes_; }
     int aos_fd() const noexcept { return aos_fd_; }
     int aos_direct_fd() const noexcept { return aos_direct_fd_; }
     bool has_aos_expert(std::size_t layer, std::size_t expert) const noexcept;
     const AosDirEntry * aos_entry_ptr(std::size_t layer, std::size_t expert) const noexcept;
+    bool verify_aos_role_payload(std::size_t layer, std::size_t expert, std::size_t role_idx,
+                                 const void * data, std::size_t bytes) const noexcept;
+    void disable_aos_runtime(const char * reason) const noexcept;
     std::array<std::uint8_t, 32> aos_model_fingerprint() const;
     std::uint64_t aos_reads() const noexcept { return aos_reads_.load(std::memory_order_relaxed); }
     std::uint64_t aos_bytes() const noexcept { return aos_bytes_.load(std::memory_order_relaxed); }
@@ -293,6 +301,7 @@ private:
     std::uint32_t aos_align_bytes_ = kAosDefaultAlign;
     std::size_t aos_packed_experts_ = 0;
     std::vector<AosDirEntry> aos_dir_;
+    mutable std::atomic<bool> aos_runtime_disabled_{false};
     mutable std::atomic<std::uint64_t> aos_reads_{0};
     mutable std::atomic<std::uint64_t> aos_bytes_{0};
 };

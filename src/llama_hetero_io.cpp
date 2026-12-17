@@ -1233,14 +1233,36 @@ void HeteroExperts::wait_cold_nvme_wave(bool rethrow) {
                 }
                 const unsigned char * base_hot = inf.buf_ptr + inf.head;
                 try {
-                    for (const auto & it : grp.items) {
-                        const unsigned char * src_hot = base_hot + it.rel_offset;
-                        if (!inf.direct_into_dst && it.direct_dst != nullptr) {
-                            std::memcpy(it.direct_dst, src_hot, it.bytes);
+                    bool aos_ok = true;
+                    if (grp.from_aos) {
+                        for (const auto & it : grp.items) {
+                            const unsigned char * src_hot = base_hot + it.rel_offset;
+                            if (!source_->verify_aos_role_payload(il, it.expert, it.role_idx, src_hot, it.bytes)) {
+                                aos_ok = false;
+                                break;
+                            }
                         }
-                        source_->validate_and_advise_extent(
-                            il, it.expert, 1, roles[it.role_idx],
-                            src_hot, it.bytes, false, false);
+                    }
+                    if (!aos_ok) {
+                        source_->disable_aos_runtime("cold io_uring AoS payload checksum mismatch");
+                        for (const auto & it : grp.items) {
+                            if (it.direct_dst != nullptr) {
+                                (void) source_->read_contiguous(
+                                    il, it.expert, 1, roles[it.role_idx],
+                                    it.direct_dst, it.bytes,
+                                    /*verify_block_identity=*/true, /*use_direct=*/false);
+                            }
+                        }
+                    } else {
+                        for (const auto & it : grp.items) {
+                            const unsigned char * src_hot = base_hot + it.rel_offset;
+                            if (!inf.direct_into_dst && it.direct_dst != nullptr) {
+                                std::memcpy(it.direct_dst, src_hot, it.bytes);
+                            }
+                            source_->validate_and_advise_extent(
+                                il, it.expert, 1, roles[it.role_idx],
+                                src_hot, it.bytes, false, false);
+                        }
                     }
                 } catch (...) {
                     if (!err) {
@@ -1579,6 +1601,55 @@ void HeteroExperts::execute_coalesced_group(std::size_t worker_idx, const Coales
     }
 
     const unsigned char * base_hot = io_dst + head;
+    if (grp.from_aos) {
+        bool aos_ok = true;
+        for (const auto & it : grp.items) {
+            const unsigned char * src_hot = base_hot + it.rel_offset;
+            if (!source_->verify_aos_role_payload(wave_layer_, it.expert, it.role_idx, src_hot, it.bytes)) {
+                aos_ok = false;
+                break;
+            }
+        }
+        if (!aos_ok) {
+            // P1-1: Discard all corrupted AoS bytes for this group, disable AoS,
+            // and transparently re-read every item from intact read-only GGUF shards
+            // BEFORE copying to Host HS or publishing wave_ready_ / wave_role_ready_mask_.
+            source_->disable_aos_runtime("coalesced AoS payload checksum mismatch");
+            for (const auto & it : grp.items) {
+                if (it.direct_dst != nullptr) {
+                    read_role_from_source(wave_layer_, it.expert, it.role_idx,
+                                          nullptr, it.direct_dst, it.bytes, worker_idx,
+                                          wave_use_direct_, wave_phase_);
+                    continue;
+                }
+                unsigned char * st_ptr = staging_base_ + it.staging_slot * staging_slot_stride_;
+                const std::array<unsigned char *, 3> role_ptrs =
+                    (wave_use_metal_direct_ &&
+                     it.item_idx < wave_metal_dst_ptrs_.size() &&
+                     wave_metal_dst_ptrs_[it.item_idx][it.role_idx] != nullptr)
+                        ? wave_metal_dst_ptrs_[it.item_idx]
+                        : std::array<unsigned char *, 3>{
+                              st_ptr,
+                              st_ptr + cls.role_bytes[0],
+                              st_ptr + cls.role_bytes[0] + cls.role_bytes[1],
+                          };
+                const auto & lease = wave_retain_leases_[it.item_idx];
+                unsigned char * hs_dst = lease.valid() ? lease.dest_ptrs()[it.role_idx] : nullptr;
+                read_role_from_source(wave_layer_, it.expert, it.role_idx,
+                                      role_ptrs[it.role_idx], hs_dst, it.bytes, worker_idx,
+                                      wave_use_direct_, wave_phase_);
+                if (wave_role_ready_mask_) {
+                    wave_role_ready_mask_[it.item_idx].fetch_or(
+                        static_cast<std::uint8_t>(1U << it.role_idx), std::memory_order_release);
+                }
+                if (wave_roles_left_[it.item_idx].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    wave_from_hs_[it.item_idx].store(0, std::memory_order_relaxed);
+                    wave_ready_[it.item_idx].store(1, std::memory_order_release);
+                }
+            }
+            return;
+        }
+    }
     for (const auto & it : grp.items) {
         const unsigned char * src_hot = base_hot + it.rel_offset;
         if (it.direct_dst != nullptr) {

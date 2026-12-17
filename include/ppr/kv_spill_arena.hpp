@@ -212,6 +212,7 @@ struct KvSpillArenaStats {
     bool          write_fault_halted = false;   // A3: persistent write fault halted background retry loop
     bool          direct_io_active = false;     // v0.6.8 Stage 2: true when arena fd uses 4K-aligned O_DIRECT
     std::size_t   direct_io_align_bytes = 4096; // v0.6.8 Stage 2: probed O_DIRECT alignment granularity
+    std::uint64_t live_direct_bounce_bytes = 0; // P2-3: reserved O_DIRECT write bounce cap counted against staging budget
 
     // Live full-scope RAM accounting (staged + in_flight + readback + index)
     std::uint64_t live_staged_bytes = 0;
@@ -245,6 +246,7 @@ public:
 
     bool enabled() const noexcept { return enabled_; }
     bool direct_io_active() const noexcept { return direct_io_active_; }
+    std::uint64_t direct_write_chunk_cap_bytes() const noexcept { return direct_write_chunk_cap_bytes_; }
     const std::string & arena_file_path() const noexcept { return arena_path_; }
     const std::string & physical_device_id() const noexcept { return physical_device_id_; }
     bool same_disk_as_p0() const noexcept { return same_disk_as_p0_; }
@@ -348,6 +350,7 @@ private:
     bool enabled_ = false;
     bool direct_io_active_ = false;
     std::size_t direct_io_align_bytes_ = 4096;
+    std::uint64_t direct_write_chunk_cap_bytes_ = 0;
     int fd_ = -1;
     std::string arena_path_;
     std::string physical_device_id_;

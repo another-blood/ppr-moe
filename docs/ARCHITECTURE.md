@@ -80,7 +80,7 @@ flowchart TB
    - 统一纳入可用显存/统一内存、专家保底（`e_floor`）、投机开关与 Draft/MTP 真实 KV 预留、以及无分配 `ggml_backend_dev_supports_op(GGML_OP_FLASH_ATTN_EXT, Q8_0)` 逐层实测探测（默认 `-fit on` 与 `-fit off` 一致；Adreno Vulkan 纳入 `Q8_0` FA 无条件黑名单）。
    - **五档自动选档序**：`L0_tier_a`（原生全精度）→ 有限 `auto q8_0` →（独显 `type_c` 重分页 `v_avail < 25% paged_exp` 且 `L2 > 15% v_avail` 且 Host RAM 免写盘装得下 `q3_ppr` 时优先直选 **`L3 M3-2 q3_ppr`** 保专家槽位，多卡路径采用两阶段对称预算核验）→ `L2 M3-1`（GPU 原生零切图 `q4_0` / `q3_k` 冷池）→ `L3 M3-2`（0 GPU 冷显存 Host `q3_ppr` + 运行时 SIMD/NEON 编解码）→ `L4 M3-2`（`q2_ppr`）→ `L3 + KvSpillArena` 磁盘换页 → `b1_hybrid` → `fail_closed`。
    - **热路径池化、量化 Warm Cache 与 4-输入融合 Gather（Stage 2B / 3A / 3B / 3C）**：`KvB3ColdPageStore` 采用 `std::shared_mutex` 零拷贝并发解码、锁外磁盘回读与离线编码；冷页降级、摘要、Warm 与 Mask 全路径统一使用工作窃取 CV 持久池、独显 `<= 16 MiB` 锁页暂存与分块 `get_n`/`set_n` 批传输，搭配零分配 `WarmLru`/`KvPagedPool`（`CellEpochDeduper`）与 `eviction_gen` O(1) 校验；支持 Stage 3A `Q8_0` 0-diff 压缩 Warm Cache（`-46.9%` VRAM）与 Stage 3B/3C 可选 `{hip,cuda}:kv_quant_warm`（`ABI 2`，`GGML_TYPE_I8` 存原始 `q3_ppr/q2_ppr` 字节、`-78.1%` Warm VRAM & H2D、0 CPU 解码、4-输入融合 `Warm+Hot -> F16` Gather 消除 `hot get_rows + cast + concat`）；`auto` 门控结合 `<= 1%` 超低挤占门控与内存内 6% 门控，在超主存负载上既护专家槽又能解锁低开销 `quant_ext` Warm Cache。
-   - **多并发 B2 / M3 与 4K `O_DIRECT` 磁盘换页**：完整支持 `n_seq_max > 1`（GQA/MHA、Hybrid DeltaNet、ISWA）、跨层几何精确共享与满盘硬 RAM 上限保护；`KvSpillArena` 新增可选 4 KiB `O_DIRECT` + `FS_NOCOW_FL` + 16 MiB 分块回读（自动回退缓冲 I/O，同时生效于 Prompt Cache 与 M3-2 B3 冷 KV）、标准 `llama.cpp` 原生快照往返（零私有格式）及 `KvPrefixIndex` 内存/磁盘联合前缀复用。
+   - **多并发 B2 / M3 与 4K `O_DIRECT` 磁盘换页**：完整支持 `n_seq_max > 1`（GQA/MHA、Hybrid DeltaNet、ISWA）、跨层几何精确共享、满盘硬 RAM 上限保护与规划零溢出免开盘；`KvSpillArena` 新增可选 4 KiB `O_DIRECT` + `FS_NOCOW_FL` + 16 MiB 分块回读（受控写弹跳缓冲计入 `max_staged_bytes` 预算，`ENOSPC` 后支持冷却自动探活恢复，不支持 `O_DIRECT` 时自动回退缓冲 I/O，同时生效于 Prompt Cache 与 M3-2 B3 冷 KV）、标准 `llama.cpp` 原生快照往返（零私有格式）及 `KvPrefixIndex` 内存/磁盘联合前缀复用。
 2. **弹性 `-c` KV 尾段原地借用（`ElasticKvTail`）**：
    - 启动时将百分比配置向上取整固化为逐张量**整数物理行边界表**，将空闲 KV 尾段原地借作同 GPU 分页专家 L2 缓存（0 `malloc/free`、0 显存碎片、0 改图），自动支持独显分页 MoE、低内存分页 Type B UMA 与 `-np > 1 --kv-unified`；
    - 专家→KV 回收仅在批次入口执行，脏片由永零 L1 `guard_slot` 执行同 GPU D2D（或 Metal 共享内存 `memset`）归零，反向归还严守连续尾部滞回安全界。
@@ -95,7 +95,7 @@ flowchart TB
    - 配合分页感知自适应投机步长 `D`（`rel_acc`）与逐 slot 3 状态 `D=0` 休眠/唤醒，避免低接受率场景放大冷专家 I/O。
 2. **专家缓存与 I/O 管线优化**：
    - **S3-FIFO 防乒乓 + `PPRHOT01` 热启**：优先回收 1-hit 瞬态专家、L2→L1 返聘赋予宽限期并跳过无效降级 D2D；可选 10 KiB 热点画像（仅存指纹与 Top-64 ID，原子落盘）显著压低冷启首请求 TTFT。
-   - **离线 4K 对齐 AoS 只读侧车（`PPRAOS01` / `ppr-pack-aos`）**：可选离线将 `[gate|up|down]` 按专家打包为 4 KiB 对齐只读侧车（含分片权重采样 SHA-256 指纹与尾部全文件校验，源 GGUF 只读防覆盖，损坏或错配静默回退源 GGUF），运行期经 `PPR_AOS_CACHE=auto` 透明启用，将单专家 3 角色随机读收敛为精确 `1.000` 次连续读（NVMe IOPS 降 `3.0×`）。
+   - **离线 4K 对齐 AoS 只读侧车（`PPRAOS01 v2` / `ppr-pack-aos`）**：可选离线将 `[gate|up|down]` 按专家打包为 4 KiB 对齐只读侧车（含头/分片纳秒身份表/目录尾部 SHA-256、2 秒竞态时间窗保护、每角色 64-bit XXH64 与全打包载荷 `packed_payload_sha256`，源 GGUF 只读防覆盖），运行期经 `PPR_AOS_CACHE=auto` 透明启用并在全读路径校验逐角色 XXH64（损坏或源 GGUF 篡改自动透明回退源 GGUF，支持 `PPR_AOS_VERIFY=full` 强制全验），将单专家 3 角色随机读收敛为精确 `1.000` 次连续读（NVMe IOPS 降 `3.0×`）。
    - **持久冷波线程池 + 有界锁页 DMA + Metal 共享直拷**：Linux 缓冲冷波改派持久线程池规避 `io_uring_enter` 同步拷贝停顿；HIP/CUDA 按 256 MiB 分带锁页直连 DMA；Apple Silicon Metal 跳过临时 `MTLBuffer` 与 GPU blit 实现零拷贝直读直拷。
    - **`llama-server` 专家感知微批调度（`SlotMicrobatchSched`）**：在真实分页层 `> 0` 时启用合批摊销、前缀排序与三级公平相位分离。
 3. **多架构与缩放量化**：统一支持 `qwen3moe`、`qwen3next`、`qwen2moe`、`glm4moe`、`gpt-oss`（`MXFP4`）、`olmoe` 与 Mamba-2 Hybrid，以及 `NVFP4` / `F8_E4M3` 分页 per-expert `.scale` / `.input_scale`。

@@ -449,6 +449,7 @@ bool pwritev_all_direct(int fd,
                         std::uint64_t offset,
                         const std::vector<WriteSpan> & spans,
                         std::size_t align,
+                        std::size_t max_chunk_bytes,
                         AlignedDirectBuf & bounce,
                         std::size_t & syscalls_out,
                         std::uint64_t & bytes_written_out,
@@ -457,7 +458,8 @@ bool pwritev_all_direct(int fd,
         if (err_out) *err_out = EINVAL;
         return false;
     }
-    const std::size_t max_chunk = align_up_sz(kDirectIoChunkBytes, align);
+    const std::size_t req_chunk = (max_chunk_bytes >= align) ? max_chunk_bytes : kDirectIoChunkBytes;
+    const std::size_t max_chunk = (req_chunk / align) * align;
     std::size_t idx = 0;
     std::size_t span_off = 0;
     std::uint64_t file_off = offset;
@@ -1332,6 +1334,22 @@ KvSpillArena::KvSpillArena(KvSpillArenaConfig cfg) : cfg_(std::move(cfg)) {
         }
     }
 
+    if (direct_io_active_) {
+        // P2-3: Bound the persistent O_DIRECT aligned write bounce buffer strictly within a
+        // quarter of max_staged_bytes (capped at 4 MiB, aligned to direct_io_align_bytes_)
+        // so staged + in_flight + aligned copy never exceed the planned staging budget.
+        const std::uint64_t align_u64 = static_cast<std::uint64_t>(direct_io_align_bytes_);
+        const std::uint64_t half_cap = std::max<std::uint64_t>(align_u64, cfg_.max_staged_bytes / 2ULL);
+        const std::uint64_t quarter = cfg_.max_staged_bytes / 4ULL;
+        const std::uint64_t raw_cap = std::min<std::uint64_t>(
+            std::min<std::uint64_t>(4ULL << 20, half_cap),
+            std::max<std::uint64_t>(align_u64, quarter));
+        direct_write_chunk_cap_bytes_ = std::max<std::uint64_t>(align_u64, (raw_cap / align_u64) * align_u64);
+    } else {
+        direct_write_chunk_cap_bytes_ = 0ULL;
+    }
+    stats_.live_direct_bounce_bytes = direct_write_chunk_cap_bytes_;
+
     allocator_ = std::make_unique<ArenaExtentAllocator>(total_slots, cfg_.slot_size_bytes);
     physical_device_id_ = resolve_physical_disk_id(cfg_.disk_dir);
     same_disk_as_p0_ = true;
@@ -1487,7 +1505,10 @@ std::uint64_t KvSpillArena::submit(KvSegmentedRecord && record) {
         ++stats_.entries_dropped_oversize;
         return 0;
     }
-    if (!is_pinned && ram_b > cfg_.max_staged_bytes) {
+    const std::uint64_t eff_max_staged = (cfg_.max_staged_bytes > direct_write_chunk_cap_bytes_)
+        ? (cfg_.max_staged_bytes - direct_write_chunk_cap_bytes_)
+        : cfg_.max_staged_bytes;
+    if (!is_pinned && ram_b > eff_max_staged) {
         std::lock_guard<std::mutex> lk(mu_);
         ++stats_.entries_dropped_oversize;
         return 0;
@@ -1544,7 +1565,7 @@ std::uint64_t KvSpillArena::submit(KvSegmentedRecord && record) {
                         ? (stats_.live_staged_bytes - se.ram_bytes) : 0ULL;
                     return without_old + stats_.live_in_flight_bytes + ram_b;
                 };
-                while (projected_bytes() > cfg_.max_staged_bytes) {
+                while (projected_bytes() > eff_max_staged) {
                     bool dropped_any = false;
                     for (auto qit = staged_queue_.begin(); qit != staged_queue_.end(); ++qit) {
                         if (*qit == absorb_id) continue;
@@ -1626,7 +1647,7 @@ std::uint64_t KvSpillArena::submit(KvSegmentedRecord && record) {
     }
     if (!is_pinned) {
         while (!staged_queue_.empty() &&
-               stats_.live_staged_bytes + stats_.live_in_flight_bytes + ram_b > cfg_.max_staged_bytes) {
+               stats_.live_staged_bytes + stats_.live_in_flight_bytes + ram_b > eff_max_staged) {
             bool dropped_any = false;
             for (auto qit = staged_queue_.begin(); qit != staged_queue_.end(); ++qit) {
                 auto eit = entries_.find(*qit);
@@ -1648,7 +1669,7 @@ std::uint64_t KvSpillArena::submit(KvSegmentedRecord && record) {
             }
         }
         // Final budget guard when staged_queue_ is empty (e.g. only in_flight bytes remain or ram_b > cap).
-        if (stats_.live_staged_bytes + stats_.live_in_flight_bytes + ram_b > cfg_.max_staged_bytes) {
+        if (stats_.live_staged_bytes + stats_.live_in_flight_bytes + ram_b > eff_max_staged) {
             ++stats_.entries_dropped_pressure;
             return 0;
         }
@@ -2112,28 +2133,61 @@ void KvSpillArena::writer_loop() {
                 return false;
             };
 
-            auto has_auto_work = [&]() -> bool {
-                return !pinned_disk_full_ && !write_fault_halted_ && !staged_queue_.empty() &&
+            auto has_ready_staged = [&]() -> bool {
+                return !staged_queue_.empty() &&
                        (stats_.live_staged_bytes >= cfg_.coalesce_bytes || has_pinned_staged());
             };
 
-            // A3: Wait without busy-looping; if backing off after a transient write error, use wait_until.
+            auto has_auto_work = [&]() -> bool {
+                return !pinned_disk_full_ && !write_fault_halted_ && has_ready_staged();
+            };
+
+            // P2-4: Allow time-bounded cooldown recovery probing even when staged_queue_ holds
+            // only ephemeral_cache records (e.g. llama-server prompt cache after initial ENOSPC).
+            auto fault_probe_armed = [&]() -> bool {
+                return write_fault_halted_ &&
+                       cfg_.fault_recovery_probe_ms > 0 &&
+                       next_fault_probe_at_ != std::chrono::steady_clock::time_point{} &&
+                       has_ready_staged();
+            };
+
+            // A3 / P2-4: Wait without busy-looping; use wait_until for transient backoff or fault cooldown probe.
             while (!stop_ && !flush_requested_) {
-                if (!has_auto_work()) {
-                    cv_.wait(lk, [&]() {
-                        return stop_ || flush_requested_ || has_auto_work();
-                    });
+                if (has_auto_work()) {
+                    const auto now_tp = std::chrono::steady_clock::now();
+                    if (next_write_retry_at_ > now_tp) {
+                        cv_.wait_until(lk, next_write_retry_at_, [&]() {
+                            return stop_ || flush_requested_ ||
+                                   std::chrono::steady_clock::now() >= next_write_retry_at_;
+                        });
+                        continue;
+                    }
                     break;
                 }
-                const auto now_tp = std::chrono::steady_clock::now();
-                if (next_write_retry_at_ > now_tp) {
-                    cv_.wait_until(lk, next_write_retry_at_, [&]() {
-                        return stop_ || flush_requested_ ||
-                               std::chrono::steady_clock::now() >= next_write_retry_at_;
-                    });
-                    continue;
+                if (fault_probe_armed()) {
+                    const auto now_tp = std::chrono::steady_clock::now();
+                    if (now_tp < next_fault_probe_at_) {
+                        cv_.wait_until(lk, next_fault_probe_at_, [&]() {
+                            return stop_ || flush_requested_ || has_auto_work() ||
+                                   !fault_probe_armed() ||
+                                   std::chrono::steady_clock::now() >= next_fault_probe_at_;
+                        });
+                        continue;
+                    }
+                    // Cooldown elapsed: allow one bounded recovery probe batch.
+                    // If the write still fails with ENOSPC/EIO, write_fault_halted_ and
+                    // next_fault_probe_at_ are immediately re-armed after the failed batch.
+                    write_fault_halted_ = false;
+                    stats_.write_fault_halted = false;
+                    pinned_disk_full_ = false;
+                    consecutive_write_failures_ = 0;
+                    next_write_retry_at_ = {};
+                    next_fault_probe_at_ = now_tp + std::chrono::milliseconds(cfg_.fault_recovery_probe_ms);
+                    break;
                 }
-                break;
+                cv_.wait(lk, [&]() {
+                    return stop_ || flush_requested_ || has_auto_work() || fault_probe_armed();
+                });
             }
 
             if (stop_ && (!cfg_.flush_on_exit || staged_queue_.empty() ||
@@ -2350,6 +2404,7 @@ void KvSpillArena::writer_loop() {
             int err_no = 0;
             if (direct_io_active_) {
                 if (!pwritev_all_direct(fd_, mr.offset, mr.spans, direct_io_align_bytes_,
+                                        static_cast<std::size_t>(direct_write_chunk_cap_bytes_),
                                         direct_write_buf, batch_syscalls, batch_bytes_written, &err_no)) {
                     batch_ok = false;
                     batch_err_no = err_no;
