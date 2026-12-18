@@ -84,13 +84,14 @@ std::string to_lower_ascii(const char * s) {
     return out;
 }
 
-bool parse_bool_env(const char * name) noexcept {
+bool parse_bool_env(const char * name, bool allow_auto_true = false) noexcept {
     const char * v = std::getenv(name);
     if (!v || v[0] == '\0') {
         return false;
     }
     const std::string low = to_lower_ascii(v);
-    return low == "1" || low == "on" || low == "true" || low == "yes";
+    return low == "1" || low == "on" || low == "true" || low == "yes" ||
+           (allow_auto_true && low == "auto");
 }
 
 std::uint32_t align_up_u32(std::uint32_t v, std::uint32_t a) noexcept {
@@ -184,7 +185,7 @@ KvStreamingGranularity resolve_feasible_streaming_granularity(
 
 KvStreamingEnvConfig parse_kv_streaming_env() noexcept {
     KvStreamingEnvConfig out{};
-    out.enabled = parse_bool_env("PPR_KV_STREAMING");
+    out.enabled = parse_bool_env("PPR_KV_STREAMING", /*allow_auto_true=*/true);
     if (const char * g = std::getenv("PPR_KV_STREAMING_GRANULARITY"); g && g[0] != '\0') {
         out.granularity = parse_kv_streaming_granularity(g, &out.granularity_valid);
     }
@@ -200,19 +201,24 @@ KvStreamingEnvConfig parse_kv_streaming_env() noexcept {
             while (endp && *endp != '\0' && std::isspace(static_cast<unsigned char>(*endp))) {
                 ++endp;
             }
-            if (errno == 0 && endp && endp != p && *endp == '\0' && v > 0ULL && v <= UINT32_MAX) {
-                out.cs_tokens = static_cast<std::uint32_t>(v);
-                out.cs_tokens_explicit = true;
+            if (errno == 0 && endp && endp != p && *endp == '\0' && v <= UINT32_MAX) {
+                if (v == 0ULL) {
+                    out.cs_tokens = 32768u;
+                    out.cs_tokens_explicit = false;
+                } else {
+                    out.cs_tokens = static_cast<std::uint32_t>(v);
+                    out.cs_tokens_explicit = true;
+                }
             } else {
                 std::fprintf(stderr,
                              "[ppr-stream-kv] warning: ignoring invalid PPR_KV_STREAMING_CS_TOKENS='%s' "
-                             "(expected positive integer token count without suffix)\n",
+                             "(expected non-negative integer token count without suffix)\n",
                              cs);
             }
         } else {
             std::fprintf(stderr,
                          "[ppr-stream-kv] warning: ignoring invalid PPR_KV_STREAMING_CS_TOKENS='%s' "
-                         "(expected positive integer token count)\n",
+                         "(expected non-negative integer token count)\n",
                          cs);
         }
     }
@@ -240,10 +246,36 @@ KvStreamingEnvConfig streaming_env_from_runtime_config(const ResolvedRuntimeConf
     out.enabled = rt.kv_streaming;
     out.granularity = rt.kv_streaming_granularity;
     out.granularity_valid = true;
-    out.cs_tokens = rt.kv_streaming_cs_tokens;
-    out.cs_tokens_explicit = (rt.sources.kv_streaming_cs_tokens != ConfigSource::default_value);
-    out.cs_ratio = rt.kv_streaming_cs_ratio;
-    out.cs_ratio_explicit = (rt.sources.kv_streaming_cs_ratio != ConfigSource::default_value);
+
+    const bool tokens_set = (rt.sources.kv_streaming_cs_tokens != ConfigSource::default_value);
+    const bool ratio_set  = (rt.sources.kv_streaming_cs_ratio != ConfigSource::default_value);
+    const int tokens_prio = tokens_set ? static_cast<int>(rt.sources.kv_streaming_cs_tokens) : -1;
+    const int ratio_prio  = ratio_set  ? static_cast<int>(rt.sources.kv_streaming_cs_ratio)  : -1;
+
+    out.cs_tokens = (rt.kv_streaming_cs_tokens == 0u) ? 32768u : rt.kv_streaming_cs_tokens;
+    out.cs_ratio  = rt.kv_streaming_cs_ratio;
+
+    if (tokens_set && rt.kv_streaming_cs_tokens == 0u) {
+        // Explicit 0 means "auto / use cs_ratio" rather than a fixed token cap.
+        out.cs_tokens_explicit = false;
+        out.cs_ratio_explicit  = ratio_set && (rt.kv_streaming_cs_ratio > 0.0);
+    } else if (ratio_set && tokens_set) {
+        if (ratio_prio > tokens_prio) {
+            // Higher-precedence cs_ratio overrides lower-precedence cs_tokens (e.g. file/CLI ratio vs env tokens).
+            out.cs_tokens_explicit = false;
+            out.cs_ratio_explicit  = (rt.kv_streaming_cs_ratio > 0.0);
+        } else if (tokens_prio > ratio_prio) {
+            out.cs_tokens_explicit = true;
+            out.cs_ratio_explicit  = false;
+        } else {
+            // Same precedence layer: preserve historic cs_tokens-wins-over-cs_ratio behavior.
+            out.cs_tokens_explicit = true;
+            out.cs_ratio_explicit  = (rt.kv_streaming_cs_ratio > 0.0);
+        }
+    } else {
+        out.cs_tokens_explicit = tokens_set;
+        out.cs_ratio_explicit  = ratio_set && (rt.kv_streaming_cs_ratio > 0.0);
+    }
     return out;
 }
 
@@ -275,11 +307,17 @@ std::uint32_t compute_streaming_cs_size(
     }
 
     const std::uint32_t min_single_slots = min_streaming_single_query_slots(kpool, indexer_top_k);
+    // P1-9: Account for 50% stride-2 alternating-token seq_rm fragmentation (halving occupancy of
+    // min_divisible_G so top_k tokens span ceil(top_k / (G/2)) + 1 = 1025 slots -> CS >= 4352 at G=4).
+    const std::uint64_t half_page_tokens = std::max<std::uint64_t>(1ULL, static_cast<std::uint64_t>(min_divisible_G / 2u));
+    const std::uint64_t stride2_frag_slots =
+        ((static_cast<std::uint64_t>(indexer_top_k) + half_page_tokens - 1ULL) / half_page_tokens) + 1ULL;
+    const std::uint64_t req_min_slots = std::max<std::uint64_t>(min_single_slots, stride2_frag_slots);
     const std::uint64_t min_tokens_u64 = std::max<std::uint64_t>(
         4096ULL,
         std::max<std::uint64_t>(
             static_cast<std::uint64_t>(indexer_top_k) + 256ULL,
-            static_cast<std::uint64_t>(min_single_slots) * static_cast<std::uint64_t>(min_divisible_G)));
+            req_min_slots * static_cast<std::uint64_t>(min_divisible_G)));
     const std::uint32_t align_min = std::max<std::uint32_t>(256u, min_divisible_G);
     const std::uint64_t aligned_min_u64 = ((min_tokens_u64 + align_min - 1ULL) / align_min) * align_min;
     if (aligned_min_u64 >= static_cast<std::uint64_t>(kv_size)) {
@@ -439,7 +477,9 @@ StreamingKvPool::StreamingKvPool(const KvStreamingConfig & cfg,
     ahead_seen_epoch_.assign(total_pages_, 0u);
     ahead_seen_sb_.assign(total_pages_, 0u);
     ahead_entries_.reserve(4096u);
-    profile_enabled_ = cfg_.profile_enabled || parse_bool_env("PPR_STREAM_KV_PROFILE");
+    profile_enabled_ = cfg_.profile_explicit
+        ? cfg_.profile_enabled
+        : (cfg_.profile_enabled || parse_bool_env("PPR_STREAM_KV_PROFILE"));
     const unsigned hw = std::thread::hardware_concurrency();
     max_worker_threads_ = (hw >= 16u) ? 7u : ((hw >= 8u) ? 3u : ((hw >= 4u) ? 1u : 0u));
     valid_ = true;
@@ -1009,6 +1049,12 @@ std::int32_t StreamingKvPool::alloc_or_evict_slot(LayerState & ls,
             if (slot < 0) {
                 slot = pick_victim_from_queue(ls, second_q, allow_la, rot_budget, ec);
             }
+            // P3-3: If first_q was protected_q (exhausted) and second_q (probation) promoted a
+            // non-lookahead slot into protected_q (setting ec.prot_revive_no_la), retry protected_q
+            // in Pass 0 before falling back to evicting lookahead-protected pages in Pass 1.
+            if (slot < 0 && !allow_la && first_q == QueueId::protected_q && ec.prot_revive_no_la >= 0) {
+                slot = pick_victim_from_queue(ls, QueueId::protected_q, false, rot_budget, ec);
+            }
         }
         if (slot < 0) {
             return -1; // All CS slots are pinned in this step (overflow!)
@@ -1054,6 +1100,7 @@ void StreamingKvPool::clear_all(bool zero_host_data) noexcept {
     }
     max_written_cell_ = 0;
     non_tail_fragmented_ = false;
+    step_error_.store(false, std::memory_order_relaxed);
     clear_step_data();
 }
 
@@ -1164,7 +1211,9 @@ void StreamingKvPool::invalidate_cell_range(std::uint32_t c_begin, std::uint32_t
         return;
     }
     const std::uint32_t end_clamped = std::min<std::uint32_t>(c_end, cfg_.kv_size);
-    if (end_clamped < max_written_cell_) {
+    if (end_clamped >= max_written_cell_) {
+        max_written_cell_ = std::min<std::uint32_t>(max_written_cell_, c_begin);
+    } else {
         non_tail_fragmented_ = true;
     }
     const std::uint32_t G = cfg_.page_tokens;
@@ -1189,7 +1238,10 @@ void StreamingKvPool::invalidate_cells(const std::uint32_t * cells, std::size_t 
     }
     const std::uint32_t G = cfg_.page_tokens;
     std::uint64_t valid_cnt = 0;
-    const std::uint32_t tail_guard = (max_written_cell_ > 32u) ? (max_written_cell_ - 32u) : 0u;
+    std::uint32_t min_c = UINT32_MAX;
+    std::uint32_t max_c = 0u;
+    std::uint32_t prev_c = 0u;
+    bool is_strictly_contig_asc = true;
     for (auto & ls : layers_) {
         ++ls.slot_gen;
     }
@@ -1198,9 +1250,17 @@ void StreamingKvPool::invalidate_cells(const std::uint32_t * cells, std::size_t 
         if (c >= cfg_.kv_size) {
             continue;
         }
-        if (c < tail_guard) {
-            non_tail_fragmented_ = true;
+        if (valid_cnt == 0u) {
+            min_c = c;
+            max_c = c;
+        } else {
+            if (c != prev_c + 1u) {
+                is_strictly_contig_asc = false;
+            }
+            if (c < min_c) min_c = c;
+            if (c > max_c) max_c = c;
         }
+        prev_c = c;
         ++valid_cnt;
         const std::uint32_t p = c / G;
         const std::uint32_t off = c % G;
@@ -1213,6 +1273,45 @@ void StreamingKvPool::invalidate_cells(const std::uint32_t * cells, std::size_t 
         }
     }
     if (valid_cnt > 0u) {
+        // P2-4: Distinguish contiguous tail truncation (e.g., prefix-cache trim > 32 tokens or
+        // speculative rollback) from interior non-tail holes so normal tail truncation shrinks
+        // max_written_cell_ instead of permanently locking non_tail_fragmented_ = true.
+        bool is_contig_tail = false;
+        if (max_written_cell_ == 0u) {
+            is_contig_tail = true;
+        } else if (min_c >= max_written_cell_) {
+            is_contig_tail = true;
+        } else if (max_c + 1u >= max_written_cell_) {
+            const std::uint32_t need_tail = max_written_cell_ - min_c;
+            if (is_strictly_contig_asc && valid_cnt >= static_cast<std::uint64_t>(need_tail)) {
+                is_contig_tail = true;
+            } else if (valid_cnt >= static_cast<std::uint64_t>(need_tail)) {
+                try {
+                    std::vector<std::uint8_t> covered(need_tail, 0u);
+                    std::uint32_t cov_cnt = 0u;
+                    for (std::size_t i = 0; i < n_cells; ++i) {
+                        const std::uint32_t c = cells[i];
+                        if (c >= min_c && c < max_written_cell_) {
+                            const std::uint32_t idx = c - min_c;
+                            if (covered[idx] == 0u) {
+                                covered[idx] = 1u;
+                                ++cov_cnt;
+                            }
+                        }
+                    }
+                    is_contig_tail = (cov_cnt == need_tail);
+                } catch (...) {
+                    is_contig_tail = false;
+                }
+            }
+        }
+        if (is_contig_tail) {
+            if (min_c < max_written_cell_) {
+                max_written_cell_ = min_c;
+            }
+        } else {
+            non_tail_fragmented_ = true;
+        }
         seq_rm_invalidated_cells_.fetch_add(valid_cnt, std::memory_order_relaxed);
     }
 }
@@ -1408,14 +1507,21 @@ void StreamingKvPool::ensure_workers_started() {
         sp->tail_cells.reserve(64u);
     }
     workers_.reserve(max_worker_threads_);
-    for (std::uint32_t i = 0u; i < max_worker_threads_; ++i) {
-        workers_.emplace_back([this, i]() { worker_loop(i + 1u); });
+    try {
+        for (std::uint32_t i = 0u; i < max_worker_threads_; ++i) {
+            workers_.emplace_back([this, i]() { worker_loop(i + 1u); });
+        }
+    } catch (...) {
+        stop_workers();
+        throw;
     }
     workers_started_ = true;
 }
 
 void StreamingKvPool::stop_workers() noexcept {
-    if (!workers_started_) {
+    if (!workers_started_ && workers_.empty()) {
+        worker_scratch_.clear();
+        pd_slots_.clear();
         return;
     }
     {
@@ -1666,7 +1772,8 @@ const StreamingKvPool::LayerState::CallbackPayload * StreamingKvPool::find_cb_pa
     const LayerState & ls,
     std::uint32_t tok_begin) const noexcept {
     if (tok_begin == UINT32_MAX) {
-        return &ls.cb_ring[ls.cb_last_idx % LayerState::kCallbackSlots];
+        const auto & cb = ls.cb_ring[ls.cb_last_idx % LayerState::kCallbackSlots];
+        return cb.valid ? &cb : nullptr;
     }
     const std::uint64_t want_gen = step_meta_gen_;
     for (std::uint32_t off = 0u; off < LayerState::kCallbackSlots; ++off) {
@@ -1677,7 +1784,8 @@ const StreamingKvPool::LayerState::CallbackPayload * StreamingKvPool::find_cb_pa
         }
     }
     if (!has_step_data()) {
-        return &ls.cb_ring[ls.cb_last_idx % LayerState::kCallbackSlots];
+        const auto & cb = ls.cb_ring[ls.cb_last_idx % LayerState::kCallbackSlots];
+        return cb.valid ? &cb : nullptr;
     }
     return nullptr;
 }
@@ -1692,6 +1800,9 @@ void StreamingKvPool::start_ahead_pack(std::int32_t il,
                                        std::uint64_t host_ver,
                                        std::uint64_t slot_gen) {
     drain_ahead_pack();
+    if (stage_cap_rows_ > 0u && scatter_n > stage_cap_rows_) {
+        scatter_n = stage_cap_rows_;
+    }
     if (!workers_started_ || pd_slots_.empty() || scatter_n == 0u ||
         pinned_k_ptr_[buf_idx] == nullptr || pinned_v_ptr_[buf_idx] == nullptr) {
         return;
@@ -2076,6 +2187,14 @@ bool StreamingKvPool::execute_layer_sync(std::int32_t il,
     if (it == il_to_dense_.end() || !dst_data) {
         return false;
     }
+    // P3-1: Validate grouped mode n_group BEFORE dry-run division so n_group == 0 never divides by 0.
+    if (mode == ExecMode::rows_and_mask_grouped && (n_group == 0u || n_group > 32u)) {
+        return false;
+    }
+    // P3-2: Clamp caller-provided scatter_n to allocated pinned staging capacity.
+    if (stage_cap_rows_ > 0u && scatter_n > stage_cap_rows_) {
+        scatter_n = stage_cap_rows_;
+    }
     const std::size_t dense_idx = it->second;
     auto & ls = layers_[dense_idx];
 
@@ -2130,9 +2249,6 @@ bool StreamingKvPool::execute_layer_sync(std::int32_t il,
     }
     const std::uint32_t G = cfg_.page_tokens;
     const std::uint32_t B = std::max<std::uint32_t>(1u, cfg_.native_block_tokens);
-    if (mode == ExecMode::rows_and_mask_grouped && (n_group == 0u || n_group > 32u)) {
-        return false;
-    }
     ++ls.step_gen;
 
     const bool grouped_multi = (mode == ExecMode::rows_and_mask_grouped && n_group > 1u);
@@ -3064,7 +3180,7 @@ bool StreamingKvPool::execute_layer_sync(std::int32_t il,
                 }
                 ls.scratch_missing_slots.clear();
             }
-            if (grouped_multi && pd_session_matches && pd_cur_chunk > 0u) {
+            if (grouped_multi && n_tokens_total > 16u && tok_begin > 0u && max_worker_threads_ > 0u) {
                 ahead_pack_fallbacks_.fetch_add(1ULL, std::memory_order_relaxed);
             }
             std::uint8_t * pk = pinned_k_ptr_[now_pinned_idx_];

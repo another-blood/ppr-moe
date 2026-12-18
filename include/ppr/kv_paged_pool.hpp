@@ -167,6 +167,7 @@ struct KvPagedPoolConfig {
     std::string   b3_disk_dir;
     std::uint64_t b3_disk_budget_bytes = 4ULL << 30;
     bool          b3_disk_share_with_prompt_cache = false;
+    bool          b3_disk_direct_io = false; // Wired from 6-layer RuntimeConfig (--kv-spill-direct-io / PPR_KV_SPILL_DIRECT_IO)
     std::uint64_t b3_cold_ram_cap_bytes = 0; // 0 = unlimited RAM (no forced disk spill)
     std::uint64_t b3_disk_staging_cap_bytes = 0; // 0 = default bounded staging cap min(ram_cap/4, 8 MiB)
     std::uint32_t b3_warm_pages = 0;         // Route 2 (Opt-in, 0 = off): per-layer Warm LRU pages

@@ -82,6 +82,7 @@ struct KvStreamingConfig {
     std::uint32_t indexer_top_k = 2048;     // QSA top_k budget
     KvStreamingGranularity granularity = KvStreamingGranularity::low;
     bool profile_enabled = false;
+    bool profile_explicit = false; // true when wired from resolved 6-layer RuntimeConfig (do not re-read env)
 };
 
 // Thread-local constructor scope (mirrors active_b2_paged_config()) so llama_context can configure
@@ -218,6 +219,11 @@ public:
     // Synchronously drain all background workers (AHEAD pack + Predecode) before reading/mutating Host HS
     // or discarding a partially executed graph.
     void drain_workers() noexcept;
+
+    // Non-fatal step-level error flag (replaces GGML_ASSERT aborts on extreme CS pool overflow).
+    void record_step_error() noexcept { step_error_.store(true, std::memory_order_release); }
+    bool has_step_error() const noexcept { return step_error_.load(std::memory_order_acquire); }
+    void clear_step_error() noexcept { step_error_.store(false, std::memory_order_release); }
 
     // Per-ubatch step metadata populated on CPU right before graph execution (zero extra GPU readback).
     void clear_step_data() noexcept;
@@ -677,6 +683,7 @@ private:
     std::atomic<std::uint64_t> h2d_upload_ns_{0};
     std::atomic<std::uint64_t> max_distinct_pages_in_step_{0};
     std::atomic<std::uint64_t> overflow_errors_{0};
+    std::atomic<bool>          step_error_{false};
     std::atomic<std::uint64_t> packed_scatter_batches_{0};
     std::atomic<std::uint64_t> inplace_decode_writes_{0};
     std::atomic<std::uint64_t> s3_promotions_{0};

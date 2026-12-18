@@ -76,21 +76,21 @@ IoDirectMode env_io_direct_mode_requested() {
 }
 
 bool resolve_fadv_random() {
-    if (const auto * opts = active_local_runtime_options(); opts && opts->expert_fadv_random.has_value()) {
+    if (const auto opts = active_local_or_server_explicit_options(); opts && opts->expert_fadv_random.has_value()) {
         return *opts->expert_fadv_random;
     }
     return env_flag_enabled("PPR_EXPERT_FADV_RANDOM");
 }
 
 bool resolve_fadv_dontneed() {
-    if (const auto * opts = active_local_runtime_options(); opts && opts->expert_fadv_dontneed.has_value()) {
+    if (const auto opts = active_local_or_server_explicit_options(); opts && opts->expert_fadv_dontneed.has_value()) {
         return *opts->expert_fadv_dontneed;
     }
     return env_flag_enabled("PPR_EXPERT_FADV_DONTNEED");
 }
 
 std::optional<IoDirectMode> resolve_explicit_direct_io_mode() {
-    if (const auto * opts = active_local_runtime_options(); opts && opts->io_uring_direct.has_value()) {
+    if (const auto opts = active_local_or_server_explicit_options(); opts && opts->io_uring_direct.has_value()) {
         return *opts->io_uring_direct;
     }
     const char * value = std::getenv("PPR_DIRECT_IO");
@@ -119,7 +119,7 @@ DirectOpenMode resolve_direct_open_mode(std::optional<IoDirectMode> explicit_req
         }
     }
     bool prefetch_direct = false;
-    if (const auto * opts = active_local_runtime_options(); opts && opts->prefetch_direct.has_value()) {
+    if (const auto opts = active_local_or_server_explicit_options(); opts && opts->prefetch_direct.has_value()) {
         prefetch_direct = *opts->prefetch_direct;
     } else {
         prefetch_direct = env_flag_enabled("PPR_PREFETCH_DIRECT");
@@ -1921,7 +1921,7 @@ std::size_t ExpertSource::read_contiguous(std::size_t layer, std::size_t first_e
 void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
     try {
         std::string cache_setting;
-        if (const auto * local_rt = active_local_runtime_options();
+        if (const auto local_rt = active_local_or_server_explicit_options();
             local_rt && local_rt->aos_cache.has_value()) {
             cache_setting = *local_rt->aos_cache;
         } else if (const char * env_val = std::getenv("PPR_AOS_CACHE"); env_val && *env_val) {
@@ -2179,7 +2179,7 @@ void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
         //    at open time; larger sidecars verify per-role XXH64 on every read with GGUF fallback.
         bool force_full_verify = false;
         std::string verify_raw;
-        if (const auto * local_rt = active_local_runtime_options();
+        if (const auto local_rt = active_local_or_server_explicit_options();
             local_rt && local_rt->aos_verify.has_value()) {
             verify_raw = *local_rt->aos_verify;
         } else if (const char * v_env = std::getenv("PPR_AOS_VERIFY"); v_env && *v_env) {

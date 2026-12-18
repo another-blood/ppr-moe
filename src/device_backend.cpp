@@ -343,25 +343,41 @@ SysfsVramInfo query_linux_drm_vram_info_in_root(const std::string & drm_root,
             const std::string dev_dir = drm_root + "/" + name + "/device";
             std::uint64_t total_b = 0;
             std::uint64_t used_b = 0;
-            if (!read_sysfs_u64(dev_dir + "/mem_info_vram_total", total_b) ||
-                !read_sysfs_u64(dev_dir + "/mem_info_vram_used", used_b) ||
-                total_b == 0) {
-                continue;
-            }
-            const std::uint64_t free_b = total_b > used_b ? (total_b - used_b) : 0;
+            const bool has_vram =
+                read_sysfs_u64(dev_dir + "/mem_info_vram_total", total_b) &&
+                read_sysfs_u64(dev_dir + "/mem_info_vram_used", used_b) &&
+                total_b > 0;
+            std::uint64_t gtt_total_b = 0;
+            std::uint64_t gtt_used_b = 0;
+            const bool has_gtt =
+                read_sysfs_u64(dev_dir + "/mem_info_gtt_total", gtt_total_b) &&
+                read_sysfs_u64(dev_dir + "/mem_info_gtt_used", gtt_used_b) &&
+                gtt_total_b > 0;
+            const std::uint64_t free_b = (has_vram && total_b > used_b) ? (total_b - used_b) : 0;
+            const std::uint64_t gtt_free_b = (has_gtt && gtt_total_b > gtt_used_b) ? (gtt_total_b - gtt_used_b) : 0;
             std::string card_pci;
             if (!norm_target_pci.empty()) {
                 if (sysfs_card_matches_pci(dev_dir, norm_target_pci, &card_pci)) {
-                    best.available = true;
-                    best.total_vram_bytes = total_b;
-                    best.used_vram_bytes = used_b;
+                    if (!has_vram && !has_gtt) {
+                        continue;
+                    }
+                    best.available = has_vram;
+                    best.total_vram_bytes = has_vram ? total_b : 0;
+                    best.used_vram_bytes = has_vram ? used_b : 0;
                     best.free_vram_bytes = free_b;
+                    best.gtt_available = has_gtt;
+                    best.total_gtt_bytes = has_gtt ? gtt_total_b : 0;
+                    best.used_gtt_bytes = has_gtt ? gtt_used_b : 0;
+                    best.free_gtt_bytes = gtt_free_b;
                     best.card_name = name;
                     best.pci_bus_id = card_pci;
                     best.matched_by_pci = true;
                     best.identity_ambiguous = false;
                     break;
                 }
+                continue;
+            }
+            if (!has_vram) {
                 continue;
             }
             if (expected_total_bytes > 0) {
@@ -375,6 +391,10 @@ SysfsVramInfo query_linux_drm_vram_info_in_root(const std::string & drm_root,
                     best.total_vram_bytes = total_b;
                     best.used_vram_bytes = used_b;
                     best.free_vram_bytes = free_b;
+                    best.gtt_available = has_gtt;
+                    best.total_gtt_bytes = has_gtt ? gtt_total_b : 0;
+                    best.used_gtt_bytes = has_gtt ? gtt_used_b : 0;
+                    best.free_gtt_bytes = gtt_free_b;
                     best.card_name = name;
                     best.pci_bus_id = card_pci;
                     best.matched_by_pci = false;
@@ -394,6 +414,115 @@ SysfsVramInfo query_linux_drm_vram_info_in_root(const std::string & drm_root,
 SysfsVramInfo query_linux_drm_vram_info(const std::string & pci_bus_id,
                                         std::uint64_t expected_total_bytes) noexcept {
     return query_linux_drm_vram_info_in_root("/sys/class/drm", pci_bus_id, expected_total_bytes);
+}
+
+std::uint32_t query_linux_kfd_cu_count_in_root(const std::string & kfd_nodes_root,
+                                               const std::string & pci_bus_id) noexcept {
+    try {
+        const std::string norm = normalize_pci_bus_id(pci_bus_id);
+        unsigned int dom = 0, bus = 0, dev = 0, fn = 0;
+        if (norm.empty() || std::sscanf(norm.c_str(), "%x:%x:%x.%x", &dom, &bus, &dev, &fn) != 4) {
+            return 0u;
+        }
+        const std::uint64_t want_dom = static_cast<std::uint64_t>(dom);
+        const std::uint64_t want_loc =
+            ((static_cast<std::uint64_t>(bus) & 0xffULL) << 8) |
+            ((static_cast<std::uint64_t>(dev) & 0x1fULL) << 3) |
+            (static_cast<std::uint64_t>(fn) & 0x7ULL);
+
+        DIR * dir = ::opendir(kfd_nodes_root.c_str());
+        if (!dir) {
+            return 0u;
+        }
+        std::uint32_t found_cu = 0u;
+        while (struct dirent * ent = ::readdir(dir)) {
+            const char * name = ent->d_name;
+            if (name[0] < '0' || name[0] > '9') {
+                continue;
+            }
+            std::ifstream f(kfd_nodes_root + "/" + name + "/properties");
+            if (!f) {
+                continue;
+            }
+            std::string key;
+            unsigned long long val = 0;
+            bool has_dom = false, has_loc = false;
+            std::uint64_t node_dom = 0, node_loc = 0, simd_count = 0, simd_per_cu = 0;
+            while (f >> key >> val) {
+                if (key == "domain") {
+                    node_dom = static_cast<std::uint64_t>(val);
+                    has_dom = true;
+                } else if (key == "location_id") {
+                    node_loc = static_cast<std::uint64_t>(val);
+                    has_loc = true;
+                } else if (key == "simd_count") {
+                    simd_count = static_cast<std::uint64_t>(val);
+                } else if (key == "simd_per_cu") {
+                    simd_per_cu = static_cast<std::uint64_t>(val);
+                }
+            }
+            if (has_dom && has_loc && node_dom == want_dom && node_loc == want_loc &&
+                simd_count > 0 && simd_per_cu > 0) {
+                found_cu = static_cast<std::uint32_t>(simd_count / simd_per_cu);
+                break;
+            }
+        }
+        ::closedir(dir);
+        return found_cu;
+    } catch (...) {
+        return 0u;
+    }
+}
+
+std::uint32_t query_linux_kfd_cu_count(const std::string & pci_bus_id) noexcept {
+    return query_linux_kfd_cu_count_in_root("/sys/class/kfd/kfd/topology/nodes", pci_bus_id);
+}
+
+EffectiveUmaVram resolve_rocm_uma_vram(
+    std::uint64_t api_total_bytes,
+    std::uint64_t api_free_bytes,
+    std::uint32_t cu_count,
+    const SysfsVramInfo & sysfs,
+    std::optional<std::uint64_t> host_avail_bytes) noexcept {
+    EffectiveUmaVram out{};
+    out.total_bytes = api_total_bytes;
+    out.free_bytes = api_free_bytes;
+
+    const bool has_matched_gtt =
+        sysfs.matched_by_pci && sysfs.gtt_available && sysfs.total_gtt_bytes > 0;
+    const bool is_carveout_only =
+        has_matched_gtt &&
+        cu_count >= 8u &&
+        sysfs.total_gtt_bytes >= (4ULL << 30) &&
+        api_total_bytes < sysfs.total_gtt_bytes &&
+        (api_total_bytes < (4ULL << 30) ||
+         (sysfs.available && sysfs.total_vram_bytes > 0 && api_total_bytes <= sysfs.total_vram_bytes));
+    const bool is_dedicated_carveout_pool =
+        !is_carveout_only &&
+        sysfs.matched_by_pci && sysfs.available && sysfs.total_vram_bytes > 0 &&
+        (!has_matched_gtt || api_total_bytes > sysfs.total_gtt_bytes) &&
+        (api_total_bytes <= sysfs.total_vram_bytes || total_within_2pct(api_total_bytes, sysfs.total_vram_bytes));
+
+    if (is_carveout_only) {
+        out.total_bytes = sysfs.total_gtt_bytes;
+        out.free_bytes = sysfs.free_gtt_bytes;
+        out.used_gtt_pool = true;
+    } else if (is_dedicated_carveout_pool) {
+        // Large static BIOS carveout (e.g., 64-96 GiB carveout > 32 GiB GTT):
+        // clamp strictly by dedicated VRAM free, not by the smaller GTT pool or remaining CPU RAM.
+        out.free_bytes = std::min<std::uint64_t>(out.free_bytes, sysfs.free_vram_bytes);
+    } else if (has_matched_gtt &&
+               (api_total_bytes <= sysfs.total_gtt_bytes || total_within_2pct(api_total_bytes, sysfs.total_gtt_bytes))) {
+        out.free_bytes = std::min<std::uint64_t>(out.free_bytes, sysfs.free_gtt_bytes);
+    }
+
+    if (!is_dedicated_carveout_pool && host_avail_bytes.has_value()) {
+        out.free_bytes = std::min<std::uint64_t>(out.free_bytes, *host_avail_bytes);
+    }
+    if (out.free_bytes > out.total_bytes) {
+        out.free_bytes = out.total_bytes;
+    }
+    return out;
 }
 
 const char * device_stream_kind_name(DeviceStreamKind stream) noexcept {

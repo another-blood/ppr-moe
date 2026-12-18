@@ -66,7 +66,7 @@ std::size_t align_up_sz(std::size_t value, std::size_t alignment) {
 }
 
 bool resolve_prefetch_direct() {
-    if (const auto * opts = active_local_runtime_options(); opts && opts->prefetch_direct.has_value()) {
+    if (const auto opts = active_local_or_server_explicit_options(); opts && opts->prefetch_direct.has_value()) {
         return *opts->prefetch_direct;
     }
     return env_flag_enabled("PPR_PREFETCH_DIRECT");
@@ -206,7 +206,7 @@ ExpertPrefetch::ExpertPrefetch(std::shared_ptr<const ExpertSource> source,
     if (!source_ || !ledger || !direct_slot_pool_ || !max_pending_requests_ || max_pending_requests_ > 64) {
         throw Error(Failure::invalid_group, "invalid direct-SlotPool prefetch configuration");
     }
-    const auto * opts = active_local_runtime_options();
+    const auto opts = active_local_or_server_explicit_options();
     const bool d21_all = (opts && opts->sched_d21.has_value()) ? *opts->sched_d21 : env_flag_enabled("PPR_SCHED_D21");
     pause_p2_ = d21_all || ((opts && opts->p0_pause_p2.has_value()) ? *opts->p0_pause_p2 : env_flag_enabled("PPR_P0_PAUSE_P2"));
     cancel_roles_ = d21_all || ((opts && opts->p2_cancel_roles.has_value()) ? *opts->p2_cancel_roles : env_flag_enabled("PPR_P2_CANCEL_ROLES"));
@@ -236,7 +236,7 @@ ExpertPrefetch::ExpertPrefetch(std::shared_ptr<const ExpertSource> source,
     if (!source_ || !ledger || !slots || slots > 64) {
         throw Error(Failure::invalid_group, "invalid CPU prefetch capacity");
     }
-    const auto * opts = active_local_runtime_options();
+    const auto opts = active_local_or_server_explicit_options();
     const bool d21_all = (opts && opts->sched_d21.has_value()) ? *opts->sched_d21 : env_flag_enabled("PPR_SCHED_D21");
     pause_p2_ = d21_all || ((opts && opts->p0_pause_p2.has_value()) ? *opts->p0_pause_p2 : env_flag_enabled("PPR_P0_PAUSE_P2"));
     cancel_roles_ = d21_all || ((opts && opts->p2_cancel_roles.has_value()) ? *opts->p2_cancel_roles : env_flag_enabled("PPR_P2_CANCEL_ROLES"));

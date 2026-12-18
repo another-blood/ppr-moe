@@ -28,57 +28,6 @@ void merge_opt(std::optional<T> & dst, const std::optional<T> & primary) {
     }
 }
 
-RuntimeOptions merge_runtime_options(const RuntimeOptions & base, const RuntimeOptions & override_opts) {
-    RuntimeOptions out = base;
-    merge_opt(out.auto_opt, override_opts.auto_opt);
-    merge_opt(out.backend, override_opts.backend);
-    merge_opt(out.devices, override_opts.devices);
-    merge_opt(out.tensor_split, override_opts.tensor_split);
-    merge_opt(out.flash_attn, override_opts.flash_attn);
-    merge_opt(out.io_engine, override_opts.io_engine);
-    merge_opt(out.io_uring_qd, override_opts.io_uring_qd);
-    merge_opt(out.io_uring_direct, override_opts.io_uring_direct);
-    merge_opt(out.io_uring_direct_slots, override_opts.io_uring_direct_slots);
-    merge_opt(out.cs_pretouch, override_opts.cs_pretouch);
-    merge_opt(out.expert_fadv_random, override_opts.expert_fadv_random);
-    merge_opt(out.expert_fadv_dontneed, override_opts.expert_fadv_dontneed);
-    merge_opt(out.nonexpert_pack, override_opts.nonexpert_pack);
-    merge_opt(out.nonexpert_pack_madv_seq, override_opts.nonexpert_pack_madv_seq);
-    merge_opt(out.prefill_cs_retain, override_opts.prefill_cs_retain);
-    merge_opt(out.prefill_double_buffer, override_opts.prefill_double_buffer);
-    merge_opt(out.prefill_coalesce_read, override_opts.prefill_coalesce_read);
-    merge_opt(out.group_identity_check, override_opts.group_identity_check);
-    merge_opt(out.p0_io_threads, override_opts.p0_io_threads);
-    merge_opt(out.p0_max_rounds, override_opts.p0_max_rounds);
-    merge_opt(out.p0_coalesce_us, override_opts.p0_coalesce_us);
-    merge_opt(out.p0_coalesce_min, override_opts.p0_coalesce_min);
-    merge_opt(out.p0_tail_wait_us, override_opts.p0_tail_wait_us);
-    merge_opt(out.sched_d21, override_opts.sched_d21);
-    merge_opt(out.p0_pause_p2, override_opts.p0_pause_p2);
-    merge_opt(out.p2_cancel_roles, override_opts.p2_cancel_roles);
-    merge_opt(out.p2_role_ready, override_opts.p2_role_ready);
-    merge_opt(out.slot_pool.enabled, override_opts.slot_pool.enabled);
-    merge_opt(out.slot_pool.class_weights, override_opts.slot_pool.class_weights);
-    merge_opt(out.slot_pool.stats_out, override_opts.slot_pool.stats_out);
-    merge_opt(out.prefetch_direct, override_opts.prefetch_direct);
-    merge_opt(out.desktop_vram_guard, override_opts.desktop_vram_guard);
-    merge_opt(out.desktop_vram_max_pct, override_opts.desktop_vram_max_pct);
-    merge_opt(out.aos_cache, override_opts.aos_cache);
-    merge_opt(out.aos_verify, override_opts.aos_verify);
-    merge_opt(out.hetero_io_threads, override_opts.hetero_io_threads);
-    merge_opt(out.hetero_vram_policy, override_opts.hetero_vram_policy);
-    merge_opt(out.hetero_cold_cpu, override_opts.hetero_cold_cpu);
-    merge_opt(out.hetero_cold_threads, override_opts.hetero_cold_threads);
-    merge_opt(out.hetero_hs_tiering, override_opts.hetero_hs_tiering);
-    merge_opt(out.hetero_prefetch, override_opts.hetero_prefetch);
-    merge_opt(out.hetero_max_promo_per_layer, override_opts.hetero_max_promo_per_layer);
-    merge_opt(out.hetero_promo_hysteresis, override_opts.hetero_promo_hysteresis);
-    merge_opt(out.hetero_promo_grace, override_opts.hetero_promo_grace);
-    merge_opt(out.hetero_evict_cooldown, override_opts.hetero_evict_cooldown);
-    merge_opt(out.hetero_uma_host_hs, override_opts.hetero_uma_host_hs);
-    return out;
-}
-
 std::size_t scratch_size(const ExpertSource & source, std::size_t tokens) {
     std::size_t maximum = 0;
     for (std::size_t layer = 0; layer < source.layers(); ++layer) {
@@ -151,8 +100,9 @@ CpuExperts::CpuExperts(std::shared_ptr<const ExpertSource> source, CpuExpertConf
         config.slots < source_->top_k() || config.slots >= source_->experts() || source_->experts() > 1024) {
         throw Error(Failure::unsupported, "expected bounded slots covering Top-K and positive thread counts");
     }
-    // Resolve all runtime knobs via unified O09 resolver (explicit config > scoped > env > default).
-    RuntimeOptions scoped_opts = active_local_runtime_options() ? *active_local_runtime_options() : RuntimeOptions{};
+    // Resolve all runtime knobs via unified O09 resolver (explicit config > scoped/server > env > default).
+    const auto scoped_or_srv = active_local_or_server_explicit_options();
+    RuntimeOptions scoped_opts = scoped_or_srv ? *scoped_or_srv : RuntimeOptions{};
     if (tls_slot_pool_options.has_value()) {
         merge_opt(scoped_opts.slot_pool.enabled, tls_slot_pool_options->enabled);
         merge_opt(scoped_opts.slot_pool.class_weights, tls_slot_pool_options->class_weights);

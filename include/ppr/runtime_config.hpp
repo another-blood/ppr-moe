@@ -745,6 +745,15 @@ private:
 
 const RuntimeOptions * active_local_runtime_options() noexcept;
 
+// Merges two RuntimeOptions structs (`override_opts` fields win over `base` when set).
+RuntimeOptions merge_runtime_options(const RuntimeOptions & base, const RuntimeOptions & override_opts);
+
+// Returns active thread-local ScopedLocalRuntimeOptions if set, else merges ONLY explicitly
+// configured options from server_runtime_layers_store() (config_dir < files < cli), keeping
+// unset options as std::nullopt so auto-probe / auto-opt / env-only budgets remain intact
+// across DSO boundaries (Linux, macOS Mach-O, Windows DLL).
+std::optional<RuntimeOptions> active_local_or_server_explicit_options() noexcept;
+
 // OBS03: Safe /proc/self/io (or custom path) reader that returns std::nullopt
 // when telemetry is unreadable or fields are missing, so callers emit UNKNOWN/null
 // rather than crashing or faking zeros.

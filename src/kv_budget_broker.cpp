@@ -94,7 +94,7 @@ HostBudgetPlan plan_host_budgets(const HostBudgetPlanInput & in) {
         return plan;
     }
 
-    if (in.kv_mode == KvOffloadMode::off && !in.kv_ram_budget_override.has_value()) {
+    if (in.kv_mode == KvOffloadMode::off && !in.kv_ram_budget_override.has_value() && in.kv_active_req_bytes == 0) {
         plan.effective_cache_ram_mib = in.requested_cache_ram_mib;
         if (in.requested_cache_ram_mib > 0) {
             plan.kv_cold_pool_bytes = static_cast<std::uint64_t>(in.requested_cache_ram_mib) * kMiB;

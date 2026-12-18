@@ -52,22 +52,28 @@ LiveDeviceVramReading query_effective_device_vram(
             }
         }
     } else if (is_uma_dev && r.total_bytes > 0) {
-        // On strong UMA GPUs (AMD/Intel iGPU, Adreno, Apple Silicon Metal), clamp free pool by
-        // live OS available RAM (including an explicit 0-byte cgroup ceiling) so unified allocations
-        // never starve the OS or compositor. If an AMD HIP iGPU (e.g. Strix Halo gfx1151) reports
-        // only a small BIOS carveout (< host_avail) while allocating from unified GTT, reflect
-        // host_avail so topology classification does not falsely reject it as weak_igpu.
+        // On UMA GPUs (AMD/Intel iGPU, Adreno, Apple Silicon Metal), clamp free pool by live OS
+        // available RAM (including an explicit 0-byte cgroup ceiling) so unified allocations never
+        // starve the OS or compositor. For ROCm/HIP integrated GPUs, use exact PCI-matched DRM GTT
+        // and KFD CU count (>= 8 CUs) via resolve_rocm_uma_vram() so we never inflate total/free
+        // above the kernel GTT pool or promote weak (< 8 CU) desktop iGPUs.
         const auto mem_avail_opt = query_host_mem_available_opt();
-        if (mem_avail_opt.has_value()) {
-            const char * dname = ggml_backend_dev_name(dev);
-            const bool is_rocm_hip_uma = (dname != nullptr) &&
-                (std::strncmp(dname, "ROCm", 4) == 0 || std::strncmp(dname, "HIP", 3) == 0);
-            if (is_rocm_hip_uma && *mem_avail_opt > r.total_bytes && *mem_avail_opt >= (4ULL << 30)) {
-                r.total_bytes = *mem_avail_opt;
-                r.effective_free_bytes = *mem_avail_opt;
-            } else {
-                r.effective_free_bytes = std::min(r.api_free_bytes, *mem_avail_opt);
+        const char * dname = ggml_backend_dev_name(dev);
+        const bool is_rocm_hip_uma = (dname != nullptr) &&
+            (std::strncmp(dname, "ROCm", 4) == 0 || std::strncmp(dname, "HIP", 3) == 0);
+        if (is_rocm_hip_uma) {
+            SysfsVramInfo sysfs{};
+            std::uint32_t cu_count = 0u;
+            if (!r.pci_bus_id.empty()) {
+                sysfs = query_linux_drm_vram_info(r.pci_bus_id, 0);
+                cu_count = query_linux_kfd_cu_count(r.pci_bus_id);
             }
+            const EffectiveUmaVram uma = resolve_rocm_uma_vram(
+                r.total_bytes, r.api_free_bytes, cu_count, sysfs, mem_avail_opt);
+            r.total_bytes = uma.total_bytes;
+            r.effective_free_bytes = uma.free_bytes;
+        } else if (mem_avail_opt.has_value()) {
+            r.effective_free_bytes = std::min(r.api_free_bytes, *mem_avail_opt);
         }
     }
     return r;
@@ -483,8 +489,12 @@ HeteroExperts::HeteroExperts(std::shared_ptr<const ExpertSource> source,
                 : (ggml_backend_dev_name(dev) ? ggml_backend_dev_name(dev) : "gpu");
             const std::string be_name = ggml_backend_name(spec.backend) ? ggml_backend_name(spec.backend) : "gpu";
 
+            const std::uint32_t kfd_cus = (!init_vram.pci_bus_id.empty())
+                ? query_linux_kfd_cu_count(init_vram.pci_bus_id)
+                : 0u;
+            const bool kfd_cu_too_weak = (kfd_cus > 0u && kfd_cus < 8u);
             const bool is_strong_uma =
-                is_igpu && init_vram.total_bytes >= (4ULL << 30) && !is_weak_igpu_description(dev_desc);
+                is_igpu && init_vram.total_bytes >= (4ULL << 30) && !kfd_cu_too_weak && !is_weak_igpu_description(dev_desc);
 
             if (!is_discrete && !is_strong_uma && !config_.allow_integrated_gpu) {
                 throw Error(Failure::unsupported,
@@ -1248,6 +1258,31 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
         std::vector<unsigned char> res_load_buf;
         bool verified_res_load = false;
 
+        // P2-3: Account for shared Host HS RAM across ALL discrete GPUs once so multi-GPU
+        // setups (e.g., 2x16 GiB) never double-count Host RAM when deciding the 60% paged floor.
+        std::uint64_t total_discrete_owned_bytes = 0;
+        for (std::size_t i = 0; i < n_devices; ++i) {
+            if (devices_[i].device_info.topology == DeviceTopologyClass::discrete_gpu) {
+                total_discrete_owned_bytes = capacity_add(total_discrete_owned_bytes, devices_[i].owned_expert_bytes);
+            }
+        }
+        std::uint64_t total_host_usable_for_hs = 0;
+        if (total_discrete_owned_bytes > 0 && !has_adreno_vulkan_) {
+            if (config_.host_hs_budget_explicit) {
+                total_host_usable_for_hs = config_.host_hs_budget_bytes;
+            } else if (config_.host_hs_budget_bytes > 0) {
+                total_host_usable_for_hs = config_.host_hs_budget_bytes;
+            } else {
+                const auto ma_opt = query_host_mem_available_opt();
+                if (ma_opt.has_value() && *ma_opt > 0ULL) {
+                    total_host_usable_for_hs = compute_auto_host_hs_budget_bytes(
+                        *ma_opt, total_discrete_owned_bytes, 128ULL << 20, guard.guard_active);
+                }
+            }
+        }
+        std::uint64_t cumulative_paged_expert_bytes = 0;
+        std::uint64_t remaining_discrete_owned_bytes = total_discrete_owned_bytes;
+
         for (std::size_t d = 0; d < n_devices; ++d) {
             auto & ds = devices_[d];
             ggml_backend_dev_t dev = ggml_backend_get_device(ds.gpu_backend);
@@ -1528,23 +1563,22 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                         ++rclasses[cid].rem_layers;
                     }
 
-                    // P1-1: Estimate usable Host HS RAM so elevating paged_floor from 25% to 60%
-                    // only activates on discrete GPUs with sufficient Host RAM (never pushing a
-                    // borderline Upload-Bound host into Disk-Bound NVMe thrashing, and never adding
-                    // unnecessary callbacks/SSD reads on Type B UMA, Adreno ub=8, or --hs-budget 0).
+                    // P1-1 + P2-3: Estimate per-device share of remaining shared Host HS RAM so
+                    // elevating paged_floor from 25% to 60% only activates on discrete GPUs with
+                    // sufficient unallocated Host RAM across ALL participating discrete GPUs.
                     std::uint64_t host_usable_for_hs = 0;
                     const bool is_discrete_d = (ds.device_info.topology == DeviceTopologyClass::discrete_gpu);
-                    if (is_discrete_d && !has_adreno_vulkan_) {
-                        if (config_.host_hs_budget_explicit) {
-                            host_usable_for_hs = config_.host_hs_budget_bytes;
-                        } else if (config_.host_hs_budget_bytes > 0) {
-                            host_usable_for_hs = config_.host_hs_budget_bytes;
+                    if (is_discrete_d && !has_adreno_vulkan_ &&
+                        total_host_usable_for_hs > cumulative_paged_expert_bytes) {
+                        const std::uint64_t rem_host_hs =
+                            total_host_usable_for_hs - cumulative_paged_expert_bytes;
+                        if (remaining_discrete_owned_bytes > ds.owned_expert_bytes && ds.owned_expert_bytes > 0) {
+                            host_usable_for_hs = static_cast<std::uint64_t>(
+                                (static_cast<long double>(rem_host_hs) *
+                                 static_cast<long double>(ds.owned_expert_bytes)) /
+                                static_cast<long double>(remaining_discrete_owned_bytes));
                         } else {
-                            const auto ma_opt = query_host_mem_available_opt();
-                            if (ma_opt.has_value() && *ma_opt > 0ULL) {
-                                host_usable_for_hs = compute_auto_host_hs_budget_bytes(
-                                    *ma_opt, all_owned_res_bytes, 128ULL << 20, guard.guard_active);
-                            }
+                            host_usable_for_hs = rem_host_hs;
                         }
                     }
 
@@ -1620,12 +1654,20 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                     std::sort(ds.resident_layers.begin(), ds.resident_layers.end());
                 }
             }
+            std::uint64_t dev_paged_expert_bytes = 0;
             for (const std::size_t il : ds.owned_layers) {
                 if (chosen_res[il]) {
                     phys_is_resident_[il] = true;
                 } else {
                     ds.paged_layers.push_back(il);
+                    dev_paged_expert_bytes = capacity_add(dev_paged_expert_bytes, res_layer_bytes[il]);
                 }
+            }
+            if (ds.device_info.topology == DeviceTopologyClass::discrete_gpu) {
+                cumulative_paged_expert_bytes = capacity_add(cumulative_paged_expert_bytes, dev_paged_expert_bytes);
+                remaining_discrete_owned_bytes = remaining_discrete_owned_bytes > ds.owned_expert_bytes
+                    ? (remaining_discrete_owned_bytes - ds.owned_expert_bytes)
+                    : 0ULL;
             }
 
             std::uint64_t dev_resident_alloc = 0;

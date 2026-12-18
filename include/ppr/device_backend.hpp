@@ -14,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -72,20 +73,46 @@ ResolvedDesktopVramGuard resolve_desktop_vram_guard(
     const DesktopEnvironmentProbe & probe,
     std::uint64_t custom_headroom_bytes = 0);
 
-// Parses optional PPR_DESKTOP_VRAM_MAX_PCT (valid range [50.0, 99.5]; 0.0 if unset/invalid).
+// Parses optional PPR_DESKTOP_VRAM_MAX_PCT (valid range [50.0, 99.5]; 0.0 if unset/off/auto/invalid).
+// Strictly allocation-free to uphold noexcept without risking std::terminate on std::bad_alloc.
 inline double parse_desktop_vram_max_pct_env() noexcept {
     if (const char * pct_env = std::getenv("PPR_DESKTOP_VRAM_MAX_PCT"); pct_env && *pct_env) {
+        const char * start = pct_env;
+        while (*start != '\0' && std::isspace(static_cast<unsigned char>(*start))) {
+            ++start;
+        }
+        const char * stop = start;
+        while (*stop != '\0') {
+            ++stop;
+        }
+        while (stop > start && std::isspace(static_cast<unsigned char>(stop[-1]))) {
+            --stop;
+        }
+        const std::string_view sv(start, static_cast<std::size_t>(stop - start));
+        auto ieq = [](std::string_view a, std::string_view b) noexcept -> bool {
+            if (a.size() != b.size()) return false;
+            for (std::size_t i = 0; i < a.size(); ++i) {
+                if (std::tolower(static_cast<unsigned char>(a[i])) !=
+                    std::tolower(static_cast<unsigned char>(b[i]))) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (sv.empty() || sv == "0" || ieq(sv, "off") || ieq(sv, "auto") || ieq(sv, "none")) {
+            return 0.0;
+        }
         char * end = nullptr;
-        const double pv = std::strtod(pct_env, &end);
+        const double pv = std::strtod(start, &end);
         while (end && *end != '\0' && std::isspace(static_cast<unsigned char>(*end))) {
             ++end;
         }
-        if (end != pct_env && end && *end == '\0' && std::isfinite(pv) && pv >= 50.0 && pv <= 99.5) {
+        if (end != start && end && *end == '\0' && std::isfinite(pv) && pv >= 50.0 && pv <= 99.5) {
             return pv;
         }
         std::fprintf(stderr,
                      "[ppr-config] warning: ignoring invalid PPR_DESKTOP_VRAM_MAX_PCT='%s' "
-                     "(expected numeric value in [50.0, 99.5])\n",
+                     "(expected 0|off|auto|none or numeric value in [50.0, 99.5])\n",
                      pct_env);
     }
     return 0.0;
@@ -93,14 +120,18 @@ inline double parse_desktop_vram_max_pct_env() noexcept {
 
 // Single source of truth for per-device effective GUI VRAM headroom used by pre-KV planning,
 // post-KV expert pool settlement (VramPlacementPlanner::settle_post_kv), and diagnostics.
+// When max_pct_override < 0.0 (default for standalone callers without ResolvedRuntimeConfig),
+// falls back to PPR_DESKTOP_VRAM_MAX_PCT env. When max_pct_override >= 0.0 (resolved 6-layer value,
+// including explicit 0.0 from --desktop-vram-max-pct=off/0/auto), respects it authoritatively
+// without re-reading lower-precedence env.
 inline std::uint64_t compute_effective_desktop_headroom(
     const ResolvedDesktopVramGuard & guard,
     std::uint64_t total_vram_bytes,
-    double max_pct_override = 0.0) noexcept {
+    double max_pct_override = -1.0) noexcept {
     std::uint64_t eff = guard.safety_headroom_bytes;
-    const double pct = (max_pct_override >= 50.0 && max_pct_override <= 99.5)
-        ? max_pct_override
-        : parse_desktop_vram_max_pct_env();
+    const double pct = (max_pct_override < 0.0)
+        ? parse_desktop_vram_max_pct_env()
+        : max_pct_override;
     if (guard.guard_active && pct >= 50.0 && pct <= 99.5 && total_vram_bytes > 0) {
         const double reserve_frac = (100.0 - pct) / 100.0;
         const auto pct_headroom = static_cast<std::uint64_t>(
@@ -125,14 +156,18 @@ struct SysfsVramInfo {
     std::uint64_t total_vram_bytes = 0;
     std::uint64_t used_vram_bytes = 0;
     std::uint64_t free_vram_bytes = 0;
+    bool gtt_available = false;
+    std::uint64_t total_gtt_bytes = 0;
+    std::uint64_t used_gtt_bytes = 0;
+    std::uint64_t free_gtt_bytes = 0;
     std::string card_name;
     std::string pci_bus_id;
     bool matched_by_pci = false;
     bool identity_ambiguous = false;
 };
 
-// Queries Linux DRM sysfs (/sys/class/drm/card*/device/mem_info_vram_{total,used}) to capture
-// true system-wide VRAM usage (including Wayland/X11 desktop compositors that ROCm hipMemGetInfo
+// Queries Linux DRM sysfs (/sys/class/drm/card*/device/mem_info_{vram,gtt}_{total,used}) to capture
+// true system-wide VRAM/GTT usage (including Wayland/X11 desktop compositors that ROCm hipMemGetInfo
 // does not always subtract from process-local free VRAM).
 // Prefer passing exact PCI bus ID (e.g. "0000:03:00.0") to avoid same-capacity multi-GPU ambiguity.
 SysfsVramInfo query_linux_drm_vram_info(const std::string & pci_bus_id = "",
@@ -142,6 +177,30 @@ SysfsVramInfo query_linux_drm_vram_info(const std::string & pci_bus_id = "",
 SysfsVramInfo query_linux_drm_vram_info_in_root(const std::string & drm_root,
                                                 const std::string & pci_bus_id = "",
                                                 std::uint64_t expected_total_bytes = 0) noexcept;
+
+// Queries Linux ROCm KFD topology (/sys/class/kfd/kfd/topology/nodes/*/properties) for exact
+// compute-unit count (simd_count / simd_per_cu) matching `pci_bus_id` via domain + location_id.
+// Returns 0 when KFD topology is unavailable or pci_bus_id cannot be matched (zero model hardcoding).
+std::uint32_t query_linux_kfd_cu_count(const std::string & pci_bus_id) noexcept;
+std::uint32_t query_linux_kfd_cu_count_in_root(const std::string & kfd_nodes_root,
+                                               const std::string & pci_bus_id) noexcept;
+
+struct EffectiveUmaVram {
+    std::uint64_t total_bytes = 0;
+    std::uint64_t free_bytes = 0;
+    bool used_gtt_pool = false;
+};
+
+// Single source of truth for ROCm/HIP integrated/UMA effective total/free memory resolution.
+// Promotes a small BIOS carveout to kernel-reported GTT ONLY when matched by exact PCI bus ID
+// AND compute units >= 8 AND GTT >= 4 GiB; never inflates above GTT or free_b and never promotes
+// weak (< 8 CU) integrated GPUs.
+EffectiveUmaVram resolve_rocm_uma_vram(
+    std::uint64_t api_total_bytes,
+    std::uint64_t api_free_bytes,
+    std::uint32_t cu_count,
+    const SysfsVramInfo & sysfs,
+    std::optional<std::uint64_t> host_avail_bytes) noexcept;
 
 enum class DeviceTopologyClass : std::uint8_t {
     unknown = 0,

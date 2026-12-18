@@ -87,30 +87,23 @@ public:
         std::size_t total_b = 0;
         check_hip(hipMemGetInfo(&free_b, &total_b), Failure::compute, "hipMemGetInfo");
 
-        std::uint64_t effective_total_b = static_cast<std::uint64_t>(total_b);
-        std::uint64_t effective_free_b = static_cast<std::uint64_t>(free_b);
-        if (prop.integrated != 0) {
-            // Strong AMD UMA (e.g. Strix Halo / gfx1151): hipMemGetInfo() can report a small BIOS
-            // carveout (512 MiB - 2 GiB) while ROCm allocates from the unified GTT pool, OR exceed
-            // live OS available RAM. When carveout < host_avail, use unified host_avail; otherwise
-            // clamp by host_avail so unified allocations never starve the OS or desktop compositor.
-            const HostMemory host_mem = inspect_host_memory();
-            const std::uint64_t host_avail = host_mem.effective().value_or(0);
-            if (host_avail > 0) {
-                if (effective_total_b < host_avail) {
-                    effective_total_b = host_avail;
-                    effective_free_b = host_avail;
-                } else {
-                    effective_free_b = std::min<std::uint64_t>(effective_free_b, host_avail);
-                }
-            }
-        }
-
         // Classify topology: discrete_gpu vs strong_uma_gpu (>= 8 CUs & >= 4 GiB) vs weak_igpu (fail-closed).
         is_integrated_ = (prop.integrated != 0);
         const auto cu_count = prop.multiProcessorCount > 0
             ? static_cast<std::uint32_t>(prop.multiProcessorCount)
             : 0u;
+
+        std::uint64_t effective_total_b = static_cast<std::uint64_t>(total_b);
+        std::uint64_t effective_free_b = static_cast<std::uint64_t>(free_b);
+        if (is_integrated_) {
+            const SysfsVramInfo sysfs = query_linux_drm_vram_info(bus_id, 0);
+            const auto host_avail = inspect_host_memory().effective();
+            const EffectiveUmaVram uma = resolve_rocm_uma_vram(
+                effective_total_b, effective_free_b, cu_count, sysfs, host_avail);
+            effective_total_b = uma.total_bytes;
+            effective_free_b = uma.free_bytes;
+        }
+
         const DeviceTopologyClass topo = classify_device_topology(
             is_integrated_, cu_count, effective_total_b);
         if (topo == DeviceTopologyClass::weak_igpu && !config_.allow_integrated_gpu) {
@@ -174,17 +167,11 @@ public:
                 eff = std::min(eff, sysfs.free_vram_bytes);
             }
         } else {
-            // On AMD UMA (e.g. Strix Halo gfx1151), hipMemGetInfo() may report only a small BIOS
-            // carveout while HIP allocates from unified GTT. When total_b < host_avail, reflect
-            // unified host_avail; otherwise clamp by live OS available RAM.
-            const std::uint64_t host_avail = inspect_host_memory().effective().value_or(0);
-            if (host_avail > 0) {
-                if (static_cast<std::uint64_t>(total_b) < host_avail) {
-                    eff = host_avail;
-                } else {
-                    eff = std::min(eff, host_avail);
-                }
-            }
+            const SysfsVramInfo sysfs = query_linux_drm_vram_info(info_.pci_bus_id, 0);
+            const auto host_avail = inspect_host_memory().effective();
+            const EffectiveUmaVram uma = resolve_rocm_uma_vram(
+                static_cast<std::uint64_t>(total_b), eff, info_.compute_units, sysfs, host_avail);
+            eff = uma.free_bytes;
         }
         return eff;
     }
