@@ -40,6 +40,12 @@
 #ifndef PPR_GGML_EXT_CUDA_KV_QUANT_WARM
 #define PPR_GGML_EXT_CUDA_KV_QUANT_WARM 0
 #endif
+#ifndef PPR_GGML_EXT_HIP_FATTN_KV_ROWS
+#define PPR_GGML_EXT_HIP_FATTN_KV_ROWS 0
+#endif
+#ifndef PPR_GGML_EXT_HIP_RDNA3_MMVQ
+#define PPR_GGML_EXT_HIP_RDNA3_MMVQ 0
+#endif
 
 namespace ppr::ggml_ext {
 
@@ -56,11 +62,13 @@ struct CompileTimeCaps {
     bool vulkan_adreno_q4k;
     bool hip_kv_quant_warm;
     bool cuda_kv_quant_warm;
+    bool hip_fattn_kv_rows;
+    bool hip_rdna3_mmvq;
 
     constexpr bool any_enabled() const noexcept {
         return common_sched || hip_async_h2d || cuda_async_h2d ||
                vulkan_async_h2d || metal_shared_mem || metal_f8_mmid || vulkan_adreno_q4k ||
-               hip_kv_quant_warm || cuda_kv_quant_warm;
+               hip_kv_quant_warm || cuda_kv_quant_warm || hip_fattn_kv_rows || hip_rdna3_mmvq;
     }
 };
 
@@ -74,6 +82,8 @@ inline constexpr CompileTimeCaps kCaps = {
     PPR_GGML_EXT_VULKAN_ADRENO_Q4K != 0,
     PPR_GGML_EXT_HIP_KV_QUANT_WARM != 0,
     PPR_GGML_EXT_CUDA_KV_QUANT_WARM != 0,
+    PPR_GGML_EXT_HIP_FATTN_KV_ROWS != 0,
+    PPR_GGML_EXT_HIP_RDNA3_MMVQ != 0,
 };
 
 // Returns "core-0diff" when all compile-time ggml extensions are disabled, or a stable

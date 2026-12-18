@@ -895,6 +895,7 @@ void HeteroExperts::prefill_hotspot_vram_if_configured() noexcept {
                         ent.reside_hits = 2U;
                         ent.occupied = true;
                         ent.protected_hot = false;
+                        cls.add_prob_slot(free_slot);
                         ++cls.occupied_count;
                         layer_slots_[il][e] = free_slot;
                         phys_slot_maps_[il][e] = static_cast<std::int32_t>(free_slot);

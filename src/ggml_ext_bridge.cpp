@@ -5,7 +5,7 @@
 #include <cstring>
 #include <string>
 
-#if PPR_GGML_EXT_HIP_ASYNC_H2D || PPR_GGML_EXT_CUDA_ASYNC_H2D || PPR_GGML_EXT_HIP_KV_QUANT_WARM || PPR_GGML_EXT_CUDA_KV_QUANT_WARM
+#if PPR_GGML_EXT_HIP_ASYNC_H2D || PPR_GGML_EXT_CUDA_ASYNC_H2D || PPR_GGML_EXT_HIP_KV_QUANT_WARM || PPR_GGML_EXT_CUDA_KV_QUANT_WARM || PPR_GGML_EXT_HIP_FATTN_KV_ROWS || PPR_GGML_EXT_HIP_RDNA3_MMVQ
 #include "ggml-cuda.h"
 #endif
 #if PPR_GGML_EXT_VULKAN_ASYNC_H2D || PPR_GGML_EXT_VULKAN_ADRENO_Q4K
@@ -73,6 +73,18 @@
 #endif
 #endif
 
+#if PPR_GGML_EXT_HIP_FATTN_KV_ROWS
+#if !defined(GGML_PPR_EXT_HIP_FATTN_KV_ROWS_ABI) || (GGML_PPR_EXT_HIP_FATTN_KV_ROWS_ABI < 1)
+#error "PPR_GGML_EXT_HIP_FATTN_KV_ROWS=ON requires ABI >= 1 ggml-ext/backends/hip/fattn-kv-rows.patch applied to ggml/"
+#endif
+#endif
+
+#if PPR_GGML_EXT_HIP_RDNA3_MMVQ
+#if !defined(GGML_PPR_EXT_HIP_RDNA3_MMVQ_ABI) || (GGML_PPR_EXT_HIP_RDNA3_MMVQ_ABI < 1)
+#error "PPR_GGML_EXT_HIP_RDNA3_MMVQ=ON requires ABI >= 1 ggml-ext/backends/hip/rdna3-mmvq.patch applied to ggml/"
+#endif
+#endif
+
 namespace ppr::ggml_ext {
 
 const char * profile_name() noexcept {
@@ -96,6 +108,8 @@ const char * profile_name() noexcept {
             if (kCaps.vulkan_adreno_q4k) append("vulkan:adreno_q4k");
             if (kCaps.hip_kv_quant_warm) append("hip:kv_quant_warm");
             if (kCaps.cuda_kv_quant_warm) append("cuda:kv_quant_warm");
+            if (kCaps.hip_fattn_kv_rows) append("hip:fattn_kv_rows");
+            if (kCaps.hip_rdna3_mmvq) append("hip:rdna3_mmvq");
             return s;
         }();
         return kProfile.c_str();

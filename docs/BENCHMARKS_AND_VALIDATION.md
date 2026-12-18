@@ -1,6 +1,6 @@
 # 测试与验证结果
 
-本文档汇总当前主线 `v0.6.8`（基于 `llama.cpp b13362`，默认主线严格 `0 ggml/` diff；标注可选 `ggml-ext` 扩展处均严守 `0 ggml/include/ggml.h` diff）在多平台硬件配置上的数值一致性、长上下文召回（NIAH）、并发稳定性与吞吐实测结果。说明中仅保留无品牌的硬件芯片型号、内存/显存容量及操作系统类型与版本，已剥离整机/厂商/平台品牌、设备标识、网络地址与本地路径。
+本文档汇总当前主线 `v0.6.12`（基于 `llama.cpp b13362`，默认主线严格 `0 ggml/` diff；标注可选 `ggml-ext` 扩展处共 9 份均严守 `0 ggml/include/ggml.h` diff 并配编译期 ABI 守卫）在多平台硬件配置上的数值一致性、长上下文召回（NIAH）、并发稳定性与吞吐实测结果。说明中仅保留无品牌的硬件芯片型号、内存/显存容量及操作系统类型与版本，已剥离整机/厂商/平台品牌、设备标识、网络地址与本地路径。
 
 ---
 
@@ -20,7 +20,7 @@
 
 1. **构建、差异与内存安全门禁**：
    - 默认构建在全部平台均通过 `reference_tree:ggml == tree:ggml` 校验（严格 **`0 ggml/` diff**）；全部可选 `ggml-ext` 扩展均通过 **`0 ggml/include/ggml.h` diff** 校验。
-   - 核心单元、并发、满盘/慢盘换页、4K `O_DIRECT`、AoS 侧车与弹性 KV 压测在 `Ubuntu 26.04.1 LTS`（4 KiB 页）与 `macOS 15.8`（16 KiB 页）通过 **Normal**、**ASan + UBSan (+ LSan)** 与 **TSan** 三档检查（`v0.6.8` **45/45** 三模回归 + `-Wl,--wrap=pwritev` 故障注入 + 521/521 编解码几何黄金单测全绿），零数据竞争、零越界访问、零内存泄漏。
+   - 核心单元、并发、满盘/慢盘换页、4K `O_DIRECT`、AoS 侧车、弹性 KV、原生稀疏 `Streaming KV`（含中断排空与 `NOW/AHEAD` 故障注入）及跨矩阵安全回归在 `Ubuntu 26.04.1 LTS`（4 KiB 页）与 `macOS 15.8`（16 KiB 页）通过 **Normal**、**ASan + UBSan (+ LSan)** 与 **TSan** 三档检查（`v0.6.12` **57/57** 三模回归 + `-Wl,--wrap=pwritev` 故障注入 + 521/521 编解码几何黄金单测全绿），零数据竞争、零越界访问、零内存泄漏。
 2. **可审计数值合同（`[ppr-numeric]`）**：
    - **同后端精确档**（`--ppr-preset exact` / `PPR_PRESET=exact`，`kv_exact=1`、`cold_cpu=0`）：在**同后端、相同有效 KV 类型、微批、线程及 token 轨迹**的已验证配置下（纯 CPU 需同时加 `--no-repack`），全词表原始 logits 与原生 `llama.cpp` 参考基线达成 **100% 原始 SHA-256 逐字节一致**（`bit_diffs = 0`, `max_abs_diff = 0.0`, `cos = 1.0`）。
    - **Type C 低覆盖 Cold-CPU 协作档**：不做舍入后“达标”表述，直接如实报告未舍入 `min_cosine`、argmax 一致数与非有限值计数（`0 non-finite`）。
@@ -42,9 +42,20 @@
 
 ---
 
-## 4. `v0.6.6`–`v0.6.8` 跨平台实测吞吐基线
+## 4. `v0.6.6`–`v0.6.12` 跨平台实测吞吐基线
 
-### 4.0 `v0.6.7`–`v0.6.8` 热路径池化、NVMe 4K 布局与 Stage 3 量化 Warm Cache 实测增益
+### 4.0 `v0.6.9`–`v0.6.12` 原生块稀疏 `Streaming KV`、`hip:fattn_kv_rows`、`hip:rdna3_mmvq` 与独显上限调优实测增益
+
+在 Env-2（RX 7900 XT 20 GiB VRAM + 96 GiB RAM，ROCm 7.1 / HIP，100ms DRM 严格 `< 19,200 MiB`）完成全默认参数实测（`35B-A3B` 原生块稀疏 QSA MoE `IQ4_XS` 29.84 GiB，内置 NextN，`CS=32K, G=4`，编入 `hip:fattn_kv_rows,hip:rdna3_mmvq`）：
+
+| 测试场景 | 对比口径 | Prefill (`tok/s`) | Decode (`tok/s`) | 数值 / DRM 核验 |
+|---|---|---:|---:|---|
+| **`dec256`（4K+256，`nospec` / `draft-mtp`）** | 全默认 `paged_floor=60%` + $O(1)$ `freq` + `1536 MiB` 头寸 | — | **`59.4`**（`+25.3%`） / **`80.0`**（`+42.9%`）；5 扩展 `auto` **`79.9`**（零双分支税） | `status=ok`，DRM `<= 18,844 MiB < 19,200 MiB` |
+| **`T4 F16 108K`（`-c 131072 -ctk f16 -ctv f16`，`nospec` / `draft-mtp`）** | `Streaming KV` (`NOW/AHEAD` + `G=4` + `hip:fattn_kv_rows,hip:rdna3_mmvq`) | **`800.1`**（较 `v0.6.11` `+53.1%`） / **`778.9`**（`+59.6%`） | **`50.5`** / **`66.6`** | 4 组黄金探针（含 917K 真实驱逐）**16/16 `byte_exact=True, bit_diffs=0`**；原生快照往返 **15/15 0-diff**；DRM `< 19,200 MiB` |
+| **`T4 Q8_0 200K`（`draft-mtp`） / `T4 Q4_0 512K`（`nospec`）** | `Streaming KV`（省 `1.8–2.7 GiB` VRAM，MoE 常驻 `+12%..+21%`） | **`775.5`** / **`727.7`** | **`65.1`** / **`46.7`** | 100% 针命中、0 溢出；`Q4_0` `hip:fattn_kv_rows` 优先 `fattn-tile` 较旧路 `+50.6%` |
+| **`Full KV 64K` / 68 GiB MoE 跨类重排（`A-P0-1`）** | `paged_floor=60%` / `rebalance_bank_class_slots_for_ubatch()` | **`1,368.3`**（`+117.6%`）；68G 热 Prefill **`11.72×`** | **`56.4`**（`+49.6%`）；68G 48K combo **`+12.3%`** | `hip:rdna3_mmvq` `MUL_MAT`/`MUL_MAT_ID` **336/336 0-diff**；全场景 DRM `< 19,200 MiB` |
+
+### 4.1 `v0.6.7`–`v0.6.8` 热路径池化、NVMe 4K 布局与 Stage 3 量化 Warm Cache 实测增益
 
 在 Env-1（Vulkan UMA 与 ROCm 7.1 `gfx1151` HIP）与 Env-2（RX 7900 XT HIP，100ms DRM `< 19,200 MiB`）完成多模型实测：
 
@@ -58,7 +69,7 @@
 
 以下均在 `llama-server` 生产入口与统一推荐预设 `--ppr-preset balanced`（零手工 KV/投机参数，除非显式注明）下实测：
 
-### 4.1 Env-1：Ryzen AI Max+ 395 / Radeon 8060S + 128 GiB UMA（`Ubuntu 26.04.1 LTS`，Vulkan `core-0diff`）
+### 4.2 Env-1：Ryzen AI Max+ 395 / Radeon 8060S + 128 GiB UMA（`Ubuntu 26.04.1 LTS`，Vulkan `core-0diff`）
 
 | 模型规模（Q4_K_M） | 场景与配置 | Auto 规划与投机 | Prefill (`tok/s`) | Decode (`tok/s`) | NIAH / 备注 |
 |---|---|---|---:|---:|---|
@@ -66,7 +77,7 @@
 | **30B-A3B MoE** | `8K / 32K / 64K balanced`（`4K / 16K / 32K ctx`） | `L0 F16`, `ngram-mod` | **`509.6` / `319.4` / `219.1`** | **`61.96` / `46.87` / `31.76`** | **3/3 NIAH PASS** |
 | **30B-A3B MoE** | `32K -np 4` 混跑（含 1 路 2.2K 长 prompt + 3 路短请求） | `L0 F16`, `ngram-mod` | `425.5`（2K 路） | 端到端含 prefill `41.05` agg（纯 decode 窗口约 `~70+` agg；结构重复路 `45/45`） | 纯短 prompt `-np 4 / -np 8` 历史基线 `85.04 / 103.80 agg tok/s` |
 
-### 4.2 Env-2：RX 7900 XT（20 GiB VRAM）+ Ryzen 9 7950X3D + 96 GiB RAM（`Ubuntu 26.04.1 LTS`，HIP `ABI 3`）
+### 4.3 Env-2：RX 7900 XT（20 GiB VRAM）+ Ryzen 9 7950X3D + 96 GiB RAM（`Ubuntu 26.04.1 LTS`，HIP `ABI 3`）
 
 | 模型规模 | 上下文与配置 | `v0.6.6` Auto 实际规划 / 弹性借槽 / 投机 | Prefill (`tok/s`) | Decode (`tok/s`) | NIAH / 100ms DRM 峰值 |
 |---|---|---|---:|---:|---|
@@ -81,14 +92,14 @@
 | **235B-A22B MoE**（133 GiB） | **`128K balanced`**（`1.4K ctx`） | **两阶段自动退让投机 → `L3 M3-2 (q3_ppr)`**（GPU KV 仅 `571.3 MiB`，保 `838` 槽） | **`18.65`** | `0.58`（短答） | **`1.4K` NIAH PASS** / DRM **`90.5%`** |
 | **30B-A3B Mamba-2 Hybrid**（16.9 GiB，IQ4_NL） | `32K balanced`（`prose` / `code` / `22.7K ctx`） | `L0 F16`（KV 仅 `192 MiB`）, `ngram-mod` | `62.6` / `310.1` / **`1,078.5`** | **`35.86`** / **`41.61`** / **`43.11`** | **`22.7K` NIAH PASS** / DRM `90.4%` |
 
-### 4.3 Env-4：M2 + 16 GiB 统一内存（`macOS 15.8`，Metal `core-0diff`）
+### 4.4 Env-4：M2 + 16 GiB 统一内存（`macOS 15.8`，Metal `core-0diff`）
 
 | 模型规模 | 上下文与配置 | Auto 实际规划 | Prefill (`tok/s`) | Decode (`tok/s`) | NIAH / `pageouts` |
 |---|---|---|---:|---:|---|
 | **30B-A3B MoE**（17.3 GiB，超 16 GiB 内存） | `4K balanced` / `64K balanced`（`8.6K ctx`） | `64K` 自动 `auto q8_0` + Elastic 借 `768` 槽（`2.60 GiB`）+ 共享内存直拷 | `14.4 / 70.4`；`8.6K`: **`185.1`** | **`10.61` / `9.14`**；`8.6K`: `4.59` | `pageouts` 仅 `148–240` 页 |
 | **35B-A3B MoE**（**25.78 GiB Q2_K_XL，远超 16 GiB 内存**，内置 NextN） | `4K balanced`（`prose` / `code`） / `32K`（`4.3K ctx`） | `L0 F16`, **`ngram-mod,draft-mtp`** | `22.5` / `60.3` / **`91.2`** | **`12.87`** / **`22.56`**（`49/49`） / **`11.60`** | **`4.3K` NIAH PASS** / `pageouts` 仅 `46–114` 页 |
 
-### 4.4 Env-5：Snapdragon 8s Gen 3 / Adreno 735 + 12 GiB RAM（`Android 16`，`arm64-v8a`）
+### 4.5 Env-5：Snapdragon 8s Gen 3 / Adreno 735 + 12 GiB RAM（`Android 16`，`arm64-v8a`）
 
 模型：`30B-A3B MoE Q4_K_M`（17.3 GiB，远超 12 GiB 机身总内存），零手工参数 `--ppr-preset balanced`：
 

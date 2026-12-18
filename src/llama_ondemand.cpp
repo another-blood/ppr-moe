@@ -62,6 +62,9 @@ RuntimeOptions merge_runtime_options(const RuntimeOptions & base, const RuntimeO
     merge_opt(out.slot_pool.stats_out, override_opts.slot_pool.stats_out);
     merge_opt(out.prefetch_direct, override_opts.prefetch_direct);
     merge_opt(out.desktop_vram_guard, override_opts.desktop_vram_guard);
+    merge_opt(out.desktop_vram_max_pct, override_opts.desktop_vram_max_pct);
+    merge_opt(out.aos_cache, override_opts.aos_cache);
+    merge_opt(out.aos_verify, override_opts.aos_verify);
     merge_opt(out.hetero_io_threads, override_opts.hetero_io_threads);
     merge_opt(out.hetero_vram_policy, override_opts.hetero_vram_policy);
     merge_opt(out.hetero_cold_cpu, override_opts.hetero_cold_cpu);

@@ -1,7 +1,8 @@
 diff --git a/ggml/include/ggml-vulkan.h b/ggml/include/ggml-vulkan.h
+index ed5ea5f..ec9eca8 100644
 --- a/ggml/include/ggml-vulkan.h
 +++ b/ggml/include/ggml-vulkan.h
-@@ -24,6 +24,16 @@
+@@ -24,6 +24,16 @@ GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_vk_host_buffer_type(voi
  
  GGML_BACKEND_API ggml_backend_reg_t ggml_backend_vk_reg(void);
  
@@ -19,9 +20,10 @@ diff --git a/ggml/include/ggml-vulkan.h b/ggml/include/ggml-vulkan.h
  }
  #endif
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index e85b470..db31d88 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-@@ -760,6 +760,7 @@
+@@ -779,6 +779,7 @@ struct vk_device_struct {
      bool single_queue;
      bool support_async;
      bool async_use_transfer_queue;
@@ -29,7 +31,7 @@ diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggm
      bool has_internally_synchronized_queues = false;
      uint32_t subgroup_size;
      uint32_t subgroup_size_log2;
-@@ -1383,6 +1384,8 @@
+@@ -1419,6 +1420,8 @@ struct ggml_backend_vk_context {
      vk_context_ref transfer_ctx;
      vk_semaphore transfer_semaphore;
      uint64_t transfer_semaphore_last_submitted {};
@@ -39,9 +41,10 @@ diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggm
      std::vector<vk_context_ref> tensor_ctxs;
  
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 468798e..577aae2 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -5887,10 +5887,12 @@
+@@ -6143,10 +6143,12 @@ vk_device ggml_vk_get_device(size_t idx) {
              device->transfer_queue = ggml_vk_create_queue(device, transfer_queue_family_index, transfer_queue_index, { vk::PipelineStageFlagBits::eTransfer }, true);
  
              device->async_use_transfer_queue = prefers_transfer_queue || (getenv("GGML_VK_ASYNC_USE_TRANSFER_QUEUE") != nullptr);
@@ -54,7 +57,7 @@ diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vu
          }
  
          device->fence = device->device.createFence({});
-@@ -6509,7 +6511,7 @@
+@@ -6741,7 +6743,7 @@ void ggml_vk_init(ggml_backend_vk_context * ctx, size_t idx) {
      ctx->almost_ready_fence = ctx->device->device.createFence({});
  
      ctx->compute_cmd_pool.init(ctx->device, ctx->device->compute_queue.get());
@@ -63,7 +66,7 @@ diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vu
          vk::SemaphoreTypeCreateInfo tci{ vk::SemaphoreType::eTimeline, 0 };
          vk::SemaphoreCreateInfo ci{};
          ci.setPNext(&tci);
-@@ -6857,7 +6859,7 @@
+@@ -7089,7 +7091,7 @@ vk_context ggml_vk_get_compute_ctx(ggml_backend_vk_context * ctx) {
          ggml_vk_ctx_begin(ctx->device, result);
      }
  
@@ -72,7 +75,7 @@ diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vu
          result->s->wait_semaphores.push_back(ctx->transfer_semaphore);
          ctx->transfer_semaphore_last_submitted = ctx->transfer_semaphore.value;
      }
-@@ -6880,7 +6882,7 @@
+@@ -7112,7 +7114,7 @@ vk_context ggml_vk_get_transfer_ctx(ggml_backend_vk_context * ctx) {
  }
  
  bool ggml_vk_submit_transfer_ctx(ggml_backend_vk_context * ctx) {
@@ -81,7 +84,7 @@ diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vu
          return false;
      }
  
-@@ -14938,7 +14940,7 @@
+@@ -15668,7 +15670,7 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
      ctx->prealloc_x_need_sync = ctx->prealloc_y_need_sync = ctx->prealloc_split_k_need_sync = false;
  
      ggml_vk_command_pool_cleanup(ctx->device, ctx->compute_cmd_pool);
@@ -90,7 +93,7 @@ diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vu
          ggml_vk_command_pool_cleanup(ctx->device, ctx->transfer_cmd_pool);
      }
  
-@@ -15010,7 +15012,7 @@
+@@ -15733,7 +15735,7 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
      ctx->descriptor_set_bindings.clear();
  
      ctx->compute_cmd_pool.destroy(ctx->device->device);
@@ -99,7 +102,7 @@ diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vu
          ctx->device->device.destroySemaphore(ctx->transfer_semaphore.s);
  
          ctx->transfer_cmd_pool.destroy(ctx->device->device);
-@@ -15356,7 +15358,10 @@
+@@ -16079,7 +16081,10 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
  
      vk_context cpy_ctx;
  
@@ -111,7 +114,7 @@ diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vu
          cpy_ctx = ggml_vk_get_transfer_ctx(ctx);
      } else {
          cpy_ctx = ggml_vk_get_compute_ctx(ctx);
-@@ -15504,7 +15509,7 @@
+@@ -16227,7 +16232,7 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
          // If the backend is idle, use a CPU copy to avoid GPU synchronization overhead.
          static constexpr size_t max_cpu_copy_size = 128 * 1024;
          const bool src_backend_synchronous = backend_src->iface.synchronize == nullptr;
@@ -120,7 +123,16 @@ diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vu
                                     ctx->transfer_semaphore_last_submitted == ctx->transfer_semaphore.value;
          const bool backend_idle = ctx->compute_ctx.expired() && ctx->transfer_ctx.expired() &&
                                    !ctx->submit_pending && !ctx->almost_ready_fence_pending && transfer_idle;
-@@ -15532,13 +15537,16 @@
+@@ -16241,7 +16246,7 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
+         }
+ 
+         vk_context cpy_ctx;
+-        if (ctx->device->async_use_transfer_queue) {
++        if (ctx->device->async_use_transfer_queue && !ctx->ppr_defer_transfer_wait) {
+             cpy_ctx = ggml_vk_get_transfer_ctx(ctx);
+         } else {
+             cpy_ctx = ggml_vk_get_compute_ctx(ctx);
+@@ -16255,13 +16260,16 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
      return false;
  }
  
@@ -140,16 +152,34 @@ diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vu
      }
  
      vk_context compute_ctx;
-@@ -15568,7 +15576,7 @@
-     if (ctx->submit_pending) {
-         if (ctx->device->serialize_submissions) {
+@@ -16288,10 +16296,14 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
+         ctx->submit_pending = true;
+     }
+ 
+-    if (ctx->submit_pending) {
+-        if (ctx->device->serialize_submissions) {
++    const bool has_pending_transfer = include_transfer &&
++        (ctx->device->async_use_transfer_queue || ctx->device->ppr_has_transfer_queue) &&
++        ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value;
++
++    if (ctx->submit_pending || has_pending_transfer) {
++        if (ctx->device->serialize_submissions && !has_pending_transfer) {
              ctx->submit_pending = false;
 -        } else if (ctx->device->async_use_transfer_queue && ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value) {
-+        } else if (include_transfer && (ctx->device->async_use_transfer_queue || ctx->device->ppr_has_transfer_queue) && ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value) {
++        } else if (has_pending_transfer) {
              vk::TimelineSemaphoreSubmitInfo tl_info{
                  1, &ctx->transfer_semaphore.value,
                  0, nullptr,
-@@ -15603,6 +15611,109 @@
+@@ -16308,7 +16320,7 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
+         } else {
+             ctx->device->compute_queue->handle->submit({}, ctx->fence);
+         }
+-        if (!ctx->device->serialize_submissions) {
++        if (!ctx->device->serialize_submissions || has_pending_transfer) {
+             ggml_vk_wait_for_fence(ctx);
+         }
+         ctx->submit_pending = false;
+@@ -16326,6 +16338,109 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
      }
  }
  
@@ -259,7 +289,7 @@ diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vu
  static void ggml_backend_vk_synchronize(ggml_backend_t backend) {
      VK_LOG_DEBUG("ggml_backend_vk_synchronize()");
      ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
-@@ -17353,7 +17464,7 @@
+@@ -18130,7 +18245,7 @@ static void ggml_backend_vk_event_wait(ggml_backend_t backend, ggml_backend_even
          // Wait for latest event
          ggml_vk_wait_events(compute_ctx, { vkev->event });
  

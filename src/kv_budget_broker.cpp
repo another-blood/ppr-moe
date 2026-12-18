@@ -404,6 +404,11 @@ HostBudgetPlan PprHostBudgetBroker::reserve_active_kv(std::uint64_t active_kv_by
     return plan;
 }
 
+void PprHostBudgetBroker::release_active_kv(std::uint64_t active_kv_bytes) noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    cfg_.kv_active_req_bytes = sat_sub(cfg_.kv_active_req_bytes, active_kv_bytes);
+}
+
 std::uint64_t PprHostBudgetBroker::reserve_expert_hs(const ExpertHsLeaseRequest & req) {
     std::lock_guard<std::mutex> lock(mu_);
     cfg_.desktop_active = cfg_.desktop_active || req.desktop_active;
@@ -784,6 +789,7 @@ const char * kv_auto_route_name(KvAutoRoute route) noexcept {
         case KvAutoRoute::paged_tiered:  return "paged_tiered";
         case KvAutoRoute::b1_hybrid:     return "b1_hybrid";
         case KvAutoRoute::fail_closed:   return "fail_closed";
+        case KvAutoRoute::streaming_kv:  return "streaming_kv";
     }
     return "exact_elastic";
 }
@@ -802,46 +808,7 @@ const char * kv_auto_tier_name(KvAutoTier tier) noexcept {
     return "L0_tier_a";
 }
 
-const char * kv_b3_warm_dtype_name(KvB3WarmDtype dtype) noexcept {
-    switch (dtype) {
-        case KvB3WarmDtype::auto_select: return "auto";
-        case KvB3WarmDtype::f16:         return "f16";
-        case KvB3WarmDtype::q8_0:        return "q8_0";
-        case KvB3WarmDtype::quant_ext:   return "quant_ext";
-    }
-    return "f16";
-}
-
-KvB3WarmDtype parse_kv_b3_warm_dtype(const char * value, bool * valid_out) noexcept {
-    if (valid_out) {
-        *valid_out = true;
-    }
-    if (!value || value[0] == '\0') {
-        return KvB3WarmDtype::auto_select;
-    }
-    std::string s;
-    for (const unsigned char * p = reinterpret_cast<const unsigned char *>(value); *p != '\0'; ++p) {
-        if (!std::isspace(*p)) {
-            s.push_back(static_cast<char>(std::tolower(*p)));
-        }
-    }
-    if (s.empty() || s == "auto") {
-        return KvB3WarmDtype::auto_select;
-    }
-    if (s == "f16" || s == "fp16") {
-        return KvB3WarmDtype::f16;
-    }
-    if (s == "q8_0" || s == "q8") {
-        return KvB3WarmDtype::q8_0;
-    }
-    if (s == "quant_ext" || s == "quant") {
-        return KvB3WarmDtype::quant_ext;
-    }
-    if (valid_out) {
-        *valid_out = false;
-    }
-    return KvB3WarmDtype::auto_select;
-}
+// kv_b3_warm_dtype_name() and parse_kv_b3_warm_dtype() live in runtime_config.cpp.
 
 KvB3WarmDtype resolve_kv_b3_warm_dtype(KvB3WarmDtype requested,
                                        bool quant_ext_supported,
@@ -1651,8 +1618,22 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                             ok_tag = d_tag;
                         }
                         if (all_ok && total_warm > 0ULL) {
+                            const bool want_lag1 = in.explicit_warm_lag1.value_or(true);
+                            const std::uint64_t host_warm_b = want_lag1 ? 0ULL : est_host_warm_bytes_for(w);
+                            if (!want_lag1 && host_warm_b > 0ULL) {
+                                const std::uint64_t new_host = sat_add(res.est_host_kv_bytes, host_warm_b);
+                                const std::uint64_t uma_cap = (v_avail * 85ULL) / 100ULL;
+                                const bool uma_over = (in.env_class == EnvClass::type_b && uma_cap > 0ULL &&
+                                                       sat_add(res.est_gpu_kv_bytes, new_host) > uma_cap);
+                                const bool host_over = (in.host_avail_bytes > 0ULL &&
+                                                        new_host > (in.host_avail_bytes * 4ULL) / 5ULL);
+                                if (uma_over || host_over) {
+                                    last_block = uma_over ? "blocked_host_warm_uma_cap" : "blocked_host_warm_ram_cap";
+                                    continue;
+                                }
+                            }
                             res.warm_pages = w;
-                            res.warm_lag1 = in.explicit_warm_lag1.value_or(true);
+                            res.warm_lag1 = want_lag1;
                             if (res.warm_lag1) {
                                 res.est_warm_gpu_bytes = total_warm;
                                 res.est_gpu_kv_bytes = sat_add(res.est_gpu_kv_bytes, total_warm);
@@ -1671,7 +1652,7 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                                 }
                             } else {
                                 res.est_warm_gpu_bytes = 0ULL;
-                                res.est_host_kv_bytes = sat_add(res.est_host_kv_bytes, est_host_warm_bytes_for(w));
+                                res.est_host_kv_bytes = sat_add(res.est_host_kv_bytes, host_warm_b);
                             }
                             res.warm_reason = ok_tag;
                             break;
@@ -1681,14 +1662,28 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                             f16_kv, q8_0_kv_bytes, in.n_kv_layers, in.layer_kv_geoms, cold, res.warm_dtype, w);
                         std::string tag;
                         if (check_single_dev(in.env_class, v_avail, gpu_b, host_b, in.paged_expert_bytes, w_b, tag)) {
+                            const bool want_lag1 = in.explicit_warm_lag1.value_or(true);
+                            const std::uint64_t host_warm_b = want_lag1 ? 0ULL : est_host_warm_bytes_for(w);
+                            if (!want_lag1 && host_warm_b > 0ULL) {
+                                const std::uint64_t new_host = sat_add(res.est_host_kv_bytes, host_warm_b);
+                                const std::uint64_t uma_cap = (v_avail * 85ULL) / 100ULL;
+                                const bool uma_over = (in.env_class == EnvClass::type_b && uma_cap > 0ULL &&
+                                                       sat_add(res.est_gpu_kv_bytes, new_host) > uma_cap);
+                                const bool host_over = (in.host_avail_bytes > 0ULL &&
+                                                        new_host > (in.host_avail_bytes * 4ULL) / 5ULL);
+                                if (uma_over || host_over) {
+                                    last_block = uma_over ? "blocked_host_warm_uma_cap" : "blocked_host_warm_ram_cap";
+                                    continue;
+                                }
+                            }
                             res.warm_pages = w;
-                            res.warm_lag1 = in.explicit_warm_lag1.value_or(true);
+                            res.warm_lag1 = want_lag1;
                             if (res.warm_lag1) {
                                 res.est_warm_gpu_bytes = w_b;
                                 res.est_gpu_kv_bytes = sat_add(res.est_gpu_kv_bytes, w_b);
                             } else {
                                 res.est_warm_gpu_bytes = 0ULL;
-                                res.est_host_kv_bytes = sat_add(res.est_host_kv_bytes, est_host_warm_bytes_for(w));
+                                res.est_host_kv_bytes = sat_add(res.est_host_kv_bytes, host_warm_b);
                             }
                             res.warm_reason = tag;
                             break;

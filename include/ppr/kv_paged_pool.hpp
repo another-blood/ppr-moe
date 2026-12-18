@@ -171,6 +171,7 @@ struct KvPagedPoolConfig {
     std::uint64_t b3_disk_staging_cap_bytes = 0; // 0 = default bounded staging cap min(ram_cap/4, 8 MiB)
     std::uint32_t b3_warm_pages = 0;         // Route 2 (Opt-in, 0 = off): per-layer Warm LRU pages
     bool          b3_warm_lag1 = false;      // Route 2 Stage 2B (Opt-in): Step-0 sync + Step-1+ GPU Lag-1 zero-split
+    KvB3WarmDtype b3_warm_dtype = KvB3WarmDtype::auto_select; // Stage 3A/3B warm cache dtype
 };
 
 struct KvPagedPoolStats {

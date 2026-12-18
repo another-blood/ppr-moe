@@ -3,9 +3,12 @@
 #include "ppr/expert_source.hpp"
 
 #include <atomic>
+#include <cctype>
+#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <functional>
@@ -19,7 +22,11 @@
 namespace ppr {
 
 inline constexpr std::uint64_t kDefaultMaxDeviceChunkBytes = 4ULL * 1024 * 1024 * 1024;
-inline constexpr std::uint64_t kDefaultVramSafetyHeadroomBytes = 2ULL * 1024 * 1024 * 1024;
+// Calibrated v0.6.12: sysfs_free already deducts live desktop VRAM and post-KV runtime pools
+// are budgeted separately (compute + drv + streaming/MTP extra). 1.5 GiB headroom keeps all
+// Full-KV, GLM, and Streaming-KV + MTP peaks strictly below desktop redline while reclaiming
+// +512 MiB for MoE residency (stricter limits remain available via PPR_DESKTOP_VRAM_MAX_PCT).
+inline constexpr std::uint64_t kDefaultVramSafetyHeadroomBytes = 1536ULL * 1024 * 1024;
 inline constexpr std::uint64_t kHeadlessVramReserveBytes = 256ULL * 1024 * 1024;
 inline constexpr std::uint64_t kDesktopMinFreeVramGuardBytes = 512ULL * 1024 * 1024;
 inline constexpr std::uint64_t kHeadlessMinFreeVramGuardBytes = 128ULL * 1024 * 1024;
@@ -70,9 +77,16 @@ inline double parse_desktop_vram_max_pct_env() noexcept {
     if (const char * pct_env = std::getenv("PPR_DESKTOP_VRAM_MAX_PCT"); pct_env && *pct_env) {
         char * end = nullptr;
         const double pv = std::strtod(pct_env, &end);
-        if (end != pct_env && pv >= 50.0 && pv <= 99.5) {
+        while (end && *end != '\0' && std::isspace(static_cast<unsigned char>(*end))) {
+            ++end;
+        }
+        if (end != pct_env && end && *end == '\0' && std::isfinite(pv) && pv >= 50.0 && pv <= 99.5) {
             return pv;
         }
+        std::fprintf(stderr,
+                     "[ppr-config] warning: ignoring invalid PPR_DESKTOP_VRAM_MAX_PCT='%s' "
+                     "(expected numeric value in [50.0, 99.5])\n",
+                     pct_env);
     }
     return 0.0;
 }
@@ -112,13 +126,22 @@ struct SysfsVramInfo {
     std::uint64_t used_vram_bytes = 0;
     std::uint64_t free_vram_bytes = 0;
     std::string card_name;
+    std::string pci_bus_id;
+    bool matched_by_pci = false;
+    bool identity_ambiguous = false;
 };
 
 // Queries Linux DRM sysfs (/sys/class/drm/card*/device/mem_info_vram_{total,used}) to capture
 // true system-wide VRAM usage (including Wayland/X11 desktop compositors that ROCm hipMemGetInfo
 // does not always subtract from process-local free VRAM).
+// Prefer passing exact PCI bus ID (e.g. "0000:03:00.0") to avoid same-capacity multi-GPU ambiguity.
 SysfsVramInfo query_linux_drm_vram_info(const std::string & pci_bus_id = "",
                                         std::uint64_t expected_total_bytes = 0) noexcept;
+
+// Testable overload accepting a custom DRM sysfs root directory (defaults to "/sys/class/drm").
+SysfsVramInfo query_linux_drm_vram_info_in_root(const std::string & drm_root,
+                                                const std::string & pci_bus_id = "",
+                                                std::uint64_t expected_total_bytes = 0) noexcept;
 
 enum class DeviceTopologyClass : std::uint8_t {
     unknown = 0,

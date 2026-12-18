@@ -102,6 +102,7 @@ public:
     // Called by Milestone 1 B1 pre-KV planner BEFORE allocating CPU KV buffers.
     // Registers Tier 0 active Host KV bytes and returns feasibility plan.
     HostBudgetPlan reserve_active_kv(std::uint64_t active_kv_bytes);
+    void release_active_kv(std::uint64_t active_kv_bytes) noexcept;
 
     // Called by HeteroExperts::finalize_allocation() BEFORE allocating SlotPool.
     // Returns authoritative 16 MiB-aligned Host HS byte ceiling.
@@ -256,6 +257,7 @@ enum class KvAutoRoute : std::uint8_t {
     paged_tiered  = 1, // Paged sparse/tiered KV (B2 / M3-1 Q4_0|Q3_K / M3-2 Q3_PPR|Q2_PPR)
     b1_hybrid     = 2, // Exact per-layer GPU/CPU hybrid offload
     fail_closed   = 3, // Infeasible within safe VRAM + Host RAM constraints
+    streaming_kv  = 4, // Native sparse Streaming KV (e.g. Qwen4 QSA CS pool + full raw HS backing)
 };
 
 const char * kv_auto_route_name(KvAutoRoute route) noexcept;
@@ -273,15 +275,7 @@ enum class KvAutoTier : std::uint8_t {
 
 const char * kv_auto_tier_name(KvAutoTier tier) noexcept;
 
-enum class KvB3WarmDtype : std::uint8_t {
-    auto_select = 0, // quant_ext if GPU op supported, else f16
-    f16         = 1, // Stage 2B baseline F16 warm cache (0 ggml/ diff)
-    q8_0        = 2, // Stage 3A Q8_0 warm cache (0 ggml/ diff, -47% VRAM)
-    quant_ext   = 3, // Stage 3B packed 2/3-bit warm cache (optional ggml-ext, -78%..-81% VRAM, 0 CPU decode)
-};
-
-const char * kv_b3_warm_dtype_name(KvB3WarmDtype dtype) noexcept;
-KvB3WarmDtype parse_kv_b3_warm_dtype(const char * value, bool * valid_out = nullptr) noexcept;
+// KvB3WarmDtype, kv_b3_warm_dtype_name(), and parse_kv_b3_warm_dtype() live in runtime_config.hpp.
 KvB3WarmDtype resolve_kv_b3_warm_dtype(KvB3WarmDtype requested,
                                        bool quant_ext_supported,
                                        bool q8_0_eligible) noexcept;

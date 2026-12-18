@@ -249,6 +249,7 @@ bool preallocate_zero_write(int fd, std::uint64_t bytes, bool set_logical_size =
 #endif
 }
 
+#if defined(__linux__) && defined(O_DIRECT)
 bool probe_fd_direct_io(int fd, std::size_t align) noexcept {
     if (fd < 0 || align < 4096) {
         return false;
@@ -274,6 +275,7 @@ bool probe_fd_direct_io(int fd, std::size_t align) noexcept {
     } while (r < 0 && errno == EINTR);
     return r == static_cast<ssize_t>(align);
 }
+#endif
 
 void put_u64_le(std::uint8_t * dst, std::uint64_t v) noexcept {
     std::memcpy(dst, &v, sizeof(v));
@@ -1142,15 +1144,24 @@ std::string resolve_physical_disk_id(const std::string & path) {
 }
 
 bool parse_kv_spill_direct_io_env(bool default_val) noexcept {
-    if (const char * env_dio = std::getenv("PPR_KV_SPILL_DIRECT_IO")) {
-        std::string v(env_dio);
-        std::transform(v.begin(), v.end(), v.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (v == "1" || v == "on" || v == "true" || v == "auto") {
+    if (const char * env_dio = std::getenv("PPR_KV_SPILL_DIRECT_IO"); env_dio && *env_dio) {
+        std::string v;
+        for (const unsigned char * p = reinterpret_cast<const unsigned char *>(env_dio); *p != '\0'; ++p) {
+            if (!std::isspace(*p)) {
+                v.push_back(static_cast<char>(std::tolower(*p)));
+            }
+        }
+        if (v == "1" || v == "on" || v == "true" || v == "yes" || v == "auto") {
             return true;
         }
-        if (v == "0" || v == "off" || v == "false") {
+        if (v == "0" || v == "off" || v == "false" || v == "no") {
             return false;
+        }
+        if (!v.empty()) {
+            std::fprintf(stderr,
+                         "[ppr-kv-spill] warning: ignoring invalid PPR_KV_SPILL_DIRECT_IO='%s' "
+                         "(expected 0|1|on|off|true|false|auto)\n",
+                         env_dio);
         }
     }
     return default_val;
@@ -1183,7 +1194,7 @@ std::optional<KvSpillArenaConfig> build_kv_spill_arena_config(const ResolvedRunt
     cfg.coalesce_bytes = std::min(req_coalesce, max_coalesce);
     cfg.min_tokens = rt.kv_disk_min_tokens;
     cfg.flush_on_exit = rt.kv_disk_flush_on_exit;
-    cfg.direct_io = parse_kv_spill_direct_io_env(false);
+    cfg.direct_io = rt.kv_spill_direct_io;
     return cfg;
 }
 

@@ -10,6 +10,43 @@ void HeteroExperts::decay_frequencies() noexcept {
             f >>= 1;
         }
     }
+    for (auto & dev : devices_) {
+        for (auto & cls : dev.classes) {
+            cls.invalidate_weakest_prot();
+        }
+    }
+}
+
+void HeteroExperts::normalize_prefill_frequencies_for_decode() noexcept {
+    // Normalize per layer so a single concentrated router-sink layer cannot crush balanced
+    // middle layers below the Protected promotion threshold.
+    bool any_shifted = false;
+    for (auto & layer_f : expert_freq_) {
+        std::uint16_t max_f = 0;
+        for (const std::uint16_t f : layer_f) {
+            if (f > max_f) {
+                max_f = f;
+            }
+        }
+        if (max_f <= 64U) {
+            continue;
+        }
+        unsigned shift = 0;
+        while ((static_cast<std::uint32_t>(max_f) >> shift) > 64U) {
+            ++shift;
+        }
+        for (auto & f : layer_f) {
+            f >>= shift;
+        }
+        any_shifted = true;
+    }
+    if (any_shifted) {
+        for (auto & dev : devices_) {
+            for (auto & cls : dev.classes) {
+                cls.invalidate_weakest_prot();
+            }
+        }
+    }
 }
 
 void HeteroExperts::maybe_promote_to_protected(const DeviceState & dev, ClassStorage & cls,
@@ -26,9 +63,33 @@ void HeteroExperts::maybe_promote_to_protected(const DeviceState & dev, ClassSto
         return;
     }
     if (cls.protected_count < cls.protected_cap) {
+        cls.remove_prob_slot(slot);
         ent.protected_hot = true;
         ++cls.protected_count;
+        cls.invalidate_weakest_prot();
         return;
+    }
+    // O(1) fast path via cached weakest Protected slot: between frequency decays, frequencies
+    // are monotonically non-decreasing, so cached weakest_prot_freq is a valid lower bound on
+    // every Protected slot's frequency.
+    if (cls.weakest_prot_valid && cls.weakest_prot_slot < cls.slots) {
+        const auto & wc = cls.entries[cls.weakest_prot_slot];
+        if (wc.occupied && wc.protected_hot && cls.weakest_prot_slot != slot) {
+            const std::uint16_t live_wf = expert_freq_[wc.layer][wc.expert];
+            if (my_freq <= cls.weakest_prot_freq) {
+                return;
+            }
+            if (live_wf == cls.weakest_prot_freq) {
+                const std::size_t weakest = cls.weakest_prot_slot;
+                cls.entries[weakest].protected_hot = false;
+                cls.add_prob_slot(weakest);
+                cls.remove_prob_slot(slot);
+                ent.protected_hot = true;
+                cls.invalidate_weakest_prot();
+                return;
+            }
+        }
+        cls.invalidate_weakest_prot();
     }
     std::size_t weakest = kMissing;
     std::uint16_t weakest_freq = UINT16_MAX;
@@ -47,7 +108,14 @@ void HeteroExperts::maybe_promote_to_protected(const DeviceState & dev, ClassSto
     }
     if (weakest != kMissing && my_freq > weakest_freq) {
         cls.entries[weakest].protected_hot = false;
+        cls.add_prob_slot(weakest);
+        cls.remove_prob_slot(slot);
         ent.protected_hot = true;
+        cls.invalidate_weakest_prot();
+    } else if (weakest != kMissing) {
+        cls.weakest_prot_slot = weakest;
+        cls.weakest_prot_freq = weakest_freq;
+        cls.weakest_prot_valid = true;
     }
 }
 
@@ -170,8 +238,20 @@ std::size_t HeteroExperts::select_vram_victim(const DeviceState & dev, ClassStor
         return kMissing;
     }
 
+    // O(1) amortized free-slot lookup before scanning occupied entries.
+    if (cls.occupied_count < cls.slots && cls.slots > 0) {
+        std::size_t cur = cls.free_scan_cursor % cls.slots;
+        for (std::size_t step = 0; step < cls.slots; ++step) {
+            const std::size_t s = (cur + step) % cls.slots;
+            if (!cls.entries[s].occupied) {
+                cls.free_scan_cursor = (s + 1) % cls.slots;
+                return s;
+            }
+        }
+    }
+
     // Frequency-protected 2Q (+ v0.6.2 S3-FIFO anti-pingpong cold-probation recycling):
-    // Priority 0: free
+    // Priority 0: free (handled above)
     // Priority 1 (when l1l2_antipingpong_enabled_): 1-hit transient cold Probation (reside_hits<=1 && freq<=4),
     //             recycled immediately so one-hit cold experts don't evict warm multi-hit experts
     // Priority 2: weakest non-grace Probation (frequency-first with LRU tie-break when antipingpong enabled;
@@ -184,14 +264,16 @@ std::size_t HeteroExperts::select_vram_victim(const DeviceState & dev, ClassStor
     std::size_t prob_victim = kMissing;
     std::uint16_t prob_min_freq = UINT16_MAX;
     std::uint64_t prob_oldest = UINT64_MAX;
-    std::size_t prot_victim = kMissing;
-    std::uint16_t prot_min_freq = UINT16_MAX;
-    std::uint64_t prot_oldest = UINT64_MAX;
 
-    for (std::size_t s = 0; s < cls.slots; ++s) {
+    // Fast path: scan only Probation slots (~12.5% of cls.slots, 8x faster on large shared pools).
+    for (const std::uint32_t s_u32 : cls.prob_slots) {
+        const std::size_t s = static_cast<std::size_t>(s_u32);
         const auto & ent = cls.entries[s];
         if (!ent.occupied) {
             return s;
+        }
+        if (ent.protected_hot) {
+            continue;
         }
         if (ent.layer == il && seen_gen_[ent.expert] == current_gen_) {
             continue;
@@ -201,31 +283,23 @@ std::size_t HeteroExperts::select_vram_victim(const DeviceState & dev, ClassStor
             continue;
         }
         const std::uint16_t cf = expert_freq_[ent.layer][ent.expert];
-        if (!ent.protected_hot) {
-            if (l1l2_antipingpong_enabled_) {
-                if (ent.reside_hits <= 1U && cf <= 4U) {
-                    if (cf < cold_prob_min_freq || (cf == cold_prob_min_freq && ent.last_use < cold_prob_oldest)) {
-                        cold_prob_min_freq = cf;
-                        cold_prob_oldest = ent.last_use;
-                        cold_prob_victim = s;
-                    }
-                }
-                if (cf < prob_min_freq || (cf == prob_min_freq && ent.last_use < prob_oldest)) {
-                    prob_min_freq = cf;
-                    prob_oldest = ent.last_use;
-                    prob_victim = s;
-                }
-            } else {
-                if (ent.last_use < prob_oldest) {
-                    prob_oldest = ent.last_use;
-                    prob_victim = s;
+        if (l1l2_antipingpong_enabled_) {
+            if (ent.reside_hits <= 1U && cf <= 4U) {
+                if (cf < cold_prob_min_freq || (cf == cold_prob_min_freq && ent.last_use < cold_prob_oldest)) {
+                    cold_prob_min_freq = cf;
+                    cold_prob_oldest = ent.last_use;
+                    cold_prob_victim = s;
                 }
             }
+            if (cf < prob_min_freq || (cf == prob_min_freq && ent.last_use < prob_oldest)) {
+                prob_min_freq = cf;
+                prob_oldest = ent.last_use;
+                prob_victim = s;
+            }
         } else {
-            if (cf < prot_min_freq || (cf == prot_min_freq && ent.last_use < prot_oldest)) {
-                prot_min_freq = cf;
-                prot_oldest = ent.last_use;
-                prot_victim = s;
+            if (ent.last_use < prob_oldest) {
+                prob_oldest = ent.last_use;
+                prob_victim = s;
             }
         }
     }
@@ -235,7 +309,37 @@ std::size_t HeteroExperts::select_vram_victim(const DeviceState & dev, ClassStor
         }
         return cold_prob_victim;
     }
-    const std::size_t regular = prob_victim != kMissing ? prob_victim : prot_victim;
+    if (prob_victim != kMissing) {
+        return prob_victim;
+    }
+
+    // Fallback: no evictable non-grace Probation slot; scan Protected slots for Priority 3 / Priority 4.
+    std::size_t prot_victim = kMissing;
+    std::uint16_t prot_min_freq = UINT16_MAX;
+    std::uint64_t prot_oldest = UINT64_MAX;
+    for (std::size_t s = 0; s < cls.slots; ++s) {
+        const auto & ent = cls.entries[s];
+        if (!ent.occupied) {
+            return s;
+        }
+        if (!ent.protected_hot) {
+            continue;
+        }
+        if (ent.layer == il && seen_gen_[ent.expert] == current_gen_) {
+            continue;
+        }
+        if (ent.grace_until_step > decode_steps_) {
+            consider_grace(s, ent);
+            continue;
+        }
+        const std::uint16_t cf = expert_freq_[ent.layer][ent.expert];
+        if (cf < prot_min_freq || (cf == prot_min_freq && ent.last_use < prot_oldest)) {
+            prot_min_freq = cf;
+            prot_oldest = ent.last_use;
+            prot_victim = s;
+        }
+    }
+    const std::size_t regular = prot_victim;
     if (regular != kMissing) {
         return regular;
     }
@@ -381,10 +485,33 @@ bool HeteroExperts::on_copy_slot_map(ggml_backend_t backend, const ggml_tensor *
         const std::uint64_t nvme_reads_before = stats_.nvme_reads;
         std::size_t layer_vram_hits = 0;
 
-        if (is_decode_step && virt_il == first_moe_virt_layer_) {
-            ++decode_steps_;
-            if ((decode_steps_ & 255ULL) == 0) {
-                decay_frequencies();
+        if (virt_il == first_moe_virt_layer_) {
+            if (is_decode_step) {
+                if (last_step_was_prefill_) {
+                    // Only normalize after a substantial Prefill burst (>= 128 tokens) so interleaved
+                    // small prompt chunks in llama-server continuous batching (-np > 1) never repeatedly
+                    // right-shift active decode streams' warm Protected experts.
+                    if (prefill_tokens_since_decode_ >= 128ULL) {
+                        normalize_prefill_frequencies_for_decode();
+                    }
+                    prefill_tokens_since_decode_ = 0;
+                    last_step_was_prefill_ = false;
+                }
+                ++decode_steps_;
+                if ((decode_steps_ & 255ULL) == 0) {
+                    decay_frequencies();
+                }
+            } else {
+                // Only count pure/prefill-heavy ubatches (n_tokens >= 16) toward burst normalization;
+                // tiny mixed continuous-batch arrivals shouldn't reset warm decode Protected sets.
+                if (n_tokens >= 16U) {
+                    last_step_was_prefill_ = true;
+                    prefill_tokens_since_decode_ += static_cast<std::uint64_t>(n_tokens);
+                }
+                ++prefill_steps_;
+                if ((prefill_steps_ & 15ULL) == 0) {
+                    decay_frequencies();
+                }
             }
         }
 
@@ -805,8 +932,13 @@ bool HeteroExperts::on_copy_slot_map(ggml_backend_t backend, const ggml_tensor *
                     }
                     layer_slots_[ev_layer][ev_expert] = kMissing;
                     phys_slot_maps_[ev_layer][ev_expert] = static_cast<std::int32_t>(cls.guard_slot);
-                    if (ent.protected_hot && cls.protected_count > 0) {
-                        --cls.protected_count;
+                    if (ent.protected_hot) {
+                        if (cls.protected_count > 0) {
+                            --cls.protected_count;
+                        }
+                        cls.invalidate_weakest_prot();
+                    } else {
+                        cls.remove_prob_slot(victim);
                     }
                     if (use_cold_cpu_this_layer && config_.vram_evict_cooldown_steps > 0) {
                         cs_cooldown_until_step_[ev_layer][ev_expert] =
@@ -839,6 +971,7 @@ bool HeteroExperts::on_copy_slot_map(ggml_backend_t backend, const ggml_tensor *
                 ent.grace_until_step = grace_until;
                 ent.occupied = true;
                 ent.protected_hot = false;
+                cls.add_prob_slot(victim);
                 lslots[mp.expert] = victim;
                 phys_slot_maps_[il][mp.expert] = static_cast<std::int32_t>(victim);
                 mp.victim = victim;

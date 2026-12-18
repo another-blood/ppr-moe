@@ -4,6 +4,360 @@
 namespace ppr {
 using namespace hetero_detail;
 
+LiveDeviceVramReading query_effective_device_vram(
+    ggml_backend_dev_t dev,
+    bool allow_approx_sysfs_fallback) noexcept {
+    LiveDeviceVramReading r;
+    if (!dev) {
+        return r;
+    }
+    ggml_backend_dev_props props{};
+    ggml_backend_dev_get_props(dev, &props);
+    std::size_t free_b = props.memory_free;
+    std::size_t total_b = props.memory_total;
+    if (total_b == 0) {
+        ggml_backend_dev_memory(dev, &free_b, &total_b);
+    }
+    r.total_bytes = static_cast<std::uint64_t>(total_b);
+    r.api_free_bytes = static_cast<std::uint64_t>(free_b);
+    r.effective_free_bytes = r.api_free_bytes;
+    if (props.device_id != nullptr && props.device_id[0] != '\0') {
+        r.pci_bus_id = props.device_id;
+    }
+    const bool is_uma_dev = (props.type == GGML_BACKEND_DEVICE_TYPE_IGPU) ||
+                            is_metal_uma_device(dev);
+    r.is_uma = is_uma_dev;
+    const bool is_discrete = !is_uma_dev && (props.type == GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (is_discrete && r.total_bytes > 0) {
+        SysfsVramInfo sysfs{};
+        if (!r.pci_bus_id.empty()) {
+            sysfs = query_linux_drm_vram_info(r.pci_bus_id, r.total_bytes);
+        }
+        if (!sysfs.available && allow_approx_sysfs_fallback) {
+            sysfs = query_linux_drm_vram_info("", r.total_bytes);
+        }
+        if (sysfs.available) {
+            r.sysfs_available = true;
+            r.sysfs_free_bytes = sysfs.free_vram_bytes;
+            r.sysfs_card = sysfs.card_name;
+            r.sysfs_matched_by_pci = sysfs.matched_by_pci;
+            r.sysfs_identity_ambiguous = sysfs.identity_ambiguous;
+            if (r.pci_bus_id.empty() && !sysfs.pci_bus_id.empty()) {
+                r.pci_bus_id = sysfs.pci_bus_id;
+            }
+            // P0-5: Never apply an ambiguous sysfs reading across identical-capacity multi-GPU cards,
+            // as doing so attributes GPU 0's post-allocation free VRAM to an empty secondary GPU.
+            if (!sysfs.identity_ambiguous) {
+                r.effective_free_bytes = std::min(r.api_free_bytes, r.sysfs_free_bytes);
+            }
+        }
+    } else if (is_uma_dev && r.total_bytes > 0) {
+        // On strong UMA GPUs (AMD/Intel iGPU, Adreno, Apple Silicon Metal), clamp free pool by
+        // live OS available RAM (including an explicit 0-byte cgroup ceiling) so unified allocations
+        // never starve the OS or compositor. If an AMD HIP iGPU (e.g. Strix Halo gfx1151) reports
+        // only a small BIOS carveout (< host_avail) while allocating from unified GTT, reflect
+        // host_avail so topology classification does not falsely reject it as weak_igpu.
+        const auto mem_avail_opt = query_host_mem_available_opt();
+        if (mem_avail_opt.has_value()) {
+            const char * dname = ggml_backend_dev_name(dev);
+            const bool is_rocm_hip_uma = (dname != nullptr) &&
+                (std::strncmp(dname, "ROCm", 4) == 0 || std::strncmp(dname, "HIP", 3) == 0);
+            if (is_rocm_hip_uma && *mem_avail_opt > r.total_bytes && *mem_avail_opt >= (4ULL << 30)) {
+                r.total_bytes = *mem_avail_opt;
+                r.effective_free_bytes = *mem_avail_opt;
+            } else {
+                r.effective_free_bytes = std::min(r.api_free_bytes, *mem_avail_opt);
+            }
+        }
+    }
+    return r;
+}
+
+std::uint64_t HeteroExperts::device_vram_free_margin_bytes(std::size_t dev_idx) const noexcept {
+    if (dev_idx >= devices_.size()) {
+        return 0;
+    }
+    const auto & ds = devices_[dev_idx];
+    const std::uint64_t reserves = capacity_add(
+        capacity_add(ds.dev_stats.compute_workspace_bytes, ds.dev_stats.driver_misc_reserve_bytes),
+        ds.vram_budget.safety_headroom_bytes);
+    if (ds.gpu_backend == nullptr) {
+        return 0ULL;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(ds.gpu_backend);
+    if (!dev) {
+        return 0ULL;
+    }
+    // A-P0-3: Use the exact same effective live VRAM reading (HIP/DRM min on discrete GPUs,
+    // OS available RAM clamp on UMA) as planning and allocation.
+    const LiveDeviceVramReading live = query_effective_device_vram(
+        dev, /*allow_approx_sysfs_fallback=*/(dev_idx == 0 && devices_.size() == 1));
+    return live.effective_free_bytes > reserves
+        ? (live.effective_free_bytes - reserves)
+        : 0ULL;
+}
+
+BankClassRebalanceResult rebalance_bank_class_slots_for_ubatch(
+    const std::vector<BankClassSlotConstraint> & classes,
+    std::uint64_t fixed_bytes,
+    std::uint64_t budget_bytes,
+    std::size_t external_ubatch_cap,
+    const std::function<std::uint64_t(std::size_t, std::size_t, bool &)> & measure_class) {
+    constexpr std::size_t kUnrestricted = std::numeric_limits<std::size_t>::max();
+    constexpr std::size_t kNoIdx = std::numeric_limits<std::size_t>::max();
+    const std::size_t n = classes.size();
+    BankClassRebalanceResult res;
+    res.slots.resize(n, 0);
+    res.class_bytes.resize(n, 0);
+
+    std::size_t active_count = 0;
+    std::size_t orig_total_slots = 0;
+    std::uint64_t orig_total_bytes = fixed_bytes;
+    for (std::size_t c = 0; c < n; ++c) {
+        res.slots[c] = classes[c].current_slots;
+        if (!classes[c].active) {
+            continue;
+        }
+        ++active_count;
+        orig_total_slots += classes[c].current_slots;
+        bool fits = true;
+        res.class_bytes[c] = measure_class(c, classes[c].current_slots, fits);
+        orig_total_bytes = capacity_add(orig_total_bytes, res.class_bytes[c]);
+    }
+
+    auto class_ub = [&](std::size_t c, std::size_t s) noexcept -> std::size_t {
+        if (!classes[c].active) {
+            return kUnrestricted;
+        }
+        if (classes[c].layer_experts > 0 && s >= classes[c].layer_experts) {
+            return kUnrestricted;
+        }
+        const std::size_t tk = std::max<std::size_t>(1, classes[c].top_k);
+        return std::max<std::size_t>(1, s / tk);
+    };
+
+    auto compute_min_ub = [&](const std::vector<std::size_t> & sl) noexcept -> std::size_t {
+        std::size_t ub = kUnrestricted;
+        for (std::size_t c = 0; c < n; ++c) {
+            if (!classes[c].active) continue;
+            ub = std::min(ub, class_ub(c, sl[c]));
+        }
+        return ub;
+    };
+
+    const std::size_t orig_min_ub = compute_min_ub(res.slots);
+    res.old_min_ubatch = orig_min_ub;
+    res.new_min_ubatch = orig_min_ub;
+    res.old_total_bytes = orig_total_bytes;
+    res.new_total_bytes = orig_total_bytes;
+
+    const std::size_t eff_ext_cap = (external_ubatch_cap == 0) ? kUnrestricted : external_ubatch_cap;
+    if (active_count < 2 || orig_min_ub == kUnrestricted || orig_min_ub >= eff_ext_cap) {
+        return res;
+    }
+
+    const std::size_t max_slot_loss = std::max<std::size_t>(4, orig_total_slots / 10);
+    auto top_up_headroom = [&](std::vector<std::size_t> & sl,
+                               std::vector<std::uint64_t> & cb,
+                               std::uint64_t & total_b) {
+        for (;;) {
+            std::size_t best_c = kNoIdx;
+            double best_score = -1.0;
+            std::uint64_t best_new_b = 0;
+            for (std::size_t c = 0; c < n; ++c) {
+                if (!classes[c].active || sl[c] >= classes[c].max_slots) continue;
+                bool fits = true;
+                const std::uint64_t next_b = measure_class(c, sl[c] + 1, fits);
+                if (!fits) continue;
+                const std::uint64_t cand_total = (total_b - cb[c]) + next_b;
+                if (cand_total > budget_bytes) continue;
+                // Prefer classes furthest below their proportional weight (or smallest slot count).
+                const double score = static_cast<double>(classes[c].weight) /
+                                     static_cast<double>(sl[c] + 1);
+                if (score > best_score) {
+                    best_score = score;
+                    best_c = c;
+                    best_new_b = next_b;
+                }
+            }
+            if (best_c == kNoIdx) {
+                break;
+            }
+            total_b = (total_b - cb[best_c]) + best_new_b;
+            cb[best_c] = best_new_b;
+            ++sl[best_c];
+        }
+    };
+
+    // Phase A: Try lifting ALL active classes across their whole-layer expert threshold
+    // (e.g., GLM-4.5-Air 125/144 -> 128/141) without dropping any donor below its own whole-layer threshold.
+    bool can_all_whole_layer = true;
+    bool has_donor_above_layer = false;
+    for (std::size_t c = 0; c < n; ++c) {
+        if (!classes[c].active) continue;
+        if (classes[c].layer_experts == 0 || classes[c].layer_experts > classes[c].max_slots) {
+            can_all_whole_layer = false;
+            break;
+        }
+        if (res.slots[c] > classes[c].layer_experts) {
+            has_donor_above_layer = true;
+        }
+    }
+    if (can_all_whole_layer && has_donor_above_layer) {
+        std::vector<std::size_t> cand = res.slots;
+        std::vector<std::uint64_t> cand_b(n, 0);
+        std::uint64_t cand_total = fixed_bytes;
+        bool all_fit = true;
+        for (std::size_t c = 0; c < n; ++c) {
+            if (!classes[c].active) continue;
+            cand[c] = std::max(cand[c], classes[c].layer_experts);
+            bool fits = true;
+            cand_b[c] = measure_class(c, cand[c], fits);
+            if (!fits) {
+                all_fit = false;
+                break;
+            }
+            cand_total = capacity_add(cand_total, cand_b[c]);
+        }
+        if (all_fit) {
+            while (cand_total > budget_bytes) {
+                std::size_t best_d = kNoIdx;
+                std::size_t best_excess = 0;
+                for (std::size_t d = 0; d < n; ++d) {
+                    if (!classes[d].active) continue;
+                    if (cand[d] > classes[d].layer_experts) {
+                        const std::size_t ex = cand[d] - classes[d].layer_experts;
+                        if (ex > best_excess) {
+                            best_excess = ex;
+                            best_d = d;
+                        }
+                    }
+                }
+                if (best_d == kNoIdx) {
+                    break;
+                }
+                --cand[best_d];
+                bool fits = true;
+                const std::uint64_t next_b = measure_class(best_d, cand[best_d], fits);
+                cand_total = (cand_total - cand_b[best_d]) + next_b;
+                cand_b[best_d] = next_b;
+            }
+            if (cand_total <= budget_bytes) {
+                top_up_headroom(cand, cand_b, cand_total);
+                std::size_t new_total_slots = 0;
+                for (std::size_t c = 0; c < n; ++c) {
+                    if (classes[c].active) new_total_slots += cand[c];
+                }
+                const std::size_t lost_slots = (orig_total_slots > new_total_slots)
+                    ? (orig_total_slots - new_total_slots) : 0;
+                if (lost_slots <= max_slot_loss && compute_min_ub(cand) == kUnrestricted) {
+                    res.rebalanced = true;
+                    res.new_min_ubatch = kUnrestricted;
+                    res.new_total_bytes = cand_total;
+                    res.slots = std::move(cand);
+                    res.class_bytes = std::move(cand_b);
+                    return res;
+                }
+            }
+        }
+    }
+
+    // Phase B: Sub-layer bottleneck lift — when whole-layer for all classes cannot fit, greedily
+    // raise the minimum class_ub across classes by borrowing slack from classes with strictly higher ub.
+    std::vector<std::size_t> cur = res.slots;
+    std::vector<std::uint64_t> cur_b = res.class_bytes;
+    std::uint64_t cur_total = orig_total_bytes;
+    std::size_t cur_min_ub = orig_min_ub;
+
+    for (int iter = 0; iter < 64 && cur_min_ub < eff_ext_cap && cur_min_ub != kUnrestricted; ++iter) {
+        const std::size_t target_ub = cur_min_ub + 1;
+        std::vector<std::size_t> cand = cur;
+        std::vector<std::uint64_t> cand_b = cur_b;
+        std::uint64_t cand_total = cur_total;
+        bool step_possible = true;
+
+        for (std::size_t c = 0; c < n; ++c) {
+            if (!classes[c].active) continue;
+            if (class_ub(c, cand[c]) >= target_ub) continue;
+            const std::size_t tk = std::max<std::size_t>(1, classes[c].top_k);
+            std::size_t need_s = target_ub * tk;
+            if (classes[c].layer_experts > 0) {
+                need_s = std::min(need_s, classes[c].layer_experts);
+            }
+            if (need_s > classes[c].max_slots) {
+                step_possible = false;
+                break;
+            }
+            bool fits = true;
+            const std::uint64_t next_b = measure_class(c, need_s, fits);
+            if (!fits) {
+                step_possible = false;
+                break;
+            }
+            cand_total = (cand_total - cand_b[c]) + next_b;
+            cand_b[c] = next_b;
+            cand[c] = need_s;
+        }
+        if (!step_possible) {
+            break;
+        }
+        while (cand_total > budget_bytes) {
+            std::size_t best_d = kNoIdx;
+            std::size_t best_ub_d = 0;
+            std::size_t best_slack = 0;
+            for (std::size_t d = 0; d < n; ++d) {
+                if (!classes[d].active) continue;
+                const std::size_t min_keep = std::max(classes[d].min_slots, std::size_t{1});
+                if (cand[d] <= min_keep) continue;
+                const std::size_t ub_after = class_ub(d, cand[d] - 1);
+                if (ub_after < target_ub) continue;
+                const std::size_t ub_now = class_ub(d, cand[d]);
+                const std::size_t slack = cand[d] - min_keep;
+                if (ub_now > best_ub_d || (ub_now == best_ub_d && slack > best_slack)) {
+                    best_ub_d = ub_now;
+                    best_slack = slack;
+                    best_d = d;
+                }
+            }
+            if (best_d == kNoIdx) {
+                break;
+            }
+            --cand[best_d];
+            bool fits = true;
+            const std::uint64_t next_b = measure_class(best_d, cand[best_d], fits);
+            cand_total = (cand_total - cand_b[best_d]) + next_b;
+            cand_b[best_d] = next_b;
+        }
+        if (cand_total > budget_bytes) {
+            break;
+        }
+        top_up_headroom(cand, cand_b, cand_total);
+        std::size_t new_total_slots = 0;
+        for (std::size_t c = 0; c < n; ++c) {
+            if (classes[c].active) new_total_slots += cand[c];
+        }
+        const std::size_t lost_slots = (orig_total_slots > new_total_slots)
+            ? (orig_total_slots - new_total_slots) : 0;
+        const std::size_t cand_min_ub = compute_min_ub(cand);
+        if (lost_slots > max_slot_loss || cand_min_ub <= cur_min_ub) {
+            break;
+        }
+        cur = std::move(cand);
+        cur_b = std::move(cand_b);
+        cur_total = cand_total;
+        cur_min_ub = cand_min_ub;
+    }
+
+    if (cur_min_ub > orig_min_ub) {
+        res.rebalanced = true;
+        res.new_min_ubatch = cur_min_ub;
+        res.new_total_bytes = cur_total;
+        res.slots = std::move(cur);
+        res.class_bytes = std::move(cur_b);
+    }
+    return res;
+}
+
 std::uint64_t compute_auto_host_hs_budget_bytes(std::uint64_t mem_avail_bytes,
                                                 std::uint64_t paged_expert_bytes,
                                                 std::uint64_t staging_bytes,
@@ -121,7 +475,8 @@ HeteroExperts::HeteroExperts(std::shared_ptr<const ExpertSource> source,
             const bool is_metal_uma = is_metal_uma_device(dev);
             const bool is_discrete = !is_metal_uma && (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU);
             const bool is_igpu = is_metal_uma || (dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU);
-            const LiveVramReading init_vram = query_effective_live_vram(dev);
+            const LiveVramReading init_vram = query_effective_live_vram(
+                dev, /*allow_approx_sysfs_fallback=*/(d == 0 && n_devices == 1));
 
             const std::string dev_desc = ggml_backend_dev_description(dev)
                 ? ggml_backend_dev_description(dev)
@@ -326,7 +681,7 @@ HeteroExperts::HeteroExperts(std::shared_ptr<const ExpertSource> source,
         if (const char * ms_env = std::getenv("PPR_HETERO_MULTI_SEQ_PLACE"); ms_env && *ms_env) {
             multi_seq_place_enabled_ = env_flag_enabled("PPR_HETERO_MULTI_SEQ_PLACE");
         }
-        desktop_vram_max_pct_ = parse_desktop_vram_max_pct_env();
+        desktop_vram_max_pct_ = rt.desktop_vram_max_pct;
         // v0.6.4 Adreno 735 Layer 1 (core-0diff): Detect Adreno Vulkan devices and enforce a
         // default safe ubatch ceiling of 8 (staying on ggml-vulkan mul_mat_vec instead of the
         // b12992 MULMAT_QUANT mul_mm.comp uber-shader that fails QGLC compilation on Adreno 735).
@@ -897,7 +1252,8 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
             auto & ds = devices_[d];
             ggml_backend_dev_t dev = ggml_backend_get_device(ds.gpu_backend);
             const std::uint64_t effective_max_chunk = effective_max_chunks_[d];
-            const LiveVramReading live_now = query_effective_live_vram(dev);
+            const LiveVramReading live_now = query_effective_live_vram(
+                dev, /*allow_approx_sysfs_fallback=*/(d == 0 && n_devices == 1));
             init_vrams[d] = live_now;
             ds.device_info.free_vram_bytes = live_now.effective_free_bytes;
 
@@ -913,16 +1269,22 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                     ? config_.extra_vram_reserve_bytes
                     : 0ULL;
             const std::uint64_t extra_res = capacity_add(cfg_extra_res, lin.extra_vram_reserve_bytes);
-            const std::uint64_t driver_res = capacity_add(
-                resolve_driver_reserve(ds, lin.driver_misc_reserve_bytes), extra_res);
+            const std::uint64_t pure_driver_res = resolve_driver_reserve(ds, lin.driver_misc_reserve_bytes);
+            const std::uint64_t driver_res = capacity_add(pure_driver_res, extra_res);
 
             ds.vram_budget.total_vram_bytes = ds.device_info.total_vram_bytes;
             ds.vram_budget.observed_free_vram_bytes = live_now.effective_free_bytes;
             ds.vram_budget.resident_non_expert_bytes = lin.model_resident_non_expert_bytes;
             ds.vram_budget.kv_and_ssm_bytes = lin.kv_and_ssm_bytes;
             ds.vram_budget.compute_workspace_bytes = compute_res;
-            const std::uint64_t eff_headroom =
-                compute_effective_desktop_headroom(guard, ds.device_info.total_vram_bytes, desktop_vram_max_pct_);
+            // P1-5: Align with llama-context.cpp multi-GPU iron rule: only primary display GPU (d == 0)
+            // carries desktop GUI safety headroom; secondary GPUs reserve headless headroom only.
+            const std::uint64_t eff_headroom = (d == 0)
+                ? compute_effective_desktop_headroom(guard, ds.device_info.total_vram_bytes, desktop_vram_max_pct_)
+                : kHeadlessVramReserveBytes;
+            const std::uint64_t dev_min_free_guard = (d == 0)
+                ? guard.min_free_vram_guard_bytes
+                : kHeadlessMinFreeVramGuardBytes;
             ds.vram_budget.safety_headroom_bytes = eff_headroom;
             ds.vram_budget.max_chunk_bytes = effective_max_chunk;
             ds.vram_budget.desktop_guard = guard;
@@ -931,7 +1293,8 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
             ds.dev_stats.model_non_expert_bytes = lin.model_resident_non_expert_bytes;
             ds.dev_stats.kv_and_ssm_bytes = lin.kv_and_ssm_bytes;
             ds.dev_stats.compute_workspace_bytes = compute_res;
-            ds.dev_stats.driver_misc_reserve_bytes = driver_res;
+            ds.dev_stats.driver_misc_reserve_bytes = pure_driver_res;
+            ds.dev_stats.extra_vram_reserve_bytes = extra_res;
 
             std::uint64_t dev_cap_budget = 0;
             if (config_.vram_cs_budget_bytes > 0) {
@@ -1109,6 +1472,82 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                     const std::uint64_t max_stride = max_expert_stride_in(*source_);
                     const std::uint64_t min_paged_floor = capacity_mul(
                         std::max<std::size_t>(source_->top_k() * 2 + 1, 17), max_stride);
+
+                    // P0-4: Group owned layers into exact bank classes to compute the maximum
+                    // chunk-allocatable bytes of the remaining paged pool under effective_max_chunk
+                    // (e.g., <= 12 GiB for 3-role or <= 6 GiB for 2-role fused gate_up+down at 4 GiB/role).
+                    struct ResClassCap {
+                        std::array<ggml_type, 3> role_types{};
+                        std::array<std::size_t, 3> role_bytes{};
+                        std::uint64_t stride = 0;
+                        std::uint64_t max_alloc_bytes = 0;
+                        std::uint64_t rem_bytes = 0;
+                        std::size_t rem_layers = 0;
+                    };
+                    std::vector<ResClassCap> rclasses;
+                    std::vector<std::size_t> layer_rclass(n_layers, kMissing);
+                    for (const std::size_t il : ds.owned_layers) {
+                        std::array<ggml_type, 3> rt{GGML_TYPE_COUNT, GGML_TYPE_COUNT, GGML_TYPE_COUNT};
+                        std::array<std::size_t, 3> rb{0, 0, 0};
+                        std::uint64_t stride = 0;
+                        for (std::size_t r = 0; r < 3; ++r) {
+                            if (source_->has_role(il, roles[r])) {
+                                const auto blk = source_->block(il, 0, roles[r]);
+                                rt[r] = blk.type;
+                                rb[r] = blk.bytes;
+                                stride = capacity_add(stride, blk.bytes);
+                            }
+                        }
+                        std::size_t cid = kMissing;
+                        for (std::size_t c = 0; c < rclasses.size(); ++c) {
+                            if (rclasses[c].role_types == rt && rclasses[c].role_bytes == rb) {
+                                cid = c;
+                                break;
+                            }
+                        }
+                        if (cid == kMissing) {
+                            cid = rclasses.size();
+                            ResClassCap rc{};
+                            rc.role_types = rt;
+                            rc.role_bytes = rb;
+                            rc.stride = stride;
+                            std::size_t max_slots = SIZE_MAX;
+                            for (std::size_t r = 0; r < 3; ++r) {
+                                if (rb[r] > 0) {
+                                    const std::size_t mwg = static_cast<std::size_t>(effective_max_chunk / rb[r]);
+                                    max_slots = std::min(max_slots, mwg > 1 ? (mwg - 1) : 0);
+                                }
+                            }
+                            rc.max_alloc_bytes = (max_slots != SIZE_MAX)
+                                ? capacity_mul(max_slots, stride)
+                                : 0ULL;
+                            rclasses.push_back(rc);
+                        }
+                        layer_rclass[il] = cid;
+                        rclasses[cid].rem_bytes = capacity_add(rclasses[cid].rem_bytes, res_layer_bytes[il]);
+                        ++rclasses[cid].rem_layers;
+                    }
+
+                    // P1-1: Estimate usable Host HS RAM so elevating paged_floor from 25% to 60%
+                    // only activates on discrete GPUs with sufficient Host RAM (never pushing a
+                    // borderline Upload-Bound host into Disk-Bound NVMe thrashing, and never adding
+                    // unnecessary callbacks/SSD reads on Type B UMA, Adreno ub=8, or --hs-budget 0).
+                    std::uint64_t host_usable_for_hs = 0;
+                    const bool is_discrete_d = (ds.device_info.topology == DeviceTopologyClass::discrete_gpu);
+                    if (is_discrete_d && !has_adreno_vulkan_) {
+                        if (config_.host_hs_budget_explicit) {
+                            host_usable_for_hs = config_.host_hs_budget_bytes;
+                        } else if (config_.host_hs_budget_bytes > 0) {
+                            host_usable_for_hs = config_.host_hs_budget_bytes;
+                        } else {
+                            const auto ma_opt = query_host_mem_available_opt();
+                            if (ma_opt.has_value() && *ma_opt > 0ULL) {
+                                host_usable_for_hs = compute_auto_host_hs_budget_bytes(
+                                    *ma_opt, all_owned_res_bytes, 128ULL << 20, guard.guard_active);
+                            }
+                        }
+                    }
+
                     std::uint64_t res_used = 0;
                     std::uint64_t rem_paged_expert_bytes = all_owned_res_bytes;
                     std::size_t rem_paged_count = ds.owned_layers.size();
@@ -1123,22 +1562,59 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                         const std::uint64_t after_paged_bytes =
                             rem_paged_expert_bytes > lb ? (rem_paged_expert_bytes - lb) : 0;
                         const std::size_t after_paged_cnt = rem_paged_count - 1;
+                        const std::size_t il_rc = layer_rclass[il];
                         if (after_paged_cnt == 0) {
                             chosen_res[il] = true;
                             ds.resident_layers.push_back(il);
                             res_used = after_res;
                             rem_paged_expert_bytes = 0;
                             rem_paged_count = 0;
+                            if (il_rc < rclasses.size()) {
+                                rclasses[il_rc].rem_bytes = rclasses[il_rc].rem_bytes > lb
+                                    ? (rclasses[il_rc].rem_bytes - lb) : 0ULL;
+                                if (rclasses[il_rc].rem_layers > 0) --rclasses[il_rc].rem_layers;
+                            }
                             break;
                         }
-                        const std::uint64_t quarter_floor = (after_paged_bytes + 3ULL) / 4ULL;
-                        const std::uint64_t required_paged_budget = std::max(min_paged_floor, quarter_floor);
+                        // Exact max chunk-allocatable bytes for all remaining paged bank classes.
+                        std::uint64_t max_allocatable_paged = 0;
+                        for (std::size_t c = 0; c < rclasses.size(); ++c) {
+                            std::uint64_t cb = rclasses[c].rem_bytes;
+                            std::size_t cl = rclasses[c].rem_layers;
+                            if (c == il_rc) {
+                                cb = cb > lb ? (cb - lb) : 0ULL;
+                                cl = cl > 0 ? (cl - 1) : 0;
+                            }
+                            if (cl > 0) {
+                                max_allocatable_paged = capacity_add(
+                                    max_allocatable_paged, std::min(cb, rclasses[c].max_alloc_bytes));
+                            }
+                        }
+                        // Use 60% paged floor on discrete GPUs with sufficient Host HS RAM (covers
+                        // ~54% 512-tok active working set without capacity thrashing); retain 25%
+                        // floor on UMA, Adreno, tight Host RAM, or disabled Host HS.
+                        const bool use_high_paged_floor =
+                            is_discrete_d && !has_adreno_vulkan_ &&
+                            host_usable_for_hs > 0ULL &&
+                            rem_paged_expert_bytes <= host_usable_for_hs;
+                        const std::uint64_t raw_floor = use_high_paged_floor
+                            ? ((after_paged_bytes * 3ULL + 4ULL) / 5ULL)
+                            : ((after_paged_bytes + 3ULL) / 4ULL);
+                        std::uint64_t required_paged_budget = std::max(min_paged_floor, raw_floor);
+                        if (max_allocatable_paged > 0ULL && required_paged_budget > max_allocatable_paged) {
+                            required_paged_budget = max_allocatable_paged;
+                        }
                         if (after_rem_budget >= required_paged_budget) {
                             chosen_res[il] = true;
                             ds.resident_layers.push_back(il);
                             res_used = after_res;
                             rem_paged_expert_bytes = after_paged_bytes;
                             rem_paged_count = after_paged_cnt;
+                            if (il_rc < rclasses.size()) {
+                                rclasses[il_rc].rem_bytes = rclasses[il_rc].rem_bytes > lb
+                                    ? (rclasses[il_rc].rem_bytes - lb) : 0ULL;
+                                if (rclasses[il_rc].rem_layers > 0) --rclasses[il_rc].rem_layers;
+                            }
                         }
                     }
                     std::sort(ds.resident_layers.begin(), ds.resident_layers.end());
@@ -1202,10 +1678,11 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                                   res_align);
 
                         if (gpu_native_res) {
-                            const LiveVramReading live = query_effective_live_vram(dev);
+                            const LiveVramReading live = query_effective_live_vram(
+                                dev, /*allow_approx_sysfs_fallback=*/(d == 0 && n_devices == 1));
                             if (live.total_bytes > 0 &&
                                 (buf_b > live.effective_free_bytes ||
-                                 live.effective_free_bytes - buf_b < guard.min_free_vram_guard_bytes)) {
+                                 live.effective_free_bytes - buf_b < dev_min_free_guard)) {
                                 throw Error(Failure::insufficient_budget,
                                             "refusing GPU " + std::to_string(ds.device_index) +
                                             " resident layer " + std::to_string(il) +
@@ -1517,6 +1994,12 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                         target_slots = raw_total > 1 ? (raw_total - 1) : 0;
                         target_slots = std::min(target_slots, owned_experts_in_class[c]);
                     }
+                    // P2-4: Floor minority heterogeneous bank classes (e.g. 1-layer Q6_K alongside 47-layer
+                    // Q4_K) to max_top_k so the budget trim loop (which trims larger classes first) and
+                    // rebalance_bank_class_slots_for_ubatch() can rescue them before failing closed.
+                    if (target_slots < cp.max_top_k && owned_experts_in_class[c] >= cp.max_top_k) {
+                        target_slots = cp.max_top_k;
+                    }
                     if (target_slots < cp.max_top_k) {
                         throw Error(Failure::insufficient_budget,
                                     "GPU " + std::to_string(ds.device_index) +
@@ -1583,6 +2066,71 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                     planned_dev_total = (planned_dev_total - prev_c) + next_c;
                 }
 
+                // A-P0-1: Same-budget bank-class slot rebalancing to cross whole-layer expert thresholds
+                // or raise the minimum safe_ubatch across heterogeneous bank classes (e.g. GLM-4.5-Air
+                // 125/144 -> 128/141 lifts safe_ubatch from 15 to unrestricted within the same budget).
+                // Diagnostic override: PPR_HETERO_SLOT_REBALANCE=0|off disables rebalancing for A/B tests.
+                if (!env_flag_disabled("PPR_HETERO_SLOT_REBALANCE") && n_classes >= 2) {
+                    std::vector<BankClassSlotConstraint> reb_in(n_classes);
+                    for (std::size_t c = 0; c < n_classes; ++c) {
+                        if (owned_in_class[c] == 0) continue;
+                        const auto & cp = ds.pool_plan.classes[c];
+                        std::size_t max_s = owned_experts_in_class[c];
+                        for (std::size_t r = 0; r < 3; ++r) {
+                            const std::uint64_t role_b = cp.key.role_bytes[r];
+                            if (role_b == 0) continue;
+                            const std::size_t max_with_guard = static_cast<std::size_t>(effective_max_chunk / role_b);
+                            if (max_with_guard > 1) {
+                                max_s = std::min(max_s, max_with_guard - 1);
+                            }
+                        }
+                        reb_in[c].active = true;
+                        reb_in[c].current_slots = class_usable_slots[c];
+                        reb_in[c].min_slots = cp.max_top_k;
+                        reb_in[c].max_slots = std::max(class_usable_slots[c], max_s);
+                        reb_in[c].layer_experts = max_layer_experts_in_class[c];
+                        reb_in[c].top_k = cp.max_top_k;
+                        reb_in[c].weight = capacity_mul(owned_in_class[c], cp.stride);
+                    }
+                    const std::size_t ext_ub_cap = (adreno_max_ubatch_limit_ > 0)
+                        ? adreno_max_ubatch_limit_
+                        : std::numeric_limits<std::size_t>::max();
+                    const auto reb = rebalance_bank_class_slots_for_ubatch(
+                        reb_in, paged_scalar_bytes, paged_hard_budget, ext_ub_cap, measure_class);
+                    if (reb.rebalanced) {
+                        std::string old_str, new_str;
+                        for (std::size_t c = 0; c < n_classes; ++c) {
+                            if (owned_in_class[c] == 0) continue;
+                            if (!old_str.empty()) { old_str += "/"; new_str += "/"; }
+                            old_str += std::to_string(class_usable_slots[c]);
+                            new_str += std::to_string(reb.slots[c]);
+                            class_usable_slots[c] = reb.slots[c];
+                        }
+                        std::fprintf(stderr,
+                            "[ppr-hetero] gpu[%d]: rebalanced bank class slots for ubatch "
+                            "(slots %s -> %s, min_ub %zu -> %s, planned %.2f -> %.2f MiB, budget %.2f MiB)\n",
+                            ds.device_index,
+                            old_str.c_str(),
+                            new_str.c_str(),
+                            reb.old_min_ubatch,
+                            (reb.new_min_ubatch == std::numeric_limits<std::size_t>::max())
+                                ? "unrestricted"
+                                : std::to_string(reb.new_min_ubatch).c_str(),
+                            static_cast<double>(reb.old_total_bytes) / (1024.0 * 1024.0),
+                            static_cast<double>(reb.new_total_bytes) / (1024.0 * 1024.0),
+                            static_cast<double>(paged_hard_budget) / (1024.0 * 1024.0));
+                    }
+                    // Synchronize class_role_tensors/class_role_buf_bytes with final chosen slot counts
+                    // after candidate exploration inside rebalance_bank_class_slots_for_ubatch().
+                    planned_dev_total = paged_scalar_bytes;
+                    for (std::size_t c = 0; c < n_classes; ++c) {
+                        if (owned_in_class[c] == 0) continue;
+                        bool fits_chunk = true;
+                        class_total_bytes[c] = measure_class(c, class_usable_slots[c], fits_chunk);
+                        planned_dev_total = capacity_add(planned_dev_total, class_total_bytes[c]);
+                    }
+                }
+
                 // Real-shape fail-closed check after bank class sizing (catches backend max-tensor-size
                 // / storage-buffer-range limits at actual `usable_slots + 1`, `top_k`, and `n_seq_max`).
                 if (ggml_backend_dev_t dev_chk = ggml_backend_get_device(ds.gpu_backend)) {
@@ -1628,6 +2176,11 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                         usable_slots, std::max<std::size_t>(cp.max_top_k * 2, usable_slots / 8));
                     cs.protected_cap = usable_slots > probation_reserve ? (usable_slots - probation_reserve) : 0;
                     cs.protected_count = 0;
+                    cs.invalidate_weakest_prot();
+                    cs.free_scan_cursor = 0;
+                    cs.prob_slots.clear();
+                    cs.prob_slots.reserve(usable_slots);
+                    cs.slot_prob_pos.assign(usable_slots, -1);
                     cs.role_bytes = cp.key.role_bytes;
                     cs.stride = cp.stride;
                     cs.entries.resize(usable_slots);
@@ -1641,10 +2194,11 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                         ggml_tensor * t = class_role_tensors[c][r];
                         const std::size_t buf_bytes = class_role_buf_bytes[c][r];
 
-                        const LiveVramReading live = query_effective_live_vram(dev);
+                        const LiveVramReading live = query_effective_live_vram(
+                            dev, /*allow_approx_sysfs_fallback=*/(d == 0 && n_devices == 1));
                         if (live.total_bytes > 0 &&
                             (buf_bytes > live.effective_free_bytes ||
-                             live.effective_free_bytes - buf_bytes < guard.min_free_vram_guard_bytes)) {
+                             live.effective_free_bytes - buf_bytes < dev_min_free_guard)) {
                             throw Error(Failure::insufficient_budget,
                                         "refusing GPU " + std::to_string(ds.device_index) +
                                         " bank chunk (" + std::to_string(buf_bytes) +
@@ -2301,10 +2855,15 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
         }
 
         for (std::size_t d = 0; d < n_devices; ++d) {
-            const auto & ds = devices_[d];
+            auto & ds = devices_[d];
+            if (ds.gpu_backend) {
+                ds.ready_effective_free_bytes = query_effective_live_vram(
+                    ggml_backend_get_device(ds.gpu_backend),
+                    /*allow_approx_sysfs_fallback=*/(d == 0 && n_devices == 1)).effective_free_bytes;
+            }
             std::fprintf(stderr,
                          "[ppr-hetero] init gpu[%zu] %s (%s, topo=%s, layers=%zu/%zu [res=%zu paged=%zu]): "
-                         "api_free=%.1f MiB sysfs_free=%.1f MiB kv=%.1f MiB comp=%.1f MiB drv=%.1f MiB "
+                         "api_free=%.1f MiB sysfs_free=%.1f MiB kv=%.1f MiB comp=%.1f MiB drv=%.1f MiB extra=%.1f MiB "
                          "vram=%.1f MiB (res=%.1f + paged=%.1f, %zu slots, %.1f%% residency, %zu chunks, policy=%s, cold_cpu=%d)\n",
                          d, ds.device_info.backend_name.c_str(), ds.device_info.device_name.c_str(),
                          device_topology_name(ds.device_info.topology),
@@ -2316,6 +2875,7 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                          static_cast<double>(ds.dev_stats.kv_and_ssm_bytes) / (1024.0 * 1024.0),
                          static_cast<double>(ds.dev_stats.compute_workspace_bytes) / (1024.0 * 1024.0),
                          static_cast<double>(ds.dev_stats.driver_misc_reserve_bytes) / (1024.0 * 1024.0),
+                         static_cast<double>(ds.dev_stats.extra_vram_reserve_bytes) / (1024.0 * 1024.0),
                          static_cast<double>(ds.dev_stats.vram_allocated_bytes) / (1024.0 * 1024.0),
                          static_cast<double>(ds.dev_stats.resident_vram_bytes) / (1024.0 * 1024.0),
                          static_cast<double>(ds.dev_stats.paged_vram_bytes) / (1024.0 * 1024.0),
@@ -2544,8 +3104,69 @@ void HeteroExperts::set_batch_tokens(const HeteroBatchTokenInfo * tokens, std::s
     batch_first_token_ = tokens[0].token_id;
 }
 
+void HeteroExperts::audit_post_warmup_vram_once(const char * trigger) noexcept {
+    if (!finalized_ || post_warmup_vram_audited_) {
+        return;
+    }
+    post_warmup_vram_audited_ = true;
+    const char * tag = (trigger && trigger[0] != '\0') ? trigger : "post_warmup";
+    for (std::size_t d = 0; d < devices_.size(); ++d) {
+        const auto & ds = devices_[d];
+        if (!ds.gpu_backend || ds.ready_effective_free_bytes == 0) {
+            continue;
+        }
+        const LiveVramReading now = query_effective_live_vram(
+            ggml_backend_get_device(ds.gpu_backend),
+            /*allow_approx_sysfs_fallback=*/(d == 0 && devices_.size() == 1));
+        if (now.total_bytes == 0) {
+            continue;
+        }
+        const std::uint64_t planned_res = capacity_add(
+            capacity_add(ds.dev_stats.compute_workspace_bytes, ds.dev_stats.driver_misc_reserve_bytes),
+            ds.dev_stats.extra_vram_reserve_bytes);
+        const std::uint64_t dev_hard_floor = (d == 0)
+            ? resolved_guard_.min_free_vram_guard_bytes
+            : kHeadlessMinFreeVramGuardBytes;
+        const PostWarmupVramAuditResult aud = evaluate_post_warmup_vram_audit(
+            ds.ready_effective_free_bytes,
+            now.effective_free_bytes,
+            planned_res,
+            ds.vram_budget.safety_headroom_bytes,
+            dev_hard_floor);
+        const std::uint64_t ready_used =
+            (now.total_bytes > ds.ready_effective_free_bytes)
+                ? (now.total_bytes - ds.ready_effective_free_bytes)
+                : 0ULL;
+        const std::uint64_t now_used =
+            (now.total_bytes > now.effective_free_bytes)
+                ? (now.total_bytes - now.effective_free_bytes)
+                : 0ULL;
+        std::fprintf(stderr,
+                     "[ppr-vram-audit] gpu[%zu] trigger=%s ready_used=%.1f MiB now_used=%.1f MiB "
+                     "post_ready_growth=%.1f MiB planned_res=%.1f MiB (comp=%.1f drv=%.1f extra=%.1f) "
+                     "guard=%.1f MiB now_free=%.1f MiB status=%s advice_next_extra=%.1f MiB\n",
+                     d, tag,
+                     static_cast<double>(ready_used) / (1024.0 * 1024.0),
+                     static_cast<double>(now_used) / (1024.0 * 1024.0),
+                     static_cast<double>(aud.post_ready_growth_bytes) / (1024.0 * 1024.0),
+                     static_cast<double>(aud.planned_runtime_reserve_bytes) / (1024.0 * 1024.0),
+                     static_cast<double>(ds.dev_stats.compute_workspace_bytes) / (1024.0 * 1024.0),
+                     static_cast<double>(ds.dev_stats.driver_misc_reserve_bytes) / (1024.0 * 1024.0),
+                     static_cast<double>(ds.dev_stats.extra_vram_reserve_bytes) / (1024.0 * 1024.0),
+                     static_cast<double>(aud.safety_headroom_bytes) / (1024.0 * 1024.0),
+                     static_cast<double>(aud.now_free_bytes) / (1024.0 * 1024.0),
+                     aud.status,
+                     static_cast<double>(aud.advice_next_extra_reserve_bytes) / (1024.0 * 1024.0));
+    }
+}
+
 void HeteroExperts::set_batch_phase(HeteroBatchPhase phase) noexcept {
     batch_phase_ = phase;
+    if (!post_warmup_vram_audited_ && finalized_ && phase == HeteroBatchPhase::decode) {
+        if (++post_warmup_decode_steps_ >= 2U) {
+            audit_post_warmup_vram_once("decode_step2");
+        }
+    }
     if (stage_trace_enabled_) {
         phase_start_ns_ = steady_now_ns();
         cb_seen_in_step_ = false;
@@ -2938,15 +3559,11 @@ bool HeteroExperts::async_h2d_dual_branch_enabled() const noexcept {
         }
         if (async_h2d_mode_ == AsyncOverlapMode::auto_select &&
             async_overlap_level_ == AsyncOverlapLevel::level_1_h2d_only) {
-            for (const auto & dev : devices_) {
-                if (ggml_ext::TransferBridge::backend_async_h2d_uses_dynamic_threshold(dev.gpu_backend)) {
-                    // On dGPU Vulkan level_1 (Host-RAM Upload-Bound with small experts), adding
-                    // miss_slot_map dual-branch nodes doubles ggml_backend_sched splits (+48 Vulkan
-                    // command-buffer submits/token). Keep single-branch graph while retaining
-                    // per-layer dynamic transfer_queue routing for heavy (>= min_bytes) misses.
-                    return false;
-                }
-            }
+            // v0.6.12: Empirically verified on both Vulkan and ROCm HIP (level_1_h2d_only = Host-RAM
+            // Upload-Bound with ~0.07 ms PCIe expert transfers): adding miss_slot_map dual-branch
+            // adds an extra copy_callback sync + second MUL_MAT_ID/ADD per paged layer (-0.6%..-9.3%).
+            // Reserve auto dual-branch for Disk-Bound level_2b_full_pipeline (or explicit PPR_ASYNC_H2D=on).
+            return false;
         }
         return async_h2d_active();
     }

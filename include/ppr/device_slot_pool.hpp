@@ -20,7 +20,7 @@ struct DeviceVramBudgetOptions {
     std::uint64_t resident_non_expert_bytes = 0;
     std::uint64_t kv_and_ssm_bytes = 0;
     std::uint64_t compute_workspace_bytes = 0;
-    // 0 = auto-resolved from desktop_guard (2 GiB when desktop guard active, 256 MiB headless CLI).
+    // 0 = auto-resolved from desktop_guard (1536 MiB when desktop guard active, 256 MiB headless CLI).
     std::uint64_t safety_headroom_bytes = 0;
     std::uint64_t cs_budget_cap_bytes = 0; // 0 = no extra cap beyond available VRAM & model size
     DesktopVramGuardMode desktop_guard = DesktopVramGuardMode::auto_detect;
@@ -45,7 +45,7 @@ struct DeviceVramBudgetPlan {
 };
 
 // Explicit fail-closed VRAM budget planner. Reserves desktop/compositor safety
-// headroom (default 2 GiB) plus resident non-expert, KV/SSM, and compute buffers
+// headroom (default 1536 MiB) plus resident non-expert, KV/SSM, and compute buffers
 // before exposing discretionary VRAM CS budget. Never allows silent GTT spill.
 DeviceVramBudgetPlan plan_device_vram_budget(const DeviceInfo & device,
                                              const ExpertSource & source,

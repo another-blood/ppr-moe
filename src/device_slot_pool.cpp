@@ -105,7 +105,10 @@ DeviceVramBudgetPlan plan_device_vram_budget(const DeviceInfo & device,
         : probe_desktop_environment();
     plan.desktop_guard = resolve_desktop_vram_guard(
         options.desktop_guard, probe, options.safety_headroom_bytes);
-    plan.safety_headroom_bytes = plan.desktop_guard.safety_headroom_bytes;
+    plan.safety_headroom_bytes = device.discrete_gpu
+        ? compute_effective_desktop_headroom(plan.desktop_guard, device.total_vram_bytes)
+        : plan.desktop_guard.safety_headroom_bytes;
+    plan.desktop_guard.safety_headroom_bytes = plan.safety_headroom_bytes;
     plan.max_chunk_bytes = device.max_chunk_bytes ? device.max_chunk_bytes : kDefaultMaxDeviceChunkBytes;
 
     if (!device.discrete_gpu && device.topology != DeviceTopologyClass::strong_uma_gpu) {

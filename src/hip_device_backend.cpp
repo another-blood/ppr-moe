@@ -91,16 +91,17 @@ public:
         std::uint64_t effective_free_b = static_cast<std::uint64_t>(free_b);
         if (prop.integrated != 0) {
             // Strong AMD UMA (e.g. Strix Halo / gfx1151): hipMemGetInfo() can report a small BIOS
-            // carveout or exceed OS-available RAM. Clamp free memory by live OS available RAM so
-            // unified allocations never starve the OS or desktop compositor.
+            // carveout (512 MiB - 2 GiB) while ROCm allocates from the unified GTT pool, OR exceed
+            // live OS available RAM. When carveout < host_avail, use unified host_avail; otherwise
+            // clamp by host_avail so unified allocations never starve the OS or desktop compositor.
             const HostMemory host_mem = inspect_host_memory();
             const std::uint64_t host_avail = host_mem.effective().value_or(0);
             if (host_avail > 0) {
-                effective_free_b = std::min<std::uint64_t>(effective_free_b, host_avail);
-                if (effective_total_b < host_avail && effective_total_b > 0) {
-                    // Keep hipMemGetInfo total when reporting dedicated carveout, unless GTT/UMA
-                    // exposes full pool; classify_device_topology checks >= 4 GiB.
-                    effective_total_b = std::max<std::uint64_t>(effective_total_b, host_avail);
+                if (effective_total_b < host_avail) {
+                    effective_total_b = host_avail;
+                    effective_free_b = host_avail;
+                } else {
+                    effective_free_b = std::min<std::uint64_t>(effective_free_b, host_avail);
                 }
             }
         }
@@ -173,11 +174,16 @@ public:
                 eff = std::min(eff, sysfs.free_vram_bytes);
             }
         } else {
-            // On AMD UMA (e.g. Strix Halo gfx1151), DRM mem_info_vram_* only reports the small BIOS
-            // carveout while HIP allocates from unified GTT; clamp by live OS available RAM instead.
+            // On AMD UMA (e.g. Strix Halo gfx1151), hipMemGetInfo() may report only a small BIOS
+            // carveout while HIP allocates from unified GTT. When total_b < host_avail, reflect
+            // unified host_avail; otherwise clamp by live OS available RAM.
             const std::uint64_t host_avail = inspect_host_memory().effective().value_or(0);
             if (host_avail > 0) {
-                eff = std::min(eff, host_avail);
+                if (static_cast<std::uint64_t>(total_b) < host_avail) {
+                    eff = host_avail;
+                } else {
+                    eff = std::min(eff, host_avail);
+                }
             }
         }
         return eff;

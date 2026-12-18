@@ -223,14 +223,7 @@ inline std::size_t max_expert_stride_in(const ExpertSource & source) {
     return maximum;
 }
 
-struct LiveVramReading {
-    std::uint64_t total_bytes = 0;
-    std::uint64_t api_free_bytes = 0;
-    std::uint64_t sysfs_free_bytes = 0;
-    std::uint64_t effective_free_bytes = 0;
-    bool sysfs_available = false;
-    std::string sysfs_card;
-};
+using LiveVramReading = LiveDeviceVramReading;
 
 inline bool is_weak_igpu_description(std::string_view desc) noexcept {
     std::string lower(desc.size(), '\0');
@@ -272,35 +265,9 @@ inline bool is_metal_uma_device(ggml_backend_dev_t dev) noexcept {
 #endif
 }
 
-inline LiveVramReading query_effective_live_vram(ggml_backend_dev_t dev) noexcept {
-    LiveVramReading r;
-    std::size_t free_b = 0;
-    std::size_t total_b = 0;
-    ggml_backend_dev_memory(dev, &free_b, &total_b);
-    r.total_bytes = static_cast<std::uint64_t>(total_b);
-    r.api_free_bytes = static_cast<std::uint64_t>(free_b);
-    r.effective_free_bytes = r.api_free_bytes;
-    const bool is_uma_dev = (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU) ||
-                            is_metal_uma_device(dev);
-    const bool is_discrete = !is_uma_dev && (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU);
-    if (is_discrete && r.total_bytes > 0) {
-        const SysfsVramInfo sysfs = query_linux_drm_vram_info("", r.total_bytes);
-        if (sysfs.available) {
-            r.sysfs_available = true;
-            r.sysfs_free_bytes = sysfs.free_vram_bytes;
-            r.sysfs_card = sysfs.card_name;
-            r.effective_free_bytes = std::min(r.api_free_bytes, r.sysfs_free_bytes);
-        }
-    } else if (is_uma_dev && r.total_bytes > 0) {
-        // On strong UMA GPUs (AMD/Intel iGPU, Adreno, Apple Silicon Metal), clamp free pool by
-        // live OS available RAM (including an explicit 0-byte cgroup ceiling) so unified allocations
-        // never starve the OS or compositor.
-        const auto mem_avail_opt = query_host_mem_available_opt();
-        if (mem_avail_opt.has_value()) {
-            r.effective_free_bytes = std::min(r.api_free_bytes, *mem_avail_opt);
-        }
-    }
-    return r;
+inline LiveVramReading query_effective_live_vram(ggml_backend_dev_t dev,
+                                                 bool allow_approx_sysfs_fallback = true) noexcept {
+    return query_effective_device_vram(dev, allow_approx_sysfs_fallback);
 }
 
 // Probes whether `dev` + `buft` natively supports MUL_MAT_ID(_EXT) for `(il, role)` at exact

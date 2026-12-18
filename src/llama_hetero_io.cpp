@@ -1478,6 +1478,7 @@ void HeteroExperts::execute_coalesced_group(std::size_t worker_idx, const Coales
         read_role_from_source(wave_layer_, it.expert, it.role_idx,
                               role_ptrs[it.role_idx], hs_dst, it.bytes, worker_idx,
                               wave_use_direct_, wave_phase_);
+        wave_role_ready_mask_[it.item_idx].fetch_or(1U << it.role_idx, std::memory_order_release);
         if (wave_roles_left_[it.item_idx].fetch_sub(1, std::memory_order_acq_rel) == 1) {
             wave_from_hs_[it.item_idx].store(0, std::memory_order_relaxed);
             wave_ready_[it.item_idx].store(1, std::memory_order_release);
@@ -1560,6 +1561,7 @@ void HeteroExperts::execute_coalesced_group(std::size_t worker_idx, const Coales
             read_role_from_source(wave_layer_, it.expert, it.role_idx,
                                   role_ptrs[it.role_idx], hs_dst, it.bytes, worker_idx,
                                   wave_use_direct_, wave_phase_);
+            wave_role_ready_mask_[it.item_idx].fetch_or(1U << it.role_idx, std::memory_order_release);
             if (wave_roles_left_[it.item_idx].fetch_sub(1, std::memory_order_acq_rel) == 1) {
                 wave_from_hs_[it.item_idx].store(0, std::memory_order_relaxed);
                 wave_ready_[it.item_idx].store(1, std::memory_order_release);

@@ -295,6 +295,93 @@ const char * kv_b3_summary_dtype_name(KvB3SummaryDtype dtype) noexcept {
     return "f16";
 }
 
+const char * kv_b3_warm_dtype_name(KvB3WarmDtype dtype) noexcept {
+    switch (dtype) {
+        case KvB3WarmDtype::auto_select: return "auto";
+        case KvB3WarmDtype::f16:         return "f16";
+        case KvB3WarmDtype::q8_0:        return "q8_0";
+        case KvB3WarmDtype::quant_ext:   return "quant_ext";
+    }
+    return "f16";
+}
+
+KvB3WarmDtype parse_kv_b3_warm_dtype(const char * value, bool * valid_out) noexcept {
+    if (valid_out) {
+        *valid_out = true;
+    }
+    if (!value || value[0] == '\0') {
+        return KvB3WarmDtype::auto_select;
+    }
+    std::string s;
+    for (const unsigned char * p = reinterpret_cast<const unsigned char *>(value); *p != '\0'; ++p) {
+        if (!std::isspace(*p)) {
+            s.push_back(static_cast<char>(std::tolower(*p)));
+        }
+    }
+    if (s.empty() || s == "auto") {
+        return KvB3WarmDtype::auto_select;
+    }
+    if (s == "f16" || s == "fp16") {
+        return KvB3WarmDtype::f16;
+    }
+    if (s == "q8_0" || s == "q8") {
+        return KvB3WarmDtype::q8_0;
+    }
+    if (s == "quant_ext" || s == "quant") {
+        return KvB3WarmDtype::quant_ext;
+    }
+    if (valid_out) {
+        *valid_out = false;
+    }
+    return KvB3WarmDtype::auto_select;
+}
+
+const char * kv_streaming_granularity_name(KvStreamingGranularity g) noexcept {
+    switch (g) {
+        case KvStreamingGranularity::low:    return "low";
+        case KvStreamingGranularity::medium: return "medium";
+        case KvStreamingGranularity::high:   return "high";
+    }
+    return "low";
+}
+
+std::uint32_t kv_streaming_granularity_tokens(KvStreamingGranularity g) noexcept {
+    switch (g) {
+        case KvStreamingGranularity::low:    return 4u;
+        case KvStreamingGranularity::medium: return 16u;
+        case KvStreamingGranularity::high:   return 32u;
+    }
+    return 4u;
+}
+
+KvStreamingGranularity parse_kv_streaming_granularity(const char * value, bool * valid_out) noexcept {
+    if (valid_out) {
+        *valid_out = true;
+    }
+    if (!value || value[0] == '\0') {
+        return KvStreamingGranularity::low;
+    }
+    std::string low;
+    for (const unsigned char * p = reinterpret_cast<const unsigned char *>(value); *p != '\0'; ++p) {
+        if (!std::isspace(*p)) {
+            low.push_back(static_cast<char>(std::tolower(*p)));
+        }
+    }
+    if (low == "low" || low == "fine" || low == "default" || low == "4") {
+        return KvStreamingGranularity::low;
+    }
+    if (low == "medium" || low == "med" || low == "balanced" || low == "16") {
+        return KvStreamingGranularity::medium;
+    }
+    if (low == "high" || low == "coarse" || low == "32") {
+        return KvStreamingGranularity::high;
+    }
+    if (valid_out) {
+        *valid_out = false;
+    }
+    return KvStreamingGranularity::low;
+}
+
 const char * async_overlap_mode_name(AsyncOverlapMode mode) noexcept {
     switch (mode) {
         case AsyncOverlapMode::auto_select: return "auto";
@@ -415,7 +502,13 @@ bool cli_option_takes_separate_value(std::string_view opt) noexcept {
            opt == "-s" || opt == "--seed" ||
            opt == "--temp" || opt == "--top-k" || opt == "--top-p" ||
            opt == "--override-tensor" || opt == "-ot" ||
-           opt == "--override-kv" || opt == "-kv";
+           opt == "--override-kv" || opt == "-kv" ||
+           opt == "--desktop-vram-max-pct" ||
+           opt == "--aos-cache" || opt == "--aos-verify" ||
+           opt == "--kv-spill-direct-io" || opt == "--kv-b3-warm-dtype" ||
+           opt == "--kv-streaming" || opt == "--kv-streaming-granularity" ||
+           opt == "--kv-streaming-cs-tokens" || opt == "--kv-streaming-cs-ratio" ||
+           opt == "--stream-kv-profile";
 }
 
 } // namespace
@@ -1058,6 +1151,89 @@ KvB3SummaryDtype parse_config_kv_b3_summary_dtype(std::string_view key, std::str
                 "' (expected f16 or q8_0)");
 }
 
+KvB3WarmDtype parse_config_kv_b3_warm_dtype(std::string_view key, std::string_view value) {
+    const std::string_view v = trim_ascii(value);
+    reject_config_placeholder(key, v);
+    bool valid = false;
+    const std::string copy(v);
+    const KvB3WarmDtype out = parse_kv_b3_warm_dtype(copy.c_str(), &valid);
+    if (!valid) {
+        throw Error(Failure::invalid_group,
+                    "invalid " + std::string(key) + "='" + std::string(value) +
+                    "' (expected auto, f16, q8_0, or quant_ext)");
+    }
+    return out;
+}
+
+KvStreamingGranularity parse_config_kv_streaming_granularity(std::string_view key, std::string_view value) {
+    const std::string_view v = trim_ascii(value);
+    reject_config_placeholder(key, v);
+    bool valid = false;
+    const std::string copy(v);
+    const KvStreamingGranularity out = parse_kv_streaming_granularity(copy.c_str(), &valid);
+    if (!valid) {
+        throw Error(Failure::invalid_group,
+                    "invalid " + std::string(key) + "='" + std::string(value) +
+                    "' (expected low|medium|high|4|16|32)");
+    }
+    return out;
+}
+
+namespace {
+
+double parse_config_desktop_vram_max_pct(std::string_view key, std::string_view value) {
+    const std::string_view v = trim_ascii(value);
+    reject_config_placeholder(key, v);
+    if (v == "0" || equals_ci(v, "off") || equals_ci(v, "auto")) {
+        return 0.0;
+    }
+    return parse_config_double(key, v, 50.0, 99.5);
+}
+
+bool parse_config_flex_bool(std::string_view key, std::string_view value, bool allow_auto_true = false) {
+    const std::string_view v = trim_ascii(value);
+    reject_config_placeholder(key, v);
+    if (v == "1" || equals_ci(v, "on") || equals_ci(v, "true") || equals_ci(v, "yes") ||
+        (allow_auto_true && equals_ci(v, "auto"))) {
+        return true;
+    }
+    if (v == "0" || equals_ci(v, "off") || equals_ci(v, "false") || equals_ci(v, "no")) {
+        return false;
+    }
+    throw Error(Failure::invalid_group,
+                "invalid " + std::string(key) + "='" + std::string(value) +
+                (allow_auto_true ? "' (expected 0|1|on|off|true|false|auto)"
+                                 : "' (expected 0|1|on|off|true|false)"));
+}
+
+std::string parse_config_aos_cache(std::string_view key, std::string_view value) {
+    const std::string_view v = trim_ascii(value);
+    reject_config_placeholder(key, v);
+    if (equals_ci(v, "auto")) {
+        return "auto";
+    }
+    if (equals_ci(v, "off") || v == "0" || equals_ci(v, "none") || equals_ci(v, "false")) {
+        return "off";
+    }
+    return std::string(v);
+}
+
+std::string parse_config_aos_verify(std::string_view key, std::string_view value) {
+    const std::string_view v = trim_ascii(value);
+    reject_config_placeholder(key, v);
+    if (equals_ci(v, "auto") || v == "0" || equals_ci(v, "off") || equals_ci(v, "false")) {
+        return "auto";
+    }
+    if (equals_ci(v, "full") || equals_ci(v, "strict") || v == "1" || equals_ci(v, "true")) {
+        return "full";
+    }
+    throw Error(Failure::invalid_group,
+                "invalid " + std::string(key) + "='" + std::string(value) +
+                "' (expected auto or full)");
+}
+
+} // namespace
+
 AsyncOverlapMode parse_config_async_overlap_mode(std::string_view key, std::string_view value) {
     const std::string_view v = trim_ascii(value);
     reject_config_placeholder(key, v);
@@ -1375,6 +1551,12 @@ bool RuntimeOptions::parse_option(std::string_view key, std::string_view value) 
     } else if (key == "--desktop-vram-guard") {
         reject_config_placeholder(key, value);
         desktop_vram_guard = parse_desktop_vram_guard_mode(value);
+    } else if (key == "--desktop-vram-max-pct") {
+        desktop_vram_max_pct = parse_config_desktop_vram_max_pct(key, value);
+    } else if (key == "--aos-cache") {
+        aos_cache = parse_config_aos_cache(key, value);
+    } else if (key == "--aos-verify") {
+        aos_verify = parse_config_aos_verify(key, value);
     } else if (key == "--hetero-io-threads") {
         hetero_io_threads = static_cast<std::size_t>(parse_config_u64(key, value, 0, 16));
     } else if (key == "--hetero-vram-policy") {
@@ -1454,16 +1636,9 @@ bool RuntimeOptions::parse_option(std::string_view key, std::string_view value) 
     } else if (key == "--kv-disk-min-tokens") {
         kv_disk_min_tokens = static_cast<std::size_t>(parse_config_u64(key, value, 1, 1048576));
     } else if (key == "--kv-disk-flush-on-exit") {
-        const std::string_view v = trim_ascii(value);
-        reject_config_placeholder(key, v);
-        if (v == "1" || equals_ci(v, "on") || equals_ci(v, "true") || equals_ci(v, "yes")) {
-            kv_disk_flush_on_exit = true;
-        } else if (v == "0" || equals_ci(v, "off") || equals_ci(v, "false") || equals_ci(v, "no")) {
-            kv_disk_flush_on_exit = false;
-        } else {
-            throw Error(Failure::invalid_group,
-                        "invalid --kv-disk-flush-on-exit '" + std::string(value) + "' (expected 0|1|on|off|true|false)");
-        }
+        kv_disk_flush_on_exit = parse_config_flex_bool(key, value);
+    } else if (key == "--kv-spill-direct-io") {
+        kv_spill_direct_io = parse_config_flex_bool(key, value, /*allow_auto_true=*/true);
     } else if (key == "--kv-b1-cpu-layers") {
         kv_b1_cpu_layers = static_cast<std::size_t>(parse_config_u64(key, value, 0, 4096));
     } else if (key == "--kv-b2-exec") {
@@ -1508,16 +1683,24 @@ bool RuntimeOptions::parse_option(std::string_view key, std::string_view value) 
     } else if (key == "--kv-b3-warm-pages") {
         kv_b3_warm_pages = static_cast<std::uint32_t>(parse_config_u64(key, value, 0, 1024));
     } else if (key == "--kv-b3-warm-lag1") {
-        const std::string_view v = trim_ascii(value);
-        reject_config_placeholder(key, v);
-        if (v == "1" || equals_ci(v, "on") || equals_ci(v, "true") || equals_ci(v, "yes")) {
-            kv_b3_warm_lag1 = true;
-        } else if (v == "0" || equals_ci(v, "off") || equals_ci(v, "false") || equals_ci(v, "no")) {
-            kv_b3_warm_lag1 = false;
-        } else {
+        kv_b3_warm_lag1 = parse_config_flex_bool(key, value);
+    } else if (key == "--kv-b3-warm-dtype") {
+        kv_b3_warm_dtype = parse_config_kv_b3_warm_dtype(key, value);
+    } else if (key == "--kv-streaming") {
+        kv_streaming = parse_config_flex_bool(key, value);
+    } else if (key == "--kv-streaming-granularity") {
+        kv_streaming_granularity = parse_config_kv_streaming_granularity(key, value);
+    } else if (key == "--kv-streaming-cs-tokens") {
+        kv_streaming_cs_tokens = static_cast<std::uint32_t>(parse_config_u64(key, value, 1, UINT32_MAX));
+    } else if (key == "--kv-streaming-cs-ratio") {
+        const double r_val = parse_config_double(key, value, 0.0, 1.0);
+        if (!(r_val > 0.0 && r_val <= 1.0)) {
             throw Error(Failure::invalid_group,
-                        "invalid --kv-b3-warm-lag1 '" + std::string(value) + "' (expected 0|1|on|off|true|false)");
+                        "invalid --kv-streaming-cs-ratio '" + std::string(value) + "' (expected (0.0, 1.0])");
         }
+        kv_streaming_cs_ratio = r_val;
+    } else if (key == "--stream-kv-profile") {
+        stream_kv_profile = parse_config_flex_bool(key, value);
     } else if (key == "--kv-elastic-borrow") {
         const std::string_view v = trim_ascii(value);
         reject_config_placeholder(key, v);
@@ -1631,6 +1814,11 @@ RuntimeOptions ResolvedRuntimeConfig::to_options() const {
     out.slot_pool.stats_out = slot_pool_stats_out;
     out.prefetch_direct = prefetch_direct;
     out.desktop_vram_guard = desktop_vram_guard;
+    if (desktop_vram_max_pct >= 50.0 && desktop_vram_max_pct <= 99.5) {
+        out.desktop_vram_max_pct = desktop_vram_max_pct;
+    }
+    out.aos_cache = aos_cache;
+    out.aos_verify = aos_verify;
     out.hetero_io_threads = hetero_io_threads;
     out.hetero_vram_policy = hetero_vram_policy;
     out.hetero_cold_cpu = hetero_cold_cpu;
@@ -1658,6 +1846,7 @@ RuntimeOptions ResolvedRuntimeConfig::to_options() const {
     out.kv_disk_coalesce_mib = kv_disk_coalesce_mib;
     out.kv_disk_min_tokens = kv_disk_min_tokens;
     out.kv_disk_flush_on_exit = kv_disk_flush_on_exit;
+    out.kv_spill_direct_io = kv_spill_direct_io;
     if (kv_b1_cpu_layers.has_value()) {
         out.kv_b1_cpu_layers = kv_b1_cpu_layers;
     }
@@ -1673,6 +1862,16 @@ RuntimeOptions ResolvedRuntimeConfig::to_options() const {
     out.kv_b3_summary_dtype = kv_b3_summary_dtype;
     out.kv_b3_warm_pages = kv_b3_warm_pages;
     out.kv_b3_warm_lag1 = kv_b3_warm_lag1;
+    out.kv_b3_warm_dtype = kv_b3_warm_dtype;
+    out.kv_streaming = kv_streaming;
+    out.kv_streaming_granularity = kv_streaming_granularity;
+    if (sources.kv_streaming_cs_tokens != ConfigSource::default_value) {
+        out.kv_streaming_cs_tokens = kv_streaming_cs_tokens;
+    }
+    if (sources.kv_streaming_cs_ratio != ConfigSource::default_value) {
+        out.kv_streaming_cs_ratio = kv_streaming_cs_ratio;
+    }
+    out.stream_kv_profile = stream_kv_profile;
     out.kv_elastic_borrow = kv_elastic_borrow;
     out.kv_elastic_floor_pct = kv_elastic_floor_pct;
     out.kv_elastic_step_pct = kv_elastic_step_pct;
@@ -1760,6 +1959,11 @@ void ResolvedRuntimeConfig::write_json(std::ostream & out) const {
         out << '"' << k << "\":{\"requested\":" << req << ",\"effective\":" << eff;
         emit_meta_tail(k, src);
     };
+    const auto emit_double = [&](const char * k, double req, double eff, ConfigSource src) {
+        sep();
+        out << '"' << k << "\":{\"requested\":" << req << ",\"effective\":" << eff;
+        emit_meta_tail(k, src);
+    };
 
     out << '{';
     emit_str("auto-opt", auto_opt_mode_name(auto_opt), auto_opt_mode_name(auto_opt), sources.auto_opt);
@@ -1829,6 +2033,9 @@ void ResolvedRuntimeConfig::write_json(std::ostream & out) const {
     emit_bool("prefetch-direct", prefetch_direct, prefetch_direct, sources.prefetch_direct);
     emit_str("desktop-vram-guard", desktop_vram_guard_mode_name(desktop_vram_guard),
              desktop_vram_guard_mode_name(desktop_vram_guard), sources.desktop_vram_guard);
+    emit_double("desktop-vram-max-pct", desktop_vram_max_pct, desktop_vram_max_pct, sources.desktop_vram_max_pct);
+    emit_str("aos-cache", aos_cache, aos_cache, sources.aos_cache);
+    emit_str("aos-verify", aos_verify, aos_verify, sources.aos_verify);
     emit_u64("hetero-io-threads", hetero_io_threads, hetero_io_threads, sources.hetero_io_threads);
     emit_str("hetero-vram-policy", hetero_vram_policy_name(hetero_vram_policy),
              hetero_vram_policy_name(hetero_vram_policy), sources.hetero_vram_policy);
@@ -1861,6 +2068,7 @@ void ResolvedRuntimeConfig::write_json(std::ostream & out) const {
     emit_u64("kv-disk-coalesce-mib", kv_disk_coalesce_mib, kv_disk_coalesce_mib, sources.kv_disk_coalesce_mib);
     emit_u64("kv-disk-min-tokens", kv_disk_min_tokens, kv_disk_min_tokens, sources.kv_disk_min_tokens);
     emit_bool("kv-disk-flush-on-exit", kv_disk_flush_on_exit, kv_disk_flush_on_exit, sources.kv_disk_flush_on_exit);
+    emit_bool("kv-spill-direct-io", kv_spill_direct_io, kv_spill_direct_io, sources.kv_spill_direct_io);
     if (kv_b1_cpu_layers.has_value()) {
         emit_u64("kv-b1-cpu-layers", *kv_b1_cpu_layers, *kv_b1_cpu_layers, sources.kv_b1_cpu_layers);
     }
@@ -1879,6 +2087,14 @@ void ResolvedRuntimeConfig::write_json(std::ostream & out) const {
              kv_b3_summary_dtype_name(kv_b3_summary_dtype), sources.kv_b3_summary_dtype);
     emit_u64("kv-b3-warm-pages", kv_b3_warm_pages, kv_b3_warm_pages, sources.kv_b3_warm_pages);
     emit_bool("kv-b3-warm-lag1", kv_b3_warm_lag1, kv_b3_warm_lag1, sources.kv_b3_warm_lag1);
+    emit_str("kv-b3-warm-dtype", kv_b3_warm_dtype_name(kv_b3_warm_dtype),
+             kv_b3_warm_dtype_name(kv_b3_warm_dtype), sources.kv_b3_warm_dtype);
+    emit_bool("kv-streaming", kv_streaming, kv_streaming, sources.kv_streaming);
+    emit_str("kv-streaming-granularity", kv_streaming_granularity_name(kv_streaming_granularity),
+             kv_streaming_granularity_name(kv_streaming_granularity), sources.kv_streaming_granularity);
+    emit_u64("kv-streaming-cs-tokens", kv_streaming_cs_tokens, kv_streaming_cs_tokens, sources.kv_streaming_cs_tokens);
+    emit_double("kv-streaming-cs-ratio", kv_streaming_cs_ratio, kv_streaming_cs_ratio, sources.kv_streaming_cs_ratio);
+    emit_bool("stream-kv-profile", stream_kv_profile, stream_kv_profile, sources.stream_kv_profile);
     emit_str("kv-elastic-borrow", elastic_kv_borrow_mode_name(kv_elastic_borrow),
              elastic_kv_borrow_mode_name(kv_elastic_borrow), sources.kv_elastic_borrow);
     emit_u64("kv-elastic-floor-pct", kv_elastic_floor_pct, kv_elastic_floor_pct, sources.kv_elastic_floor_pct);
@@ -2108,7 +2324,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         preset.async_overlap = AsyncOverlapMode::on;
         preset_reasons["async-overlap"] = "ppr_preset(throughput): force async overlap enabled";
         preset.async_h2d = AsyncOverlapMode::auto_select;
-        preset_reasons["async-h2d"] = "ppr_preset(throughput): dynamic per-layer async H2D (Vulkan 16MiB + HIP/CUDA)";
+        preset_reasons["async-h2d"] = "ppr_preset(throughput): dynamic per-layer async H2D (auto-off on level_1 dual-branch; explicit on/off supported)";
         preset.l1l2_antipingpong = true;
         preset_reasons["l1l2-antipingpong"] = "ppr_preset(throughput): S3-FIFO anti-pingpong enabled";
         preset.spec_adaptive_d = "auto";
@@ -2419,6 +2635,36 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
                                                DesktopVramGuardMode::auto_detect,
                                                r.sources.desktop_vram_guard, r.source_files, r.reasons);
 
+    std::optional<double> env_desktop_max_pct;
+    if (const char * v = nonempty_env("PPR_DESKTOP_VRAM_MAX_PCT")) {
+        env_desktop_max_pct = parse_config_desktop_vram_max_pct("PPR_DESKTOP_VRAM_MAX_PCT", v);
+    }
+    r.desktop_vram_max_pct = pick_layered_option("desktop-vram-max-pct", cli_opts.desktop_vram_max_pct,
+                                                 file_opts.desktop_vram_max_pct, layers.files,
+                                                 dir_opts.desktop_vram_max_pct, layers.config_dir,
+                                                 env_desktop_max_pct, std::optional<double>{}, empty_reasons,
+                                                 0.0, r.sources.desktop_vram_max_pct, r.source_files, r.reasons);
+
+    std::optional<std::string> env_aos_cache;
+    if (const char * v = nonempty_env("PPR_AOS_CACHE")) {
+        env_aos_cache = parse_config_aos_cache("PPR_AOS_CACHE", v);
+    }
+    r.aos_cache = pick_layered_option("aos-cache", cli_opts.aos_cache,
+                                      file_opts.aos_cache, layers.files,
+                                      dir_opts.aos_cache, layers.config_dir,
+                                      env_aos_cache, std::optional<std::string>{}, empty_reasons,
+                                      std::string{"auto"}, r.sources.aos_cache, r.source_files, r.reasons);
+
+    std::optional<std::string> env_aos_verify;
+    if (const char * v = nonempty_env("PPR_AOS_VERIFY")) {
+        env_aos_verify = parse_config_aos_verify("PPR_AOS_VERIFY", v);
+    }
+    r.aos_verify = pick_layered_option("aos-verify", cli_opts.aos_verify,
+                                       file_opts.aos_verify, layers.files,
+                                       dir_opts.aos_verify, layers.config_dir,
+                                       env_aos_verify, std::optional<std::string>{}, empty_reasons,
+                                       std::string{"auto"}, r.sources.aos_verify, r.source_files, r.reasons);
+
     // Consolidated Type C heterogeneous options
     r.hetero_io_threads = pick_layered_option("hetero-io-threads", cli_opts.hetero_io_threads,
                                               file_opts.hetero_io_threads, layers.files,
@@ -2686,6 +2932,17 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         env_kv_flush_exit, std::optional<bool>{}, empty_reasons,
         false, r.sources.kv_disk_flush_on_exit, r.source_files, r.reasons);
 
+    std::optional<bool> env_kv_spill_dio;
+    if (const char * v = nonempty_env("PPR_KV_SPILL_DIRECT_IO")) {
+        env_kv_spill_dio = parse_config_flex_bool("PPR_KV_SPILL_DIRECT_IO", v, /*allow_auto_true=*/true);
+    }
+    r.kv_spill_direct_io = pick_layered_option(
+        "kv-spill-direct-io", cli_opts.kv_spill_direct_io,
+        file_opts.kv_spill_direct_io, layers.files,
+        dir_opts.kv_spill_direct_io, layers.config_dir,
+        env_kv_spill_dio, std::optional<bool>{}, empty_reasons,
+        false, r.sources.kv_spill_direct_io, r.source_files, r.reasons);
+
     std::optional<std::size_t> env_kv_b1_cpu_layers;
     if (const char * v = nonempty_env("PPR_KV_B1_CPU_LAYERS")) {
         env_kv_b1_cpu_layers = static_cast<std::size_t>(parse_config_u64("PPR_KV_B1_CPU_LAYERS", v, 0, 4096));
@@ -2868,6 +3125,87 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         dir_opts.kv_b3_warm_lag1, layers.config_dir,
         env_kv_b3_warm_lag1, std::optional<bool>{}, empty_reasons,
         false, r.sources.kv_b3_warm_lag1, r.source_files, r.reasons);
+
+    std::optional<KvB3WarmDtype> env_kv_b3_warm_dtype;
+    if (const char * v = nonempty_env("PPR_KV_B3_WARM_DTYPE")) {
+        env_kv_b3_warm_dtype = parse_config_kv_b3_warm_dtype("PPR_KV_B3_WARM_DTYPE", v);
+    }
+    r.kv_b3_warm_dtype = pick_layered_option(
+        "kv-b3-warm-dtype", cli_opts.kv_b3_warm_dtype,
+        file_opts.kv_b3_warm_dtype, layers.files,
+        dir_opts.kv_b3_warm_dtype, layers.config_dir,
+        env_kv_b3_warm_dtype, std::optional<KvB3WarmDtype>{}, empty_reasons,
+        KvB3WarmDtype::auto_select, r.sources.kv_b3_warm_dtype, r.source_files, r.reasons);
+
+    std::optional<bool> env_kv_streaming;
+    if (const char * v = nonempty_env("PPR_KV_STREAMING")) {
+        env_kv_streaming = parse_config_flex_bool("PPR_KV_STREAMING", v);
+    }
+    r.kv_streaming = pick_layered_option(
+        "kv-streaming", cli_opts.kv_streaming,
+        file_opts.kv_streaming, layers.files,
+        dir_opts.kv_streaming, layers.config_dir,
+        env_kv_streaming, std::optional<bool>{}, empty_reasons,
+        false, r.sources.kv_streaming, r.source_files, r.reasons);
+    // P1-10: Do not allow lower-precedence env PPR_KV_STREAMING=1 to silently override a strictly
+    // higher-precedence explicit CLI/config --kv-offload-mode (off/b1_hybrid/b2_paged).
+    if (r.kv_streaming &&
+        r.kv_offload_mode != KvOffloadMode::tier_a &&
+        r.kv_offload_mode != KvOffloadMode::auto_select &&
+        static_cast<int>(r.sources.kv_offload_mode) > static_cast<int>(r.sources.kv_streaming)) {
+        r.kv_streaming = false;
+        r.reasons["kv-streaming"] = "suppressed_by_higher_precedence_kv_offload_mode";
+    }
+
+    std::optional<KvStreamingGranularity> env_kv_stream_gran;
+    if (const char * v = nonempty_env("PPR_KV_STREAMING_GRANULARITY")) {
+        env_kv_stream_gran = parse_config_kv_streaming_granularity("PPR_KV_STREAMING_GRANULARITY", v);
+    }
+    r.kv_streaming_granularity = pick_layered_option(
+        "kv-streaming-granularity", cli_opts.kv_streaming_granularity,
+        file_opts.kv_streaming_granularity, layers.files,
+        dir_opts.kv_streaming_granularity, layers.config_dir,
+        env_kv_stream_gran, std::optional<KvStreamingGranularity>{}, empty_reasons,
+        KvStreamingGranularity::low, r.sources.kv_streaming_granularity, r.source_files, r.reasons);
+
+    std::optional<std::uint32_t> env_kv_stream_cs_tokens;
+    if (const char * v = nonempty_env("PPR_KV_STREAMING_CS_TOKENS")) {
+        env_kv_stream_cs_tokens = static_cast<std::uint32_t>(
+            parse_config_u64("PPR_KV_STREAMING_CS_TOKENS", v, 1, UINT32_MAX));
+    }
+    r.kv_streaming_cs_tokens = pick_layered_option(
+        "kv-streaming-cs-tokens", cli_opts.kv_streaming_cs_tokens,
+        file_opts.kv_streaming_cs_tokens, layers.files,
+        dir_opts.kv_streaming_cs_tokens, layers.config_dir,
+        env_kv_stream_cs_tokens, std::optional<std::uint32_t>{}, empty_reasons,
+        std::uint32_t{32768}, r.sources.kv_streaming_cs_tokens, r.source_files, r.reasons);
+
+    std::optional<double> env_kv_stream_cs_ratio;
+    if (const char * v = nonempty_env("PPR_KV_STREAMING_CS_RATIO")) {
+        const double rv = parse_config_double("PPR_KV_STREAMING_CS_RATIO", v, 0.0, 1.0);
+        if (!(rv > 0.0 && rv <= 1.0)) {
+            throw Error(Failure::invalid_group,
+                        std::string("invalid PPR_KV_STREAMING_CS_RATIO='") + v + "' (expected (0.0, 1.0])");
+        }
+        env_kv_stream_cs_ratio = rv;
+    }
+    r.kv_streaming_cs_ratio = pick_layered_option(
+        "kv-streaming-cs-ratio", cli_opts.kv_streaming_cs_ratio,
+        file_opts.kv_streaming_cs_ratio, layers.files,
+        dir_opts.kv_streaming_cs_ratio, layers.config_dir,
+        env_kv_stream_cs_ratio, std::optional<double>{}, empty_reasons,
+        0.0, r.sources.kv_streaming_cs_ratio, r.source_files, r.reasons);
+
+    std::optional<bool> env_stream_kv_profile;
+    if (const char * v = nonempty_env("PPR_STREAM_KV_PROFILE")) {
+        env_stream_kv_profile = parse_config_flex_bool("PPR_STREAM_KV_PROFILE", v);
+    }
+    r.stream_kv_profile = pick_layered_option(
+        "stream-kv-profile", cli_opts.stream_kv_profile,
+        file_opts.stream_kv_profile, layers.files,
+        dir_opts.stream_kv_profile, layers.config_dir,
+        env_stream_kv_profile, std::optional<bool>{}, empty_reasons,
+        false, r.sources.stream_kv_profile, r.source_files, r.reasons);
 
     std::optional<ElasticKvBorrowMode> env_kv_elastic_borrow;
     if (const char * v = nonempty_env("PPR_KV_ELASTIC_BORROW")) {

@@ -335,6 +335,7 @@ std::string HeteroExperts::summary_json() const {
     oss << ",\"async_overlap\":\"" << async_overlap_mode_name(async_overlap_mode_) << "\""
         << ",\"async_h2d\":\"" << async_overlap_mode_name(async_h2d_mode_) << "\""
         << ",\"async_h2d_active\":" << (stats_.async_h2d_active ? "true" : "false")
+        << ",\"async_h2d_dual_branch_enabled\":" << (async_h2d_dual_branch_enabled() ? "true" : "false")
         << ",\"vk_async_h2d_min_bytes\":" << stats_.vk_async_h2d_min_bytes
         << ",\"vk_async_h2d_transfer_layers\":" << stats_.vk_async_h2d_transfer_layers
         << ",\"vk_async_h2d_compute_layers\":" << stats_.vk_async_h2d_compute_layers
@@ -472,6 +473,7 @@ std::string HeteroExperts::summary_json() const {
             << ",\"kv_and_ssm_bytes\":" << st.kv_and_ssm_bytes
             << ",\"compute_workspace_bytes\":" << st.compute_workspace_bytes
             << ",\"driver_misc_reserve_bytes\":" << st.driver_misc_reserve_bytes
+            << ",\"extra_vram_reserve_bytes\":" << st.extra_vram_reserve_bytes
             << ",\"vram_budget_bytes\":" << st.vram_budget_bytes
             << ",\"vram_allocated_bytes\":" << st.vram_allocated_bytes
             << ",\"resident_vram_bytes\":" << st.resident_vram_bytes

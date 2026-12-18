@@ -8,6 +8,8 @@
 #   vulkan:adreno_q4k -> engine/ggml-ext/backends/vulkan/adreno-q4k.patch     (-DPPR_GGML_EXT_VULKAN_ADRENO_Q4K=ON)
 #   hip:kv_quant_warm  -> engine/ggml-ext/backends/hip/kv-quant-warm.patch    (-DPPR_GGML_EXT_HIP_KV_QUANT_WARM=ON)
 #   cuda:kv_quant_warm -> engine/ggml-ext/backends/cuda/kv-quant-warm.patch   (-DPPR_GGML_EXT_CUDA_KV_QUANT_WARM=ON)
+#   hip:fattn_kv_rows  -> engine/ggml-ext/backends/hip/fattn-kv-rows.patch    (-DPPR_GGML_EXT_HIP_FATTN_KV_ROWS=ON)
+#   hip:rdna3_mmvq     -> engine/ggml-ext/backends/hip/rdna3-mmvq.patch       (-DPPR_GGML_EXT_HIP_RDNA3_MMVQ=ON)
 
 ppr_resolve_ggml_ext() {
     local project=$1
@@ -35,6 +37,8 @@ ppr_resolve_ggml_ext() {
     local seen_vulkan_adreno_q4k=0
     local seen_hip_kv_quant_warm=0
     local seen_cuda_kv_quant_warm=0
+    local seen_hip_fattn_kv_rows=0
+    local seen_hip_rdna3_mmvq=0
     for tok in $raw; do
         tok=${tok//[[:space:]]/}
         [[ -z $tok ]] && continue
@@ -112,15 +116,37 @@ ppr_resolve_ggml_ext() {
                     seen_cuda_kv_quant_warm=1
                 fi
                 ;;
+            hip:fattn_kv_rows)
+                if [[ $backend != hip ]]; then
+                    echo "PPR_GGML_EXT token '$tok' requires HIP backend (got backend=$backend)." >&2
+                    exit 2
+                fi
+                if [[ $seen_hip_fattn_kv_rows -eq 0 ]]; then
+                    ggml_ext_patches+=("$project/engine/ggml-ext/backends/hip/fattn-kv-rows.patch")
+                    ggml_ext_cmake_flags+=(-DPPR_GGML_EXT_HIP_FATTN_KV_ROWS=ON)
+                    seen_hip_fattn_kv_rows=1
+                fi
+                ;;
+            hip:rdna3_mmvq)
+                if [[ $backend != hip ]]; then
+                    echo "PPR_GGML_EXT token '$tok' requires HIP backend (got backend=$backend)." >&2
+                    exit 2
+                fi
+                if [[ $seen_hip_rdna3_mmvq -eq 0 ]]; then
+                    ggml_ext_patches+=("$project/engine/ggml-ext/backends/hip/rdna3-mmvq.patch")
+                    ggml_ext_cmake_flags+=(-DPPR_GGML_EXT_HIP_RDNA3_MMVQ=ON)
+                    seen_hip_rdna3_mmvq=1
+                fi
+                ;;
             *)
-                echo "Unsupported PPR_GGML_EXT token '$tok' (supported: common:sched, hip:async_h2d, cuda:async_h2d, vulkan:async_h2d, vulkan:adreno_q4k, hip:kv_quant_warm, cuda:kv_quant_warm)." >&2
+                echo "Unsupported PPR_GGML_EXT token '$tok' (supported: common:sched, hip:async_h2d, cuda:async_h2d, vulkan:async_h2d, vulkan:adreno_q4k, hip:kv_quant_warm, cuda:kv_quant_warm, hip:fattn_kv_rows, hip:rdna3_mmvq)." >&2
                 exit 2
                 ;;
         esac
     done
 
     local p
-    for p in "${ggml_ext_patches[@]}"; do
+    for p in ${ggml_ext_patches[@]+"${ggml_ext_patches[@]}"}; do
         if [[ ! -f $p ]]; then
             echo "Missing ggml-ext patch file: $p" >&2
             exit 1

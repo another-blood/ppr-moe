@@ -99,6 +99,24 @@ enum class KvB3SummaryDtype : std::uint8_t {
     q8_0 = 1, // Compact Q8_0 GPU-resident summaries (-47% summary VRAM, native ggml_mul_mat)
 };
 
+enum class KvB3WarmDtype : std::uint8_t {
+    auto_select = 0, // quant_ext if GPU op supported, else f16
+    f16         = 1, // Stage 2B baseline F16 warm cache (0 ggml/ diff)
+    q8_0        = 2, // Stage 3A Q8_0 warm cache (0 ggml/ diff, -47% VRAM)
+    quant_ext   = 3, // Stage 3B packed 2/3-bit warm cache (optional ggml-ext, -78%..-81% VRAM, 0 CPU decode)
+};
+
+// Empirically calibrated 3-tier management page granularity ladder for native block-sparse
+// Streaming KV (Qwen4 QSA, 4-token native block + per-page sub-block bitmap):
+//   - low    (G =  4 tokens, default): 1:1 native kpool alignment, q_sub=8, 0-bit Decode parity
+//   - medium (G = 16 tokens): 4 native blocks/page, 4x less meta, q_sub=3 at CS=32K
+//   - high   (G = 32 tokens): coarse/low-meta (8 native blocks/page, CS>=16K)
+enum class KvStreamingGranularity : std::uint8_t {
+    low    = 0, // 4 tokens (default)
+    medium = 1, // 16 tokens
+    high   = 2, // 32 tokens
+};
+
 enum class AsyncOverlapMode : std::uint8_t {
     auto_select = 0,
     on = 1,
@@ -136,6 +154,11 @@ const char * kv_offload_mode_name(KvOffloadMode mode) noexcept;
 const char * kv_b2_exec_mode_name(KvB2ExecMode mode) noexcept;
 const char * kv_b3_cold_dtype_name(KvB3ColdDtype dtype) noexcept;
 const char * kv_b3_summary_dtype_name(KvB3SummaryDtype dtype) noexcept;
+const char * kv_b3_warm_dtype_name(KvB3WarmDtype dtype) noexcept;
+KvB3WarmDtype parse_kv_b3_warm_dtype(const char * value, bool * valid_out = nullptr) noexcept;
+const char * kv_streaming_granularity_name(KvStreamingGranularity g) noexcept;
+std::uint32_t kv_streaming_granularity_tokens(KvStreamingGranularity g) noexcept;
+KvStreamingGranularity parse_kv_streaming_granularity(const char * value, bool * valid_out = nullptr) noexcept;
 const char * async_overlap_mode_name(AsyncOverlapMode mode) noexcept;
 const char * ppr_preset_mode_name(PprPresetMode mode) noexcept;
 
@@ -181,6 +204,8 @@ KvOffloadMode parse_config_kv_offload_mode(std::string_view key, std::string_vie
 KvB2ExecMode parse_config_kv_b2_exec_mode(std::string_view key, std::string_view value);
 KvB3ColdDtype parse_config_kv_b3_cold_dtype(std::string_view key, std::string_view value);
 KvB3SummaryDtype parse_config_kv_b3_summary_dtype(std::string_view key, std::string_view value);
+KvB3WarmDtype parse_config_kv_b3_warm_dtype(std::string_view key, std::string_view value);
+KvStreamingGranularity parse_config_kv_streaming_granularity(std::string_view key, std::string_view value);
 AsyncOverlapMode parse_config_async_overlap_mode(std::string_view key, std::string_view value);
 
 struct MultiGpuCandidate {
@@ -299,6 +324,11 @@ struct RuntimeOptions {
 
     // Type C heterogeneous desktop VRAM avoidance (Type 2b safety guard: auto/on/off)
     std::optional<DesktopVramGuardMode> desktop_vram_guard;
+    std::optional<double> desktop_vram_max_pct; // 0 = unset/default, else [50.0, 99.5]
+
+    // AoS sidecar cache controls (v0.6.8)
+    std::optional<std::string> aos_cache;  // "auto" | "off" | <path>
+    std::optional<std::string> aos_verify; // "auto" | "full"
 
     // Type C heterogeneous runtime knobs (consolidated from PPR_HETERO_* env vars)
     std::optional<std::size_t> hetero_io_threads;          // 0 = auto, 1..16
@@ -326,6 +356,7 @@ struct RuntimeOptions {
     std::optional<std::size_t> kv_disk_coalesce_mib;
     std::optional<std::size_t> kv_disk_min_tokens;
     std::optional<bool> kv_disk_flush_on_exit;
+    std::optional<bool> kv_spill_direct_io;
     std::optional<std::size_t> kv_b1_cpu_layers;
     std::optional<KvB2ExecMode> kv_b2_exec_mode;
     std::optional<std::uint32_t> kv_b2_page_tokens;
@@ -339,6 +370,14 @@ struct RuntimeOptions {
     std::optional<KvB3SummaryDtype> kv_b3_summary_dtype;
     std::optional<std::uint32_t> kv_b3_warm_pages;
     std::optional<bool> kv_b3_warm_lag1;
+    std::optional<KvB3WarmDtype> kv_b3_warm_dtype;
+
+    // Native block-sparse Streaming KV (v0.6.9..v0.6.12 opt-in)
+    std::optional<bool> kv_streaming;
+    std::optional<KvStreamingGranularity> kv_streaming_granularity;
+    std::optional<std::uint32_t> kv_streaming_cs_tokens;
+    std::optional<double> kv_streaming_cs_ratio;
+    std::optional<bool> stream_kv_profile;
 
     // v0.6.0 Elastic KV Tail-Borrowing (Phase 1 Opt-In: percentage config -> startup integer row boundary table)
     std::optional<ElasticKvBorrowMode> kv_elastic_borrow;
@@ -469,6 +508,9 @@ struct ResolvedRuntimeConfig {
     bool prefetch_direct = false;
 
     DesktopVramGuardMode desktop_vram_guard = DesktopVramGuardMode::auto_detect;
+    double desktop_vram_max_pct = 0.0; // 0.0 = unset, else [50.0, 99.5]
+    std::string aos_cache = "auto";
+    std::string aos_verify = "auto";
 
     std::size_t hetero_io_threads = 0; // 0 = auto
     HeteroVramPolicy hetero_vram_policy = HeteroVramPolicy::lru;
@@ -495,6 +537,7 @@ struct ResolvedRuntimeConfig {
     std::size_t kv_disk_coalesce_mib = 64;
     std::size_t kv_disk_min_tokens = 256;
     bool kv_disk_flush_on_exit = false;
+    bool kv_spill_direct_io = false;
     std::optional<std::size_t> kv_b1_cpu_layers; // nullopt = auto via VramPlacementPlanner
     KvB2ExecMode kv_b2_exec_mode = KvB2ExecMode::auto_select;
     std::uint32_t kv_b2_page_tokens = 64;
@@ -508,6 +551,14 @@ struct ResolvedRuntimeConfig {
     KvB3SummaryDtype kv_b3_summary_dtype = KvB3SummaryDtype::f16; // f16 | q8_0 compact GPU summaries
     std::uint32_t kv_b3_warm_pages = 0;  // Route 2 (Opt-in, 0 = off): per-layer M3-2 Warm LRU capacity (recommended 32)
     bool kv_b3_warm_lag1 = false;        // Route 2 Stage 2B (Opt-in, default off): Step-0 sync + Step-1+ zero-split GPU Lag-1 Warm Cache
+    KvB3WarmDtype kv_b3_warm_dtype = KvB3WarmDtype::auto_select;
+
+    // Native block-sparse Streaming KV (v0.6.9..v0.6.12 opt-in)
+    bool kv_streaming = false;
+    KvStreamingGranularity kv_streaming_granularity = KvStreamingGranularity::low;
+    std::uint32_t kv_streaming_cs_tokens = 32768;
+    double kv_streaming_cs_ratio = 0.0;
+    bool stream_kv_profile = false;
 
     // v0.6.0 Elastic KV Tail-Borrowing (Phase 1 Opt-In, default off)
     ElasticKvBorrowMode kv_elastic_borrow = ElasticKvBorrowMode::off;
@@ -560,6 +611,9 @@ struct ResolvedRuntimeConfig {
         ConfigSource slot_pool_stats_out = ConfigSource::default_value;
         ConfigSource prefetch_direct = ConfigSource::default_value;
         ConfigSource desktop_vram_guard = ConfigSource::default_value;
+        ConfigSource desktop_vram_max_pct = ConfigSource::default_value;
+        ConfigSource aos_cache = ConfigSource::default_value;
+        ConfigSource aos_verify = ConfigSource::default_value;
         ConfigSource hetero_io_threads = ConfigSource::default_value;
         ConfigSource hetero_vram_policy = ConfigSource::default_value;
         ConfigSource hetero_cold_cpu = ConfigSource::default_value;
@@ -583,6 +637,7 @@ struct ResolvedRuntimeConfig {
         ConfigSource kv_disk_coalesce_mib = ConfigSource::default_value;
         ConfigSource kv_disk_min_tokens = ConfigSource::default_value;
         ConfigSource kv_disk_flush_on_exit = ConfigSource::default_value;
+        ConfigSource kv_spill_direct_io = ConfigSource::default_value;
         ConfigSource kv_b1_cpu_layers = ConfigSource::default_value;
         ConfigSource kv_b2_exec_mode = ConfigSource::default_value;
         ConfigSource kv_b2_page_tokens = ConfigSource::default_value;
@@ -596,6 +651,12 @@ struct ResolvedRuntimeConfig {
         ConfigSource kv_b3_summary_dtype = ConfigSource::default_value;
         ConfigSource kv_b3_warm_pages = ConfigSource::default_value;
         ConfigSource kv_b3_warm_lag1 = ConfigSource::default_value;
+        ConfigSource kv_b3_warm_dtype = ConfigSource::default_value;
+        ConfigSource kv_streaming = ConfigSource::default_value;
+        ConfigSource kv_streaming_granularity = ConfigSource::default_value;
+        ConfigSource kv_streaming_cs_tokens = ConfigSource::default_value;
+        ConfigSource kv_streaming_cs_ratio = ConfigSource::default_value;
+        ConfigSource stream_kv_profile = ConfigSource::default_value;
         ConfigSource kv_elastic_borrow = ConfigSource::default_value;
         ConfigSource kv_elastic_floor_pct = ConfigSource::default_value;
         ConfigSource kv_elastic_step_pct = ConfigSource::default_value;

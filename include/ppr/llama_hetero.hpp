@@ -18,12 +18,14 @@
 #include "ggml-cpu.h"
 #include "ggml.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -44,6 +46,57 @@ using HeteroRouteObserver = void (*)(
     void * user_data);
 
 // HeteroVramPolicy, HeteroColdCpuMode, and HeteroHsTieringMode are defined in ppr/runtime_config.hpp.
+
+// Unified device-identity + VRAM reading shared across KV planning, HeteroExperts allocation,
+// and MTP/margin recommendations (A-P0-3).
+struct LiveDeviceVramReading {
+    std::uint64_t total_bytes = 0;
+    std::uint64_t api_free_bytes = 0;
+    std::uint64_t sysfs_free_bytes = 0;
+    std::uint64_t effective_free_bytes = 0;
+    bool is_uma = false;
+    bool sysfs_available = false;
+    bool sysfs_matched_by_pci = false;
+    bool sysfs_identity_ambiguous = false;
+    std::string pci_bus_id;
+    std::string sysfs_card;
+};
+
+// Authoritative live VRAM query: reads ggml_backend_dev_get_props() (including exact PCI bus ID
+// when provided), cross-checks Linux DRM sysfs on discrete GPUs (min(api_free, sysfs_free)),
+// and clamps strong UMA devices against live OS available RAM.
+LiveDeviceVramReading query_effective_device_vram(
+    ggml_backend_dev_t dev,
+    bool allow_approx_sysfs_fallback = true) noexcept;
+
+// A-P0-1: Pure constraint descriptor & rebalancer for raising the minimum safe_ubatch across
+// bank classes without exceeding the device's paged VRAM hard budget.
+struct BankClassSlotConstraint {
+    bool active = false;
+    std::size_t current_slots = 0;
+    std::size_t min_slots = 0;           // hard minimum (max_top_k)
+    std::size_t max_slots = 0;           // min(owned_experts_in_class, chunk_cap_usable_slots)
+    std::size_t layer_experts = 0;       // whole-layer threshold (max_layer_experts_in_class)
+    std::size_t top_k = 1;               // max_top_k
+    std::uint64_t weight = 1;            // proportional tie-break weight (owned_layers * stride)
+};
+
+struct BankClassRebalanceResult {
+    bool rebalanced = false;
+    std::size_t old_min_ubatch = 0;      // SIZE_MAX means unrestricted (all classes >= layer_experts)
+    std::size_t new_min_ubatch = 0;
+    std::uint64_t old_total_bytes = 0;
+    std::uint64_t new_total_bytes = 0;
+    std::vector<std::size_t> slots;
+    std::vector<std::uint64_t> class_bytes;
+};
+
+BankClassRebalanceResult rebalance_bank_class_slots_for_ubatch(
+    const std::vector<BankClassSlotConstraint> & classes,
+    std::uint64_t fixed_bytes,
+    std::uint64_t budget_bytes,
+    std::size_t external_ubatch_cap,
+    const std::function<std::uint64_t(std::size_t, std::size_t, bool &)> & measure_class);
 
 // Thin cold-expert execution abstraction (default: CpuColdExecutor over Host HS SlotPool;
 // leaves a clean extension seam for a future RemoteGpuExecutor / UmaGpuColdExecutor).
@@ -163,7 +216,7 @@ struct HeteroExpertConfig {
     bool auto_host_hs_budget = false;
     // Reserved GPU compute workspace bytes subtracted from live free VRAM before sizing CS pool.
     std::uint64_t compute_workspace_reserve_bytes = 512ULL * 1024 * 1024;
-    // Optional custom safety headroom (0 = auto from desktop_guard: 2 GiB desktop, 256 MiB headless).
+    // Optional custom safety headroom (0 = auto from desktop_guard: 1536 MiB desktop, 256 MiB headless).
     std::uint64_t safety_headroom_bytes = 0;
     // Controls desktop/Wayland VRAM avoidance (auto = probe GUI vs CLI at startup).
     DesktopVramGuardMode desktop_guard = DesktopVramGuardMode::auto_detect;
@@ -283,6 +336,7 @@ struct HeteroDeviceStats {
     std::uint64_t kv_and_ssm_bytes = 0;
     std::uint64_t compute_workspace_bytes = 0;
     std::uint64_t driver_misc_reserve_bytes = 0;
+    std::uint64_t extra_vram_reserve_bytes = 0; // A-P1-2: separated MTP / speculative runtime reserve
     std::uint64_t vram_budget_bytes = 0;
     std::uint64_t vram_allocated_bytes = 0;
     std::uint64_t resident_vram_bytes = 0;
@@ -495,6 +549,116 @@ std::uint64_t compute_auto_host_hs_budget_bytes(std::uint64_t mem_avail_bytes,
                                                 std::uint64_t paged_expert_bytes,
                                                 std::uint64_t staging_bytes,
                                                 bool desktop_active) noexcept;
+
+// A-P1-2: Calibrated MTP secondary-context compute + runtime pool reserve (based on b13362 HIP/CUDA
+// stage-boundary VRAM ledger: static MTP graph ~228 MiB, secondary runtime scratch pool +150..224 MiB,
+// ngram verify-shape pool +63 MiB on discrete GPUs).
+struct MtpReserveEstimate {
+    std::uint64_t static_compute_bytes = 0;
+    std::uint64_t runtime_pool_bytes = 0;
+    std::uint64_t total_compute_and_pool_bytes() const noexcept {
+        return capacity_add(static_compute_bytes, runtime_pool_bytes);
+    }
+};
+
+inline MtpReserveEstimate compute_calibrated_mtp_compute_reserve(std::uint64_t main_compute_meas_bytes,
+                                                                 std::uint32_t spec_max_draft,
+                                                                 bool is_uma) noexcept {
+    MtpReserveEstimate est{};
+    const std::uint64_t scaled = (main_compute_meas_bytes / 5ULL) * 3ULL + ((main_compute_meas_bytes % 5ULL) * 3ULL) / 5ULL;
+    est.static_compute_bytes = std::clamp<std::uint64_t>(scaled, 224ULL << 20, 448ULL << 20);
+    if (!is_uma) {
+        // Discrete GPU runtime scratch pool (ggml_cuda_pool_leg / hipBLAS) for secondary MTP context,
+        // plus extra verify-shape pool when combined with deeper speculative drafting (e.g. combo ngram+MTP).
+        est.runtime_pool_bytes = (spec_max_draft > 2U) ? (224ULL << 20) : (160ULL << 20);
+    }
+    return est;
+}
+
+inline std::uint64_t compute_spec_verify_pool_reserve(std::uint32_t spec_max_draft, bool is_uma) noexcept {
+    if (is_uma || spec_max_draft == 0U) {
+        return 0ULL;
+    }
+    // Non-MTP speculative decoding (e.g. ngram-mod) allocates extra verify-shape runtime pool (~63 MiB measured).
+    return 64ULL << 20;
+}
+
+// Calibrated discrete-GPU runtime pool reserve for Native Sparse Streaming KV.
+// Non-VMM GPU allocators (e.g. ROCm ggml_cuda_pool_leg) accumulate temporary indexer/top-k and sub-chunk
+// graph allocations during monotonic long-context Prefill (0 -> 128K/200K/512K) without freeing smaller
+// prior chunks until allocation failure. Keeps DRM strictly below the desktop redline while preserving
+// maximum MoE VRAM residency, and retains extra cushion when headless or running small Prefill ubatch.
+inline std::uint64_t compute_streaming_kv_runtime_pool_reserve(std::uint64_t kv_size,
+                                                               std::uint32_t q_sub,
+                                                               std::uint64_t dev_total_vram_bytes,
+                                                               bool is_uma,
+                                                               bool desktop_guard_active = true,
+                                                               std::uint32_t n_ubatch = 512u) noexcept {
+    if (is_uma || kv_size == 0ULL) {
+        return 0ULL;
+    }
+    constexpr std::uint64_t kMiB = 1ULL << 20;
+    // Empirical G=4 ub=256/512 post-ready growth is +166..411 MiB (largely covered by compute + drv
+    // reserves); smaller ubatch (<= 64) reaches ~587 MiB and G=16 q_sub<4 reaches ~870 MiB.
+    // Retain extra pool cushion when headless (no 1536 MiB desktop cushion) or when n_ubatch <= 64.
+    const std::uint64_t base_pool = (!desktop_guard_active || n_ubatch <= 64u)
+        ? (384ULL * kMiB)
+        : (128ULL * kMiB);
+    const std::uint64_t ctx_units = kv_size / 65536ULL;
+    const std::uint64_t ctx_term = std::min<std::uint64_t>(ctx_units * (32ULL * kMiB), 128ULL * kMiB);
+    const std::uint64_t low_qsub_term = (q_sub < 4u) ? (256ULL * kMiB) : 0ULL;
+    std::uint64_t total = base_pool + ctx_term + low_qsub_term;
+    if (dev_total_vram_bytes > 0ULL) {
+        const std::uint64_t cap = (dev_total_vram_bytes * 3ULL) / 20ULL; // <= 15% of total VRAM
+        if (total > cap) {
+            total = cap;
+        }
+    }
+    return total;
+}
+
+// A-P1-2: Post-warmup secondary VRAM reconciliation (advisory-only; never mutates live pools).
+struct PostWarmupVramAuditResult {
+    std::uint64_t ready_free_bytes = 0;
+    std::uint64_t now_free_bytes = 0;
+    std::uint64_t post_ready_growth_bytes = 0;
+    std::uint64_t planned_runtime_reserve_bytes = 0;
+    std::uint64_t underestimate_bytes = 0;
+    std::uint64_t safety_headroom_bytes = 0;
+    std::uint64_t advice_next_extra_reserve_bytes = 0;
+    const char * status = "ok";
+};
+
+inline PostWarmupVramAuditResult evaluate_post_warmup_vram_audit(
+    std::uint64_t ready_free_bytes,
+    std::uint64_t now_free_bytes,
+    std::uint64_t planned_runtime_reserve_bytes,
+    std::uint64_t safety_headroom_bytes,
+    std::uint64_t hard_floor_bytes = 512ULL << 20) noexcept {
+    PostWarmupVramAuditResult r{};
+    r.ready_free_bytes = ready_free_bytes;
+    r.now_free_bytes = now_free_bytes;
+    r.planned_runtime_reserve_bytes = planned_runtime_reserve_bytes;
+    r.safety_headroom_bytes = safety_headroom_bytes;
+    r.post_ready_growth_bytes = (ready_free_bytes > now_free_bytes) ? (ready_free_bytes - now_free_bytes) : 0ULL;
+    r.underestimate_bytes = (r.post_ready_growth_bytes > planned_runtime_reserve_bytes)
+        ? (r.post_ready_growth_bytes - planned_runtime_reserve_bytes)
+        : 0ULL;
+    if (now_free_bytes < hard_floor_bytes) {
+        r.status = "low_headroom_warn";
+    } else if (now_free_bytes < safety_headroom_bytes) {
+        r.status = "within_guard_margin";
+    } else {
+        r.status = "ok";
+    }
+    if (now_free_bytes < safety_headroom_bytes) {
+        const std::uint64_t deficit = safety_headroom_bytes - now_free_bytes;
+        const std::uint64_t raw_adv = std::max(r.underestimate_bytes, deficit);
+        constexpr std::uint64_t kAlign = 16ULL << 20;
+        r.advice_next_extra_reserve_bytes = ((raw_adv + kAlign - 1ULL) / kAlign) * kAlign;
+    }
+    return r;
+}
 
 // A4: Full-model device-placement Adreno Vulkan quantized tensor risk audit summary
 // (covers both non-expert tensors placed on Adreno Vulkan and MoE expert tensors assigned to Adreno Vulkan).
@@ -780,6 +944,13 @@ public:
     bool is_finalized() const noexcept { return finalized_; }
     void set_probe_mode(HeteroProbeMode mode) noexcept { probe_mode_ = mode; }
     void finalize_allocation(const std::vector<HeteroDeviceLedgerInput> & ledger_inputs);
+    bool is_device_uma(std::size_t dev_idx) const noexcept {
+        return dev_idx < devices_.size() &&
+               devices_[dev_idx].device_info.topology == DeviceTopologyClass::strong_uma_gpu;
+    }
+    bool desktop_guard_active() const noexcept { return resolved_guard_.guard_active; }
+    // A-P1-2: One-shot advisory-only post-warmup VRAM reconciliation (logs [ppr-vram-audit] once).
+    void audit_post_warmup_vram_once(const char * trigger = "post_warmup") noexcept;
     bool is_layer_resident(std::size_t layer) const noexcept;
     ggml_tensor * resident_tensor(std::size_t layer, Role role) const;
     ggml_tensor * resident_gate_up(std::size_t layer) const;
@@ -810,25 +981,7 @@ public:
             ? (ds.vram_budget.available_for_cs_bytes - ds.dev_stats.vram_allocated_bytes)
             : 0ULL;
     }
-    std::uint64_t device_vram_free_margin_bytes(std::size_t dev_idx) const noexcept {
-        if (dev_idx >= devices_.size()) {
-            return 0;
-        }
-        const auto & ds = devices_[dev_idx];
-        const std::uint64_t reserves = capacity_add(
-            capacity_add(ds.dev_stats.compute_workspace_bytes, ds.dev_stats.driver_misc_reserve_bytes),
-            ds.vram_budget.safety_headroom_bytes);
-        std::size_t live_free = 0;
-        std::size_t live_total = 0;
-        if (ds.gpu_backend != nullptr) {
-            if (ggml_backend_dev_t dev = ggml_backend_get_device(ds.gpu_backend); dev != nullptr) {
-                ggml_backend_dev_memory(dev, &live_free, &live_total);
-            }
-        }
-        return static_cast<std::uint64_t>(live_free) > reserves
-            ? (static_cast<std::uint64_t>(live_free) - reserves)
-            : 0ULL;
-    }
+    std::uint64_t device_vram_free_margin_bytes(std::size_t dev_idx) const noexcept;
     double effective_vram_residency_ratio() const noexcept {
         return total_model_experts_ > 0
             ? std::min(1.0, static_cast<double>(stats_.vram_slots) / static_cast<double>(total_model_experts_))
@@ -939,10 +1092,41 @@ private:
         std::size_t guard_slot = 0;
         std::size_t protected_cap = 0;
         std::size_t protected_count = 0;
+        std::size_t weakest_prot_slot = SIZE_MAX;
+        std::uint16_t weakest_prot_freq = 0;
+        bool weakest_prot_valid = false;
+        mutable std::size_t free_scan_cursor = 0;
+        std::vector<std::uint32_t> prob_slots;
+        std::vector<std::int32_t> slot_prob_pos;
         std::array<std::size_t, 3> role_bytes{};
         std::size_t stride = 0;
         bool metal_direct_shared = false;
         std::array<unsigned char *, 3> metal_role_ptrs{nullptr, nullptr, nullptr};
+
+        void invalidate_weakest_prot() noexcept {
+            weakest_prot_valid = false;
+            weakest_prot_slot = SIZE_MAX;
+            weakest_prot_freq = 0;
+        }
+        void add_prob_slot(std::size_t s) {
+            if (s < slot_prob_pos.size() && slot_prob_pos[s] < 0) {
+                slot_prob_pos[s] = static_cast<std::int32_t>(prob_slots.size());
+                prob_slots.push_back(static_cast<std::uint32_t>(s));
+            }
+        }
+        void remove_prob_slot(std::size_t s) noexcept {
+            if (s < slot_prob_pos.size()) {
+                const std::int32_t pos = slot_prob_pos[s];
+                if (pos >= 0) {
+                    const std::size_t idx = static_cast<std::size_t>(pos);
+                    const std::uint32_t back = prob_slots.back();
+                    prob_slots[idx] = back;
+                    slot_prob_pos[back] = pos;
+                    prob_slots.pop_back();
+                    slot_prob_pos[s] = -1;
+                }
+            }
+        }
     };
 
     struct ResidentLayerStorage {
@@ -1008,6 +1192,7 @@ private:
         std::vector<std::uint8_t> l2_slice_dirty;
         std::size_t l2_occupied_count = 0;
         std::size_t l2_cursor = 0;
+        std::uint64_t ready_effective_free_bytes = 0; // A-P1-2: live free VRAM sampled at end of finalize_allocation()
         HeteroDeviceStats dev_stats{};
     };
 
@@ -1095,6 +1280,7 @@ private:
     std::uint16_t coldest_vram_freq(const ClassStorage & cls, std::size_t il,
                                     bool respect_grace) const noexcept;
     void decay_frequencies() noexcept;
+    void normalize_prefill_frequencies_for_decode() noexcept;
 
     void worker_loop(std::size_t worker_idx) noexcept;
     void execute_wave_task(std::size_t worker_idx, const WaveTask & task);
@@ -1386,6 +1572,9 @@ private:
     HotspotProfile hotspot_profile_{};
     std::uint64_t clock_ = 0;
     std::uint64_t decode_steps_ = 0;
+    std::uint64_t prefill_steps_ = 0;
+    std::uint64_t prefill_tokens_since_decode_ = 0;
+    bool last_step_was_prefill_ = false;
 
     // Scratch buffers reused across copy callbacks (zero per-token heap allocation).
     std::vector<std::int32_t> ids_buf_;
@@ -1429,6 +1618,8 @@ private:
     std::exception_ptr wave_error_;
 
     bool finalized_ = false;
+    bool post_warmup_vram_audited_ = false;
+    std::uint64_t post_warmup_decode_steps_ = 0;
     HeteroProbeMode probe_mode_ = HeteroProbeMode::paged_all;
     bool all_strong_uma_ = true;
     bool uma_host_hs_override_ = false;

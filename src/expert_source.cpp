@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cerrno>
 #include <charconv>
 #include <cmath>
@@ -1919,21 +1920,33 @@ std::size_t ExpertSource::read_contiguous(std::size_t layer, std::size_t first_e
 
 void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
     try {
-        const char * env_val = std::getenv("PPR_AOS_CACHE");
+        std::string cache_setting;
+        if (const auto * local_rt = active_local_runtime_options();
+            local_rt && local_rt->aos_cache.has_value()) {
+            cache_setting = *local_rt->aos_cache;
+        } else if (const char * env_val = std::getenv("PPR_AOS_CACHE"); env_val && *env_val) {
+            cache_setting = env_val;
+        }
+        std::string cache_lc;
+        cache_lc.reserve(cache_setting.size());
+        for (unsigned char c : cache_setting) {
+            if (!std::isspace(c)) {
+                cache_lc.push_back(static_cast<char>(std::tolower(c)));
+            }
+        }
         bool explicit_mode = false;
         std::string cand_path;
-        if (!env_val || *env_val == '\0' || std::strcmp(env_val, "auto") == 0) {
+        if (cache_lc.empty() || cache_lc == "auto") {
             if (model_path_.empty()) {
                 return;
             }
             cand_path = model_path_ + ".ppr-aos";
-        } else if (std::strcmp(env_val, "off") == 0 ||
-                   std::strcmp(env_val, "0") == 0 ||
-                   std::strcmp(env_val, "none") == 0) {
+        } else if (cache_lc == "off" || cache_lc == "0" ||
+                   cache_lc == "none" || cache_lc == "false") {
             return;
         } else {
             explicit_mode = true;
-            cand_path = env_val;
+            cand_path = cache_setting;
         }
 
         auto warn_fallback = [&](const std::string & reason) {
@@ -2165,12 +2178,28 @@ void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
         // 3) For sidecars <= 256 MiB (or PPR_AOS_VERIFY=full), also verify sidecar weight bytes
         //    at open time; larger sidecars verify per-role XXH64 on every read with GGUF fallback.
         bool force_full_verify = false;
-        if (const char * v_env = std::getenv("PPR_AOS_VERIFY")) {
-            std::string vs(v_env);
-            std::transform(vs.begin(), vs.end(), vs.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            if (vs == "full" || vs == "strict" || vs == "1") {
+        std::string verify_raw;
+        if (const auto * local_rt = active_local_runtime_options();
+            local_rt && local_rt->aos_verify.has_value()) {
+            verify_raw = *local_rt->aos_verify;
+        } else if (const char * v_env = std::getenv("PPR_AOS_VERIFY"); v_env && *v_env) {
+            verify_raw = v_env;
+        }
+        if (!verify_raw.empty()) {
+            std::string vs;
+            vs.reserve(verify_raw.size());
+            for (unsigned char c : verify_raw) {
+                if (!std::isspace(c)) {
+                    vs.push_back(static_cast<char>(std::tolower(c)));
+                }
+            }
+            if (vs == "full" || vs == "strict" || vs == "1" || vs == "true") {
                 force_full_verify = true;
+            } else if (vs != "auto" && vs != "0" && vs != "off" && vs != "false") {
+                std::fprintf(stderr,
+                             "[ppr-aos] warning: ignoring unknown PPR_AOS_VERIFY='%s' "
+                             "(expected auto or full); defaulting to auto\n",
+                             verify_raw.c_str());
             }
         }
 

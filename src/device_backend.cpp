@@ -76,21 +76,52 @@ std::string to_lower_ascii(std::string s) {
     return s;
 }
 
-bool sysfs_card_matches_pci(const std::string & card_dev_dir, const std::string & pci_bus_id) noexcept {
-    if (pci_bus_id.empty()) {
+std::string normalize_pci_bus_id(std::string s) {
+    while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ' || s.back() == '\t')) {
+        s.pop_back();
+    }
+    std::size_t first = 0;
+    while (first < s.size() && (s[first] == ' ' || s[first] == '\t')) {
+        ++first;
+    }
+    if (first > 0) {
+        s.erase(0, first);
+    }
+    s = to_lower_ascii(std::move(s));
+    // Normalize short "bb:dd.f" form to canonical "0000:bb:dd.f".
+    if (s.size() == 7 && s[2] == ':' && s[5] == '.') {
+        s = "0000:" + s;
+    }
+    return s;
+}
+
+std::string read_sysfs_pci_slot_name(const std::string & card_dev_dir) noexcept {
+    try {
+        std::ifstream f(card_dev_dir + "/uevent");
+        std::string line;
+        constexpr const char * kPrefix = "PCI_SLOT_NAME=";
+        const std::size_t plen = std::strlen(kPrefix);
+        while (std::getline(f, line)) {
+            if (line.compare(0, plen, kPrefix) == 0) {
+                return normalize_pci_bus_id(line.substr(plen));
+            }
+        }
+    } catch (...) {
+        return {};
+    }
+    return {};
+}
+
+bool sysfs_card_matches_pci(const std::string & card_dev_dir, const std::string & pci_bus_id,
+                            std::string * card_pci_out = nullptr) noexcept {
+    const std::string card_pci = read_sysfs_pci_slot_name(card_dev_dir);
+    if (card_pci_out) {
+        *card_pci_out = card_pci;
+    }
+    if (pci_bus_id.empty() || card_pci.empty()) {
         return false;
     }
-    const std::string target = to_lower_ascii(pci_bus_id);
-    std::ifstream f(card_dev_dir + "/uevent");
-    std::string line;
-    constexpr const char * kPrefix = "PCI_SLOT_NAME=";
-    const std::size_t plen = std::strlen(kPrefix);
-    while (std::getline(f, line)) {
-        if (line.compare(0, plen, kPrefix) == 0) {
-            return to_lower_ascii(line.substr(plen)) == target;
-        }
-    }
-    return false;
+    return card_pci == normalize_pci_bus_id(pci_bus_id);
 }
 
 bool total_within_2pct(std::uint64_t a, std::uint64_t b) noexcept {
@@ -292,22 +323,24 @@ ResolvedDesktopVramGuard resolve_desktop_vram_guard(DesktopVramGuardMode mode,
     return r;
 }
 
-SysfsVramInfo query_linux_drm_vram_info(const std::string & pci_bus_id,
-                                        std::uint64_t expected_total_bytes) noexcept {
+SysfsVramInfo query_linux_drm_vram_info_in_root(const std::string & drm_root,
+                                                const std::string & pci_bus_id,
+                                                std::uint64_t expected_total_bytes) noexcept {
     SysfsVramInfo best;
     try {
-        DIR * dir = ::opendir("/sys/class/drm");
+        DIR * dir = ::opendir(drm_root.c_str());
         if (!dir) {
             return best;
         }
-        bool exact_pci_found = false;
+        const std::string norm_target_pci = normalize_pci_bus_id(pci_bus_id);
+        std::size_t approx_match_count = 0;
         while (struct dirent * ent = ::readdir(dir)) {
             const char * name = ent->d_name;
             if (std::strncmp(name, "card", 4) != 0 || std::strchr(name, '-') != nullptr ||
                 name[4] < '0' || name[4] > '9') {
                 continue;
             }
-            const std::string dev_dir = std::string("/sys/class/drm/") + name + "/device";
+            const std::string dev_dir = drm_root + "/" + name + "/device";
             std::uint64_t total_b = 0;
             std::uint64_t used_b = 0;
             if (!read_sysfs_u64(dev_dir + "/mem_info_vram_total", total_b) ||
@@ -316,10 +349,17 @@ SysfsVramInfo query_linux_drm_vram_info(const std::string & pci_bus_id,
                 continue;
             }
             const std::uint64_t free_b = total_b > used_b ? (total_b - used_b) : 0;
-            if (!pci_bus_id.empty()) {
-                if (sysfs_card_matches_pci(dev_dir, pci_bus_id)) {
-                    best = {true, total_b, used_b, free_b, name};
-                    exact_pci_found = true;
+            std::string card_pci;
+            if (!norm_target_pci.empty()) {
+                if (sysfs_card_matches_pci(dev_dir, norm_target_pci, &card_pci)) {
+                    best.available = true;
+                    best.total_vram_bytes = total_b;
+                    best.used_vram_bytes = used_b;
+                    best.free_vram_bytes = free_b;
+                    best.card_name = name;
+                    best.pci_bus_id = card_pci;
+                    best.matched_by_pci = true;
+                    best.identity_ambiguous = false;
                     break;
                 }
                 continue;
@@ -328,17 +368,32 @@ SysfsVramInfo query_linux_drm_vram_info(const std::string & pci_bus_id,
                 if (!total_within_2pct(total_b, expected_total_bytes)) {
                     continue;
                 }
+                ++approx_match_count;
+                card_pci = read_sysfs_pci_slot_name(dev_dir);
                 if (!best.available || free_b < best.free_vram_bytes) {
-                    best = {true, total_b, used_b, free_b, name};
+                    best.available = true;
+                    best.total_vram_bytes = total_b;
+                    best.used_vram_bytes = used_b;
+                    best.free_vram_bytes = free_b;
+                    best.card_name = name;
+                    best.pci_bus_id = card_pci;
+                    best.matched_by_pci = false;
                 }
             }
         }
         ::closedir(dir);
-        (void) exact_pci_found;
+        if (best.available && !best.matched_by_pci && approx_match_count > 1) {
+            best.identity_ambiguous = true;
+        }
     } catch (...) {
         return {};
     }
     return best;
+}
+
+SysfsVramInfo query_linux_drm_vram_info(const std::string & pci_bus_id,
+                                        std::uint64_t expected_total_bytes) noexcept {
+    return query_linux_drm_vram_info_in_root("/sys/class/drm", pci_bus_id, expected_total_bytes);
 }
 
 const char * device_stream_kind_name(DeviceStreamKind stream) noexcept {

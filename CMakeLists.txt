@@ -27,6 +27,8 @@ option(PPR_GGML_EXT_METAL_F8_MMID "Enable optional Metal paged F8_E4M3 MUL_MAT_I
 option(PPR_GGML_EXT_VULKAN_ADRENO_Q4K "Enable optional Vulkan Adreno Q4_K workaround (ggml-ext/backends/vulkan, ops)" OFF)
 option(PPR_GGML_EXT_HIP_KV_QUANT_WARM "Enable optional HIP quantized warm KV gather kernel (ggml-ext/backends/hip, ops)" OFF)
 option(PPR_GGML_EXT_CUDA_KV_QUANT_WARM "Enable optional CUDA quantized warm KV gather kernel (ggml-ext/backends/cuda, ops)" OFF)
+option(PPR_GGML_EXT_HIP_FATTN_KV_ROWS "Enable optional HIP FlashAttention kv_rows indirection kernel (ggml-ext/backends/hip, ops)" OFF)
+option(PPR_GGML_EXT_HIP_RDNA3_MMVQ "Enable optional HIP RDNA3/RDNA3.5 MMVQ multi-token tuning & Q4_K/Q5_K 32-bit scales fix (ggml-ext/backends/hip, ops)" OFF)
 
 if(PPR_GGML_EXT_HIP_ASYNC_H2D AND NOT PPR_HIP)
     message(FATAL_ERROR "PPR_GGML_EXT_HIP_ASYNC_H2D=ON requires PPR_HIP=ON")
@@ -49,6 +51,12 @@ endif()
 if(PPR_GGML_EXT_CUDA_KV_QUANT_WARM AND NOT PPR_CUDA)
     message(FATAL_ERROR "PPR_GGML_EXT_CUDA_KV_QUANT_WARM=ON requires PPR_CUDA=ON")
 endif()
+if(PPR_GGML_EXT_HIP_FATTN_KV_ROWS AND NOT PPR_HIP)
+    message(FATAL_ERROR "PPR_GGML_EXT_HIP_FATTN_KV_ROWS=ON requires PPR_HIP=ON")
+endif()
+if(PPR_GGML_EXT_HIP_RDNA3_MMVQ AND NOT PPR_HIP)
+    message(FATAL_ERROR "PPR_GGML_EXT_HIP_RDNA3_MMVQ=ON requires PPR_HIP=ON")
+endif()
 
 if(NOT EXISTS "${PPR_LLAMA_SOURCE}/src/ppr-trace.cpp" OR NOT PPR_ENGINE_COMMIT OR NOT PPR_ENGINE_TREE)
     message(FATAL_ERROR "Use scripts/build-linux-*, scripts/build-macos, or scripts/build-android to prepare the engine and configure the build")
@@ -62,7 +70,7 @@ add_library(ppr-source STATIC src/aos_sidecar.cpp src/expert_source.cpp src/expe
     src/io_uring_ring.cpp src/batch_io_uring.cpp
     src/device_backend.cpp src/pinned_ring.cpp src/device_slot_pool.cpp
     src/hip_device_backend.cpp src/vulkan_device_backend.cpp src/cuda_device_backend.cpp
-    src/kv_budget_broker.cpp src/kv_spill_arena.cpp src/kv_prefix_index.cpp src/kv_paged_pool.cpp src/kv_page_swap.cpp src/kv_b3_codec.cpp src/elastic_kv_tail.cpp src/hotspot_profile.cpp src/spec_adaptive_draft.cpp src/slot_microbatch_sched.cpp src/sha256_port.cpp)
+    src/kv_budget_broker.cpp src/kv_spill_arena.cpp src/kv_prefix_index.cpp src/kv_paged_pool.cpp src/kv_page_swap.cpp src/kv_b3_codec.cpp src/kv_streaming_pool.cpp src/elastic_kv_tail.cpp src/hotspot_profile.cpp src/spec_adaptive_draft.cpp src/slot_microbatch_sched.cpp src/sha256_port.cpp)
 set_target_properties(ppr-source PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(ppr-source PUBLIC include)
 target_compile_options(ppr-source PRIVATE -Wall -Wextra -Wpedantic)
@@ -79,7 +87,9 @@ target_compile_definitions(ppr-source PUBLIC
     PPR_GGML_EXT_METAL_F8_MMID=$<BOOL:${PPR_GGML_EXT_METAL_F8_MMID}>
     PPR_GGML_EXT_VULKAN_ADRENO_Q4K=$<BOOL:${PPR_GGML_EXT_VULKAN_ADRENO_Q4K}>
     PPR_GGML_EXT_HIP_KV_QUANT_WARM=$<BOOL:${PPR_GGML_EXT_HIP_KV_QUANT_WARM}>
-    PPR_GGML_EXT_CUDA_KV_QUANT_WARM=$<BOOL:${PPR_GGML_EXT_CUDA_KV_QUANT_WARM}>)
+    PPR_GGML_EXT_CUDA_KV_QUANT_WARM=$<BOOL:${PPR_GGML_EXT_CUDA_KV_QUANT_WARM}>
+    PPR_GGML_EXT_HIP_FATTN_KV_ROWS=$<BOOL:${PPR_GGML_EXT_HIP_FATTN_KV_ROWS}>
+    PPR_GGML_EXT_HIP_RDNA3_MMVQ=$<BOOL:${PPR_GGML_EXT_HIP_RDNA3_MMVQ}>)
 target_link_libraries(ppr-source PUBLIC ggml-base Threads::Threads)
 
 if(PPR_HIP)
