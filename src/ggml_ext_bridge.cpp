@@ -11,6 +11,9 @@
 #if PPR_GGML_EXT_VULKAN_ASYNC_H2D || PPR_GGML_EXT_VULKAN_ADRENO_Q4K
 #include "ggml-vulkan.h"
 #endif
+#if PPR_GGML_EXT_METAL_TOP_K_ROWS
+#include "ggml-metal.h"
+#endif
 
 #if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
 #include <mach/mach.h>
@@ -20,8 +23,8 @@
 // Compile-time fail-fast contract checks:
 // Enabling any PPR_GGML_EXT_* flag against an unpatched ggml/ tree must fail compilation immediately.
 #if PPR_GGML_EXT_COMMON_SCHED
-#ifndef GGML_PPR_EXT_COMMON_SCHED_ABI
-#error "PPR_GGML_EXT_COMMON_SCHED=ON requires the matching ggml-ext/common/sched-hooks.patch applied to ggml/"
+#if !defined(GGML_PPR_EXT_COMMON_SCHED_ABI) || (GGML_PPR_EXT_COMMON_SCHED_ABI < 1)
+#error "PPR_GGML_EXT_COMMON_SCHED=ON requires ABI >= 1 ggml-ext/common/sched-hooks.patch applied to ggml/"
 #endif
 #endif
 
@@ -85,6 +88,12 @@
 #endif
 #endif
 
+#if PPR_GGML_EXT_METAL_TOP_K_ROWS
+#if !defined(GGML_PPR_EXT_METAL_TOP_K_ROWS_ABI) || (GGML_PPR_EXT_METAL_TOP_K_ROWS_ABI < 1)
+#error "PPR_GGML_EXT_METAL_TOP_K_ROWS=ON requires ABI >= 1 ggml-ext/backends/metal/top-k-rows.patch applied to ggml/"
+#endif
+#endif
+
 namespace ppr::ggml_ext {
 
 const char * profile_name() noexcept {
@@ -110,6 +119,7 @@ const char * profile_name() noexcept {
             if (kCaps.cuda_kv_quant_warm) append("cuda:kv_quant_warm");
             if (kCaps.hip_fattn_kv_rows) append("hip:fattn_kv_rows");
             if (kCaps.hip_rdna3_mmvq) append("hip:rdna3_mmvq");
+            if (kCaps.metal_top_k_rows) append("metal:top_k_rows");
             return s;
         }();
         return kProfile.c_str();

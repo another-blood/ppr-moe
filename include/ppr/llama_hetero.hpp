@@ -436,6 +436,7 @@ struct HeteroExpertStats {
     bool aos_cache_active = false;
     bool aos_direct_io_active = false;
     std::uint64_t aos_reads = 0;
+    std::uint64_t aos_direct_reads = 0;
     std::uint64_t aos_bytes = 0;
     std::uint64_t prefill_direct_reads = 0;
     std::uint64_t prefill_direct_bytes = 0;
@@ -1167,6 +1168,7 @@ private:
         bool cold_cpu_capable = false;
         bool cold_cpu_active = false;
         bool is_metal_uma = false;
+        bool is_adreno_vulkan = false;
         std::vector<std::size_t> owned_layers;
         std::vector<std::size_t> resident_layers;
         std::vector<std::size_t> paged_layers;

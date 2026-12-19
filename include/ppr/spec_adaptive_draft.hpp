@@ -5,6 +5,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace ppr {
 
@@ -251,5 +252,101 @@ SpecAdaptiveDraftMode parse_spec_adaptive_draft_env() noexcept;
 SpecAdaptiveDraftPolicy parse_spec_adaptive_policy_env() noexcept;
 SpecSleepMode parse_spec_sleep_mode_env() noexcept;
 std::uint32_t parse_spec_adaptive_cap_d_env() noexcept;
+
+// v0.6.14: Lightweight EAGLE-3 --spec-auto compatibility validator & metadata-driven
+// external draft VRAM estimator (shared by llama-server and unit tests; 0 ggml/ diff).
+struct Eagle3DraftMeta {
+    bool is_eagle3 = false;
+    bool metadata_invalid = false;
+    std::string metadata_error;
+    std::uint32_t block_count = 0;
+    std::uint32_t n_embd = 0;
+    std::uint32_t n_vocab = 0;
+    std::uint32_t target_hidden_size = 0;
+    bool has_target_hidden_size = false;
+    std::vector<std::int32_t> target_layers;
+    bool has_d2t = false;
+    std::uint32_t d2t_vocab_size = 0;
+    bool d2t_valid_type_shape = true;
+    bool has_own_tok_embd = false;
+    std::uint32_t own_tok_embd_dim0 = 0;
+    std::uint32_t own_tok_embd_rows = 0;
+    bool has_own_output = false;
+    std::uint32_t own_output_dim0 = 0;
+    std::uint32_t own_output_rows = 0;
+    bool fc_checked = false;
+    bool has_fc = false;
+    std::uint32_t fc_dim0 = 0;
+    std::uint32_t fc_dim1 = 0;
+    // Attention / KV / RoPE geometry (populated for EAGLE-3 and general external draft models).
+    std::uint32_t n_head = 0;
+    std::uint32_t n_head_kv = 0;
+    std::uint32_t head_dim_k = 0;
+    std::uint32_t head_dim_v = 0;
+    std::uint32_t n_rot = 0; // 0 = default to head_dim_k
+};
+
+struct Eagle3TargetMeta {
+    std::string arch;
+    std::uint32_t n_layer = 0; // Logical layer count (llama_model_n_layer: excludes NextN, expands loop visits)
+    std::uint32_t n_embd = 0;
+    std::uint32_t n_embd_out = 0; // 0 = same as n_embd
+    std::uint32_t n_vocab = 0;
+    std::uint32_t n_deepstack_layers = 0;
+    std::uint32_t n_layer_decision = 0;
+    bool has_pooling = false;
+    bool arch_supports_layer_inp = false;
+    bool arch_supports_final_nextn = false;
+    bool target_has_tok_embd = true;
+    bool target_has_output = true;
+    bool target_output_vocab_matches = true;
+};
+
+struct Eagle3CompatDecision {
+    bool compatible = false;
+    std::string reason;
+    std::uint32_t distinct_target_layers = 0;
+};
+
+Eagle3CompatDecision validate_eagle3_draft_compat(const Eagle3DraftMeta & draft,
+                                                  const Eagle3TargetMeta & target);
+
+struct ExternalDraftVramEstimateInput {
+    std::uint64_t file_bytes = 0;
+    std::int32_t  n_gpu_layers = -1; // 0 = CPU-only; >=1 places output on GPU + (n_gpu_layers-1) repeating blocks; <0 = all
+    std::uint32_t draft_n_layer = 0; // 0 = unknown (conservative fallback 28)
+    std::uint64_t draft_n_ctx = 4096;
+    std::uint32_t draft_n_head_kv = 0;
+    std::uint32_t draft_head_dim_k = 0;
+    std::uint32_t draft_head_dim_v = 0;
+    double        k_bytes_per_elem = 2.0;
+    double        v_bytes_per_elem = 2.0;
+    bool          is_eagle3 = false;
+    bool          has_own_output = false;
+    bool          has_d2t = false;
+    std::uint32_t d2t_vocab_size = 0;
+    std::uint32_t eagle3_distinct_target_layers = 0;
+    std::uint32_t draft_n_vocab = 0;  // EAGLE-3 uncropped lm_head logits reserve during sched_reserve
+    std::uint32_t draft_n_ubatch = 0; // 0 = inherit target_n_ubatch
+    std::uint32_t target_n_embd = 0;
+    std::uint32_t target_n_ubatch = 512;
+};
+
+struct ExternalDraftVramEstimate {
+    std::uint32_t total_layers = 0;
+    std::uint32_t offloaded_layers = 0; // Offloaded repeating blocks (matches llama-model.cpp:2268)
+    bool          output_on_gpu = false;
+    std::uint64_t weight_bytes = 0;
+    std::uint64_t kv_bytes = 0;
+    std::uint64_t compute_slack_bytes = 0;
+    std::uint64_t target_extract_bytes = 0;
+    std::uint64_t target_shared_output_bytes = 0; // Target-GPU shared lm_head logits when draft is CPU/other-GPU
+    std::uint64_t draft_device_bytes = 0;         // weight + kv + compute_slack on draft GPU
+    std::uint64_t target_other_device_bytes = 0;  // target_extract_bytes + target_shared_output_bytes on target GPU 0
+    std::uint64_t total_same_device_bytes = 0;    // total VRAM on GPU 0 when draft & target share GPU 0 (or draft is CPU)
+};
+
+ExternalDraftVramEstimate estimate_external_draft_vram(
+    const ExternalDraftVramEstimateInput & input) noexcept;
 
 } // namespace ppr

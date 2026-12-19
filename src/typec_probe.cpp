@@ -165,6 +165,7 @@ int main(int argc, char ** argv) {
         vopt.desktop_guard = desktop_guard;
         vopt.safety_headroom_bytes = headroom_mib * 1024ULL * 1024ULL;
         vopt.cs_budget_cap_bytes = vram_cap_mib * 1024ULL * 1024ULL;
+        vopt.is_primary_display_device = (device_index <= 0);
         const auto vbudget = ppr::plan_device_vram_budget(dev_info, *source, vopt);
         if (!vbudget.fits) {
             std::cerr << "{\"ok\":false,\"budget\":" << vbudget.json() << "}\n";

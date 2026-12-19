@@ -917,6 +917,7 @@ void HeteroExperts::launch_cold_nvme_into_lease(std::size_t il, std::size_t dev_
           (use_direct || !async || worker_count_ == 0)));
 #else
         false;
+    (void) workers_fallback_no_pool;
 #endif
     // Structural invariant: NEVER enter the async wave path unless either io_uring is selected
     // OR worker_count_ > 0 is guaranteed to drain wave_remaining_.
@@ -1227,9 +1228,10 @@ void HeteroExperts::wait_cold_nvme_wave(bool rethrow) {
                               got, 0, grp.offset));
                     continue;
                 }
-                record_phase_io(wave_phase_, inf.is_direct, 1, inf.read_len);
+                const std::size_t actual_bytes = static_cast<std::size_t>(cqe.res);
+                record_phase_io(wave_phase_, inf.is_direct, 1, actual_bytes);
                 if (grp.from_aos) {
-                    source_->record_aos_read(1, inf.read_len);
+                    source_->record_aos_read(1, actual_bytes, inf.is_direct);
                 }
                 const unsigned char * base_hot = inf.buf_ptr + inf.head;
                 try {
@@ -1487,15 +1489,21 @@ void HeteroExperts::execute_coalesced_group(std::size_t worker_idx, const Coales
     }
 
     const auto & wb = worker_bounces_[worker_idx < worker_bounces_.size() ? worker_idx : 0];
-    const auto page = static_cast<std::size_t>(source_->page_size());
-    const auto page_mask = static_cast<std::uint64_t>(page - 1);
     const bool use_direct = grp.from_aos
         ? (wave_use_direct_ && source_->aos_direct_io_active())
         : (wave_use_direct_ && source_->has_direct_io());
-    const std::uint64_t read_off = use_direct ? (grp.offset & ~page_mask) : grp.offset;
+#if defined(__APPLE__) && defined(F_NOCACHE)
+    const std::size_t io_align = (grp.from_aos && use_direct)
+        ? std::max<std::size_t>(kAosDefaultAlign, static_cast<std::size_t>(source_->aos_align_bytes()))
+        : static_cast<std::size_t>(source_->page_size());
+#else
+    const std::size_t io_align = static_cast<std::size_t>(source_->page_size());
+#endif
+    const auto align_mask = static_cast<std::uint64_t>(io_align - 1);
+    const std::uint64_t read_off = use_direct ? (grp.offset & ~align_mask) : grp.offset;
     const std::size_t head = static_cast<std::size_t>(grp.offset - read_off);
     const std::size_t need_end = capacity_add(head, grp.span_bytes);
-    const std::size_t read_len = use_direct ? align_up_sz(need_end, page) : grp.span_bytes;
+    const std::size_t read_len = use_direct ? align_up_sz(need_end, io_align) : grp.span_bytes;
 
     // Buffered AoS 0-bounce fast path: read all contiguous roles directly into staging_slot.
     unsigned char * direct_staging_dst = nullptr;
@@ -1597,9 +1605,9 @@ void HeteroExperts::execute_coalesced_group(std::size_t worker_idx, const Coales
                     grp.from_aos ? "HeteroExperts AoS read failed" : "HeteroExperts coalesced read failed",
                     done > head ? done - head : 0, sys_err, grp.offset);
     }
-    record_phase_io(wave_phase_, use_direct, 1, read_len);
+    record_phase_io(wave_phase_, use_direct, 1, done);
     if (grp.from_aos) {
-        source_->record_aos_read(1, read_len);
+        source_->record_aos_read(1, done, use_direct);
     }
 
     const unsigned char * base_hot = io_dst + head;

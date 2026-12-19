@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 
 namespace ppr {
@@ -624,6 +625,299 @@ std::string SpecAdaptiveDraftController::summary_json() const {
         << ",\"ema_exposed_copy_ratio\":" << s.ema_exposed_copy_ratio
         << "}";
     return oss.str();
+}
+
+namespace {
+
+constexpr std::uint64_t kMaxDraftVramBytes = (1ULL << 60);
+
+std::uint64_t sat_add_u64(std::uint64_t a, std::uint64_t b) noexcept {
+    if (a >= kMaxDraftVramBytes || b >= kMaxDraftVramBytes - a) {
+        return kMaxDraftVramBytes;
+    }
+    return a + b;
+}
+
+std::uint64_t sat_mul_u64(std::uint64_t a, std::uint64_t b) noexcept {
+    if (a == 0ULL || b == 0ULL) {
+        return 0ULL;
+    }
+    if (a > kMaxDraftVramBytes / b) {
+        return kMaxDraftVramBytes;
+    }
+    return a * b;
+}
+
+std::uint64_t mul_div_ceil_u64(std::uint64_t a, std::uint32_t num, std::uint32_t den) noexcept {
+    if (a == 0ULL || num == 0U || den == 0U) {
+        return 0ULL;
+    }
+    if (num >= den) {
+        return std::min(a, kMaxDraftVramBytes);
+    }
+    const std::uint64_t q = a / den;
+    const std::uint64_t r = a % den;
+    // r < den <= UINT32_MAX and num < den <= UINT32_MAX, so r * num cannot overflow uint64_t.
+    const std::uint64_t rn = r * static_cast<std::uint64_t>(num);
+    const std::uint64_t rem_term = (rn / den) + ((rn % den) != 0ULL ? 1ULL : 0ULL);
+    return sat_add_u64(sat_mul_u64(q, num), rem_term);
+}
+
+} // namespace
+
+Eagle3CompatDecision validate_eagle3_draft_compat(const Eagle3DraftMeta & draft,
+                                                  const Eagle3TargetMeta & target) {
+    if (draft.metadata_invalid) {
+        return { false, draft.metadata_error.empty() ? "invalid_draft_metadata" : draft.metadata_error, 0U };
+    }
+    if (!draft.is_eagle3) {
+        return { false, "not_eagle3", 0U };
+    }
+    if (draft.block_count != 1U) {
+        return { false, "bad_block_count", 0U };
+    }
+    if (draft.n_embd == 0U) {
+        return { false, "bad_draft_n_embd", 0U };
+    }
+    // P1-02: Enforce positive attention head geometry, equal K/V head width (eagle3.cpp:155),
+    // and valid even RoPE dimension count <= head_dim_k (ggml-cpu/ops.cpp:6516).
+    if (draft.n_head == 0U || draft.n_head_kv == 0U || (draft.n_head % draft.n_head_kv) != 0U) {
+        return { false, "invalid_head_count", 0U };
+    }
+    if (draft.head_dim_k == 0U || draft.head_dim_v == 0U) {
+        return { false, "missing_head_dim", 0U };
+    }
+    if (draft.head_dim_k != draft.head_dim_v) {
+        return { false, "head_dim_mismatch", 0U };
+    }
+    const std::uint32_t eff_rot = (draft.n_rot > 0U) ? draft.n_rot : draft.head_dim_k;
+    if (eff_rot == 0U || eff_rot > draft.head_dim_k || (eff_rot % 2U) != 0U) {
+        return { false, "invalid_rope_dim", 0U };
+    }
+    if (draft.target_layers.size() != 3U) {
+        return { false, "bad_target_layers_count", 0U };
+    }
+    if (!draft.has_target_hidden_size || draft.target_hidden_size == 0U) {
+        return { false, "missing_target_hidden_size", 0U };
+    }
+    if (target.n_layer == 0U || target.n_embd == 0U) {
+        return { false, "invalid_target_meta", 0U };
+    }
+    if (target.has_pooling) {
+        return { false, "target_pooling_unsupported", 0U };
+    }
+    if (target.n_layer_decision > 0U) {
+        return { false, "target_decision_model_unsupported", 0U };
+    }
+    if (draft.target_hidden_size != target.n_embd) {
+        return { false, "target_hidden_size_mismatch", 0U };
+    }
+    if (draft.n_vocab > 0U && target.n_vocab > 0U && draft.n_vocab != target.n_vocab) {
+        return { false, "vocab_size_mismatch", 0U };
+    }
+    if (draft.fc_checked) {
+        if (!draft.has_fc) {
+            return { false, "missing_fc_tensor", 0U };
+        }
+        const std::uint64_t expected_fc_in = 3ULL * static_cast<std::uint64_t>(draft.target_hidden_size);
+        if (static_cast<std::uint64_t>(draft.fc_dim0) != expected_fc_in ||
+            draft.fc_dim1 != draft.n_embd) {
+            return { false, "fc_shape_mismatch", 0U };
+        }
+    }
+    if (!draft.has_own_tok_embd) {
+        if (!target.target_has_tok_embd) {
+            return { false, "missing_shared_tok_embd", 0U };
+        }
+        if (draft.n_embd != target.n_embd) {
+            return { false, "shared_tok_embd_dim_mismatch", 0U };
+        }
+    } else if (draft.own_tok_embd_dim0 > 0U || draft.own_tok_embd_rows > 0U) {
+        if (draft.own_tok_embd_dim0 != draft.n_embd ||
+            (target.n_vocab > 0U && draft.own_tok_embd_rows < target.n_vocab)) {
+            return { false, "own_tok_embd_shape_mismatch", 0U };
+        }
+    }
+    if (draft.has_d2t) {
+        if (!draft.d2t_valid_type_shape || draft.d2t_vocab_size == 0U) {
+            return { false, "invalid_d2t_tensor", 0U };
+        }
+        if (!draft.has_own_output) {
+            return { false, "shared_output_with_d2t_unsupported", 0U };
+        }
+    }
+    if (!draft.has_own_output) {
+        if (!target.target_has_output) {
+            return { false, "missing_shared_output", 0U };
+        }
+        if (draft.n_embd != target.n_embd) {
+            return { false, "shared_output_dim_mismatch", 0U };
+        }
+        if (!target.target_output_vocab_matches) {
+            return { false, "shared_output_vocab_mismatch", 0U };
+        }
+    } else if (draft.own_output_dim0 > 0U || draft.own_output_rows > 0U) {
+        const std::uint32_t expected_rows = draft.has_d2t ? draft.d2t_vocab_size : draft.n_vocab;
+        if (draft.own_output_dim0 != draft.n_embd ||
+            (expected_rows > 0U && draft.own_output_rows != expected_rows)) {
+            return { false, "own_output_shape_mismatch", 0U };
+        }
+    }
+
+    bool needs_layer_inp = false;
+    bool needs_final_nextn = false;
+    bool uses_layer_0 = false;
+    std::int32_t seen[3] = { -1, -1, -1 };
+    std::uint32_t distinct = 0U;
+    for (std::int32_t lid : draft.target_layers) {
+        if (lid < 0 || static_cast<std::uint64_t>(lid) > static_cast<std::uint64_t>(target.n_layer)) {
+            return { false, "target_layer_out_of_range", 0U };
+        }
+        if (lid == 0) {
+            uses_layer_0 = true;
+        }
+        if (static_cast<std::uint32_t>(lid) < target.n_layer) {
+            needs_layer_inp = true;
+        } else {
+            needs_final_nextn = true;
+        }
+        bool dup = false;
+        for (std::uint32_t i = 0U; i < distinct; ++i) {
+            if (seen[i] == lid) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup && distinct < 3U) {
+            seen[distinct++] = lid;
+        }
+    }
+
+    if (uses_layer_0 && target.n_deepstack_layers > 0U) {
+        return { false, "target_deepstack_layer0_unsupported", 0U };
+    }
+    if (needs_layer_inp && !target.arch_supports_layer_inp) {
+        return { false, "target_arch_layer_inp_unsupported", 0U };
+    }
+    if (needs_final_nextn) {
+        if (!target.arch_supports_final_nextn) {
+            return { false, "target_arch_final_nextn_unsupported", 0U };
+        }
+        if (target.n_embd_out > 0U && target.n_embd_out != target.n_embd) {
+            return { false, "target_final_nextn_embd_out_mismatch", 0U };
+        }
+    }
+
+    return { true, "ok", distinct };
+}
+
+ExternalDraftVramEstimate estimate_external_draft_vram(
+    const ExternalDraftVramEstimateInput & input) noexcept {
+    ExternalDraftVramEstimate out{};
+
+    const std::uint32_t layers = (input.draft_n_layer > 0U) ? input.draft_n_layer : 28U;
+    const std::uint32_t total_slots = (layers < UINT32_MAX) ? (layers + 1U) : UINT32_MAX;
+    out.total_layers = layers;
+
+    // P2-04: Match llama-model.cpp:2268 layer placement (n_layer_all repeating blocks + 1 output slot):
+    //   n_gpu_layers == 0            -> output on CPU, 0 repeating blocks on GPU
+    //   n_gpu_layers == 1            -> output on GPU, 0 repeating blocks (and 0 KV) on GPU
+    //   1 < n_gpu_layers <= layers   -> output on GPU, (n_gpu_layers - 1) repeating blocks on GPU
+    //   n_gpu_layers < 0 or >=+1     -> output + all repeating blocks on GPU
+    std::uint32_t offloaded_blocks = layers;
+    std::uint32_t offloaded_slots = total_slots;
+    bool output_on_gpu = true;
+    if (input.n_gpu_layers == 0) {
+        output_on_gpu = false;
+        offloaded_blocks = 0U;
+        offloaded_slots = 0U;
+    } else if (input.n_gpu_layers > 0 && static_cast<std::uint32_t>(input.n_gpu_layers) < total_slots) {
+        output_on_gpu = true;
+        offloaded_slots = static_cast<std::uint32_t>(input.n_gpu_layers);
+        offloaded_blocks = offloaded_slots - 1U;
+    }
+    out.output_on_gpu = output_on_gpu;
+    out.offloaded_layers = offloaded_blocks;
+
+    const std::uint32_t dft_ub = (input.draft_n_ubatch > 0U)
+        ? input.draft_n_ubatch
+        : (input.target_n_ubatch > 0U ? input.target_n_ubatch : 512U);
+    const std::uint64_t base_logits_bytes = (input.draft_n_vocab > 0U)
+        ? sat_mul_u64(sat_mul_u64(input.draft_n_vocab, dft_ub), sizeof(float))
+        : 0ULL;
+    // P1-07: When d2t is present, eagle3.cpp:296-309 keeps [d2t_vocab_size, n_outputs] and
+    // scatter output [1, n_vocab, n_outputs] live simultaneously during ggml_set_rows.
+    const std::uint64_t d2t_proj_bytes = (input.has_d2t && input.d2t_vocab_size > 0U)
+        ? sat_mul_u64(sat_mul_u64(input.d2t_vocab_size, dft_ub), sizeof(float))
+        : 0ULL;
+    const std::uint64_t eagle3_logits_bytes = sat_add_u64(base_logits_bytes, d2t_proj_bytes);
+
+    if (output_on_gpu) {
+        if (input.file_bytes > 0ULL) {
+            if (offloaded_slots >= total_slots) {
+                out.weight_bytes = std::min(input.file_bytes, kMaxDraftVramBytes);
+            } else {
+                out.weight_bytes = mul_div_ceil_u64(input.file_bytes, offloaded_slots, total_slots);
+            }
+        }
+
+        if (offloaded_blocks > 0U && input.draft_n_ctx > 0ULL) {
+            const std::uint64_t kv_dim_k = (input.draft_n_head_kv > 0U && input.draft_head_dim_k > 0U)
+                ? sat_mul_u64(input.draft_n_head_kv, input.draft_head_dim_k)
+                : 1024ULL;
+            const std::uint64_t kv_dim_v = (input.draft_n_head_kv > 0U && input.draft_head_dim_v > 0U)
+                ? sat_mul_u64(input.draft_n_head_kv, input.draft_head_dim_v)
+                : kv_dim_k;
+            const double kb = (std::isfinite(input.k_bytes_per_elem) && input.k_bytes_per_elem > 0.0)
+                ? input.k_bytes_per_elem : 2.0;
+            const double vb = (std::isfinite(input.v_bytes_per_elem) && input.v_bytes_per_elem > 0.0)
+                ? input.v_bytes_per_elem : 2.0;
+            const double kv_d = std::ceil(
+                static_cast<double>(input.draft_n_ctx) *
+                static_cast<double>(offloaded_blocks) *
+                (static_cast<double>(kv_dim_k) * kb + static_cast<double>(kv_dim_v) * vb));
+            if (kv_d > 0.0) {
+                if (!std::isfinite(kv_d) || kv_d >= static_cast<double>(kMaxDraftVramBytes)) {
+                    out.kv_bytes = kMaxDraftVramBytes;
+                } else {
+                    out.kv_bytes = static_cast<std::uint64_t>(kv_d);
+                }
+            }
+        }
+
+        if (input.is_eagle3) {
+            // EAGLE-3 decoder graph does not crop via inp_out_ids before lm_head/d2t scatter, so
+            // ctx_dft's sched_reserve allocates F32 logits (+ d2t projection) plus encoder/decoder
+            // intermediates, backend allocator pool, and ctx_tgt re-reserve slack.
+            out.compute_slack_bytes = sat_add_u64(320ULL << 20, eagle3_logits_bytes);
+        } else {
+            out.compute_slack_bytes = 128ULL << 20;
+        }
+        out.draft_device_bytes = sat_add_u64(sat_add_u64(out.weight_bytes, out.kv_bytes), out.compute_slack_bytes);
+    }
+
+    if (input.is_eagle3 && input.target_n_embd > 0U && input.target_n_ubatch > 0U) {
+        const std::uint32_t distinct = (input.eagle3_distinct_target_layers > 0U)
+            ? std::min<std::uint32_t>(3U, input.eagle3_distinct_target_layers)
+            : 3U;
+        out.target_extract_bytes = sat_mul_u64(
+            sat_mul_u64(distinct, input.target_n_ubatch),
+            sat_mul_u64(input.target_n_embd, sizeof(float)));
+    }
+
+    // P1-07: Shared target lm_head (!has_own_output) runs build_lora_mm(model_other->output, cur)
+    // on the target GPU even when -ngld 0 (CPU draft) or -devd GPU1 (different GPU).
+    if (input.is_eagle3 && !input.has_own_output && base_logits_bytes > 0ULL) {
+        out.target_shared_output_bytes = output_on_gpu
+            ? base_logits_bytes
+            : sat_add_u64(64ULL << 20, base_logits_bytes);
+    }
+
+    out.target_other_device_bytes = sat_add_u64(out.target_extract_bytes, out.target_shared_output_bytes);
+    out.total_same_device_bytes = output_on_gpu
+        ? sat_add_u64(out.draft_device_bytes, out.target_extract_bytes)
+        : out.target_other_device_bytes;
+    return out;
 }
 
 } // namespace ppr

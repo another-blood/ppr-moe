@@ -1,8 +1,18 @@
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 84c4138..589bdb9 100644
+index 84c4138..8668bb5 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -2440,6 +2440,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -341,7 +341,8 @@ std::string common_get_default_local_path(const std::string & url) {
+ }
+ 
+ static bool spec_types_is_default(const common_params & params) {
+-    return params.speculative.types == std::vector<enum common_speculative_type>{COMMON_SPECULATIVE_TYPE_NONE};
++    return !params.speculative.ppr_types_explicit &&
++           params.speculative.types == std::vector<enum common_speculative_type>{COMMON_SPECULATIVE_TYPE_NONE};
+ }
+ 
+ common_models_handler common_models_handler_init(const common_params & params, llama_example curr_ex) {
+@@ -2440,6 +2441,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          ),
          [](common_params & params, const std::string & value) {
              params.cache_type_k = kv_cache_type_from_str(value);
@@ -10,7 +20,7 @@ index 84c4138..589bdb9 100644
          }
      ).set_env("LLAMA_ARG_CACHE_TYPE_K"));
      add_opt(common_arg(
-@@ -2453,6 +2454,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2453,6 +2455,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          ),
          [](common_params & params, const std::string & value) {
              params.cache_type_v = kv_cache_type_from_str(value);
@@ -18,7 +28,7 @@ index 84c4138..589bdb9 100644
          }
      ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
      add_opt(common_arg(
-@@ -4246,6 +4248,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4246,6 +4249,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                  throw std::invalid_argument("invalid value");
              }
              params.speculative.draft.n_max = value;
@@ -26,7 +36,7 @@ index 84c4138..589bdb9 100644
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
      add_opt(common_arg(
-@@ -4380,6 +4383,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4380,6 +4384,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              const auto types_str = string_split<std::string>(value, ',');
              auto types = common_speculative_types_from_names(types_str);
              params.speculative.types.insert(params.speculative.types.end(), types.begin(), types.end());
@@ -34,7 +44,7 @@ index 84c4138..589bdb9 100644
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TYPE"));
      add_opt(common_arg(
-@@ -4390,6 +4394,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4390,6 +4395,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                  throw std::invalid_argument("ngram n-min must be between 0 and 1024 inclusive");
              }
              params.speculative.ngram_mod.n_min = value;
@@ -42,7 +52,7 @@ index 84c4138..589bdb9 100644
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
      add_opt(common_arg(
-@@ -4400,6 +4405,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4400,6 +4406,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                  throw std::invalid_argument("ngram n-max must be between 0 and 1024 inclusive");
              }
              params.speculative.ngram_mod.n_max = value;
@@ -50,7 +60,7 @@ index 84c4138..589bdb9 100644
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
      add_opt(common_arg(
-@@ -4870,6 +4876,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4870,6 +4877,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.speculative.ngram_mod.n_match = 24;
              params.speculative.ngram_mod.n_min = 48;
              params.speculative.ngram_mod.n_max = 64;
@@ -103,11 +113,196 @@ index 84b507d..06fefaf 100644
  
      size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
      float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
+diff --git a/common/preset.cpp b/common/preset.cpp
+index 3d90c24..e2d75cf 100644
+--- a/common/preset.cpp
++++ b/common/preset.cpp
+@@ -368,8 +368,7 @@ struct local_model {
+     std::string path_draft;
+ };
+ 
+-// TODO @ngxson: handle "eagle3-" when it's supported by common_speculative_types_from_gguf()
+-static const char * draft_prefixes[] = { "mtp-", "dspark-", "dflash-" };
++static const char * draft_prefixes[] = { "mtp-", "dspark-", "dflash-", "eagle3-" };
+ 
+ static bool is_mmproj_file(const std::string & fname) {
+     return fname.find("mmproj") != std::string::npos;
+@@ -396,6 +395,7 @@ common_presets common_preset_context::load_from_models_dir(const std::string & m
+         std::filesystem::path first_shard_file;
+         std::filesystem::path mmproj_file;
+         std::filesystem::path draft_file;
++        std::filesystem::path draft_first_shard;
+         std::error_code ec;
+         for (const auto & entry : std::filesystem::directory_iterator(subdir_path)) {
+             if (!entry.is_regular_file(ec)) {
+@@ -408,8 +408,12 @@ common_presets common_preset_context::load_from_models_dir(const std::string & m
+             if (is_mmproj_file(fname)) {
+                 mmproj_file = entry.path();
+             } else if (is_draft_file(fname)) {
+-                if (draft_file.empty()) {
+-                    draft_file = entry.path(); // first sidecar found wins
++                if (fname.find("-00001-of-") != std::string::npos) {
++                    if (draft_first_shard.empty() || fname < draft_first_shard.filename().string()) {
++                        draft_first_shard = entry.path();
++                    }
++                } else if (draft_file.empty() || fname < draft_file.filename().string()) {
++                    draft_file = entry.path();
+                 }
+             } else if (fname.find("-00001-of-") != std::string::npos) {
+                 first_shard_file = entry.path();
+@@ -419,12 +423,13 @@ common_presets common_preset_context::load_from_models_dir(const std::string & m
+         }
+         // single file model
+         const std::filesystem::path & path = first_shard_file.empty() ? model_file : first_shard_file;
++        const std::filesystem::path & dpath = draft_first_shard.empty() ? draft_file : draft_first_shard;
+         if (!path.empty()) {
+             models.push_back({
+                 /* name        */ name,
+                 /* path        */ path.string(),
+                 /* path_mmproj */ mmproj_file.string(), // can be empty
+-                /* path_draft  */ draft_file.string()   // can be empty
++                /* path_draft  */ dpath.string()        // can be empty
+             });
+         }
+     };
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 6c35362..9540436 100644
+index 6c35362..25db8e0 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
-@@ -884,7 +884,8 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+@@ -215,6 +215,11 @@ struct common_speculative_impl {
+     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
+     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
+     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
++
++    // v0.6.14 P2-07: Optional lifecycle hooks for KV seq removal / copy / context shift.
++    virtual void on_seq_rm   (llama_seq_id /*seq_id*/, llama_pos /*p0*/, llama_pos /*p1*/) {}
++    virtual void on_seq_cp   (llama_seq_id /*seq_id_src*/, llama_seq_id /*seq_id_dst*/, llama_pos /*p0*/, llama_pos /*p1*/) {}
++    virtual void on_seq_shift(llama_seq_id /*seq_id*/, llama_pos /*p0*/, llama_pos /*p1*/, llama_pos /*delta*/) {}
+ };
+ 
+ struct common_speculative_impl_draft_simple : public common_speculative_impl {
+@@ -531,6 +536,11 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+     const int32_t * target_layer_ids   = nullptr; // model_dft's extract layer indices
+     uint32_t        target_layer_ids_n = 0;
+ 
++    // v0.6.14: Track enabled target/draft extraction hooks so destructor releases them cleanly.
++    std::vector<uint32_t> enabled_layer_inp_ids;
++    bool                  enabled_tgt_nextn = false;
++    bool                  enabled_dft_nextn = false;
++
+     // [per-seq] deferred boundary state
+     std::vector<std::vector<float>> pending_g_last;
+     std::vector<llama_pos>          pending_pos_last;
+@@ -553,11 +563,20 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+ 
+         auto * ctx_tgt = this->params.ctx_tgt;
+         auto * ctx_dft = this->params.ctx_dft;
+-        GGML_ASSERT(ctx_tgt && ctx_dft && "EAGLE3 requires ctx_tgt and ctx_dft to be set");
++        if (!ctx_tgt || !ctx_dft) {
++            throw std::runtime_error("EAGLE3 requires ctx_tgt and ctx_dft to be set");
++        }
+ 
+         const llama_model * model_dft = llama_get_model(ctx_dft);
+         const llama_model * model_tgt = llama_get_model(ctx_tgt);
+ 
++        // v0.6.14 P2-08 + N-03 + N-05: Validate EVERYTHING authoritatively BEFORE allocating
++        // raw backend sampler chains or mutating ctx_tgt/ctx_dft extraction flags.
++        char val_err[256] = {};
++        if (!llama_ppr_validate_loaded_eagle3(model_tgt, model_dft, ctx_tgt, val_err, sizeof(val_err))) {
++            throw std::runtime_error(std::string("EAGLE3 incompatible draft/target: ") + val_err);
++        }
++
+         target_layer_ids   = llama_model_target_layer_ids  (model_dft);
+         target_layer_ids_n = llama_model_target_layer_ids_n(model_dft);
+         if (target_layer_ids_n != 3) {
+@@ -570,9 +589,24 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+         n_embd_enc = (int32_t) target_layer_ids_n * n_embd_tgt;
+         n_layer_tgt = llama_model_n_layer(model_tgt);
+ 
++        for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
++            if (target_layer_ids[k] < 0 || target_layer_ids[k] > n_layer_tgt) {
++                throw std::runtime_error(
++                    "EAGLE3: target layer id " + std::to_string(target_layer_ids[k]) +
++                    " out of range [0, " + std::to_string(n_layer_tgt) + "]");
++            }
++        }
++
+         batch     = common_batch(ctx_dft);
+         batch_enc = common_batch(ctx_dft);
+ 
++        pending_g_last.assign(n_seq, std::vector<float>(n_embd_dec, 0.0f));
++        pending_pos_last.assign(n_seq, -1);
++
++        verify_g.assign(n_seq, std::vector<float>());
++        verify_pos_first.assign(n_seq, -1);
++        verify_g_rows.assign(n_seq, 0);
++
+         smpls.resize(n_seq);
+         for (auto & s : smpls) {
+             common_params_sampling sparams;
+@@ -582,7 +616,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+             s.reset(common_sampler_init(llama_get_model(ctx_dft), sparams));
+         }
+ 
+-        // offload draft sampling to the backend
++        // All throwing validation & container allocations succeeded; now attach backend chains & hooks.
+         backend_chains.assign(n_seq, nullptr);
+         if (this->params.backend_sampling) {
+             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+@@ -601,28 +635,42 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+         // turn on extraction of the target layers' hidden states
+         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+             if (target_layer_ids[k] < n_layer_tgt) {
+-                llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
++                const uint32_t lid = (uint32_t) target_layer_ids[k];
++                llama_set_embeddings_layer_inp(ctx_tgt, lid, true);
++                if (std::find(enabled_layer_inp_ids.begin(), enabled_layer_inp_ids.end(), lid) == enabled_layer_inp_ids.end()) {
++                    enabled_layer_inp_ids.push_back(lid);
++                }
+             } else if (target_layer_ids[k] == n_layer_tgt) {
+                 llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ false);
+-            } else {
+-                GGML_ABORT("EAGLE3: target layer id %d exceeds target n_layer %d", target_layer_ids[k], n_layer_tgt);
++                enabled_tgt_nextn = true;
+             }
+         }
+ 
+         // turn on extraction of the draft model's pre-norm hidden state
+         // (used both for the encoder output g_embd and the decoder pre-norm output).
+         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);
+-
+-        pending_g_last.assign(n_seq, std::vector<float>(n_embd_dec, 0.0f));
+-        pending_pos_last.assign(n_seq, -1);
+-
+-        verify_g.assign(n_seq, std::vector<float>());
+-        verify_pos_first.assign(n_seq, -1);
+-        verify_g_rows.assign(n_seq, 0);
++        enabled_dft_nextn = true;
+     }
+ 
+     ~common_speculative_impl_draft_eagle3() override {
++        auto * ctx_tgt = this->params.ctx_tgt;
++        if (ctx_tgt) {
++            for (const uint32_t lid : enabled_layer_inp_ids) {
++                llama_set_embeddings_layer_inp(ctx_tgt, lid, false);
++            }
++            if (enabled_tgt_nextn) {
++                llama_set_embeddings_nextn(ctx_tgt, false, /*masked*/ false);
++            }
++        }
++        enabled_layer_inp_ids.clear();
++        enabled_tgt_nextn = false;
++
+         auto * ctx_dft = this->params.ctx_dft;
++        if (enabled_dft_nextn && ctx_dft) {
++            llama_set_embeddings_nextn(ctx_dft, false, /*masked*/ true);
++        }
++        enabled_dft_nextn = false;
++
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) backend_chains.size(); ++seq_id) {
+             if (backend_chains[seq_id] == nullptr) {
+                 continue;
+@@ -884,7 +932,8 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
  
                  result.push_back(id);
  
@@ -117,7 +312,104 @@ index 6c35362..9540436 100644
                      drafting[seq_id] = false;
                      n_drafting--;
                      continue;
-@@ -2397,7 +2398,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -934,6 +983,14 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+         std::memcpy(pending_g_last[seq_id].data(),
+                     verify_g[seq_id].data() + (size_t) i_g * n_embd_dec,
+                     (size_t) n_embd_dec * sizeof(float));
++
++        // v0.6.14: Purge any speculative draft token already written at >= pending_pos_last
++        // during process() so chained drafters (e.g. ngram-mod,draft-eagle3) or D=0 sleep
++        // steps that bypass draft-eagle3::draft() cleanly bridge the corrected token in the
++        // next process() call instead of preserving rejected KV at pending_pos_last.
++        if (params.ctx_dft != nullptr && pending_pos_last[seq_id] >= 0) {
++            llama_memory_seq_rm(llama_get_memory(params.ctx_dft), seq_id, pending_pos_last[seq_id], -1);
++        }
+     }
+ 
+     // we only need to stash the deferred boundary's g_embd row for recurrent/hybrid targets:
+@@ -978,6 +1035,81 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+         pending_g_last[seq_id].resize(n_embd_dec);
+         std::memcpy(pending_g_last[seq_id].data(), data.data() + sizeof(llama_pos), (size_t) n_embd_dec * sizeof(float));
+     }
++
++    void on_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) override {
++        auto invalidate = [&](llama_seq_id s) {
++            pending_pos_last[s] = -1;
++            verify_pos_first[s] = -1;
++            verify_g_rows[s]    = 0;
++        };
++        if (seq_id < 0) {
++            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
++                invalidate(s);
++            }
++            return;
++        }
++        if (seq_id >= (llama_seq_id) n_seq) {
++            return;
++        }
++        const llama_pos p0_eff = p0 < 0 ? 0 : p0;
++        const llama_pos pp = pending_pos_last[seq_id];
++        if (pp >= 0 && pp >= p0_eff && (p1 < 0 || pp < p1)) {
++            invalidate(seq_id);
++        } else if (verify_g_rows[seq_id] > 0) {
++            const llama_pos vf = verify_pos_first[seq_id];
++            const llama_pos vl = vf + verify_g_rows[seq_id] - 1;
++            if (vl >= p0_eff && (p1 < 0 || vf < p1)) {
++                verify_pos_first[seq_id] = -1;
++                verify_g_rows[seq_id]    = 0;
++            }
++        }
++    }
++
++    void on_seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override {
++        if (seq_id_dst < 0 || seq_id_dst >= (llama_seq_id) n_seq) {
++            return;
++        }
++        if (seq_id_src < 0 || seq_id_src >= (llama_seq_id) n_seq) {
++            pending_pos_last[seq_id_dst] = -1;
++            verify_pos_first[seq_id_dst] = -1;
++            verify_g_rows[seq_id_dst]    = 0;
++            return;
++        }
++        const llama_pos p0_eff = p0 < 0 ? 0 : p0;
++        const llama_pos pp = pending_pos_last[seq_id_src];
++        if (pp >= 0 && pp >= p0_eff && (p1 < 0 || pp < p1)) {
++            pending_pos_last[seq_id_dst] = pp;
++            pending_g_last[seq_id_dst]   = pending_g_last[seq_id_src];
++            verify_pos_first[seq_id_dst] = verify_pos_first[seq_id_src];
++            verify_g_rows[seq_id_dst]    = verify_g_rows[seq_id_src];
++            verify_g[seq_id_dst]         = verify_g[seq_id_src];
++        } else {
++            pending_pos_last[seq_id_dst] = -1;
++            verify_pos_first[seq_id_dst] = -1;
++            verify_g_rows[seq_id_dst]    = 0;
++        }
++    }
++
++    void on_seq_shift(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) override {
++        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq || delta == 0) {
++            return;
++        }
++        const llama_pos p0_eff = p0 < 0 ? 0 : p0;
++        const llama_pos pp = pending_pos_last[seq_id];
++        if (pp >= 0 && pp >= p0_eff && (p1 < 0 || pp < p1)) {
++            const llama_pos np = pp + delta;
++            pending_pos_last[seq_id] = np >= 0 ? np : -1;
++        }
++        if (verify_g_rows[seq_id] > 0) {
++            const llama_pos vf = verify_pos_first[seq_id];
++            if (vf >= p0_eff && (p1 < 0 || vf < p1) && (vf + delta) >= 0) {
++                verify_pos_first[seq_id] = vf + delta;
++            } else {
++                verify_pos_first[seq_id] = -1;
++                verify_g_rows[seq_id]    = 0;
++            }
++        }
++    }
+ };
+ 
+ // DFlash: block-diffusion drafting with a draft-side KV cache injection
+@@ -2397,7 +2529,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                      dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                  }
  
@@ -127,7 +419,7 @@ index 6c35362..9540436 100644
                      drafting[seq_id] = false;
                      n_drafting--;
                      continue;
-@@ -2695,16 +2697,26 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+@@ -2695,16 +2828,26 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
              sinfo.i_last = cur_len - n;
          }
  
@@ -157,7 +449,7 @@ index 6c35362..9540436 100644
                      result.clear();
                      return;
                  }
-@@ -2928,6 +2940,10 @@ struct common_speculative {
+@@ -2928,6 +3071,10 @@ struct common_speculative {
      // which implementaion was used for a given seq_id
      std::vector<common_speculative_impl *> impl_last;
  
@@ -168,7 +460,29 @@ index 6c35362..9540436 100644
      std::vector<double> synth_probs;
  };
  
-@@ -3526,10 +3542,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3037,8 +3184,20 @@ std::vector<common_speculative_type> common_speculative_types_from_gguf(const st
+     }
+ 
+     const std::string arch = gguf_get_val_str(gguf_ctx.get(), arch_id);
++    if (arch == "eagle3") {
++        const auto type = COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3;
++        SPC_INF("auto-detected speculative type '%s' from the draft model metadata\n", common_speculative_type_to_str(type).c_str());
++        return { type };
++    }
+     if (arch != "dflash") {
+-        const uint32_t block_count = gguf_get_val_u32(gguf_ctx.get(), gguf_find_key(gguf_ctx.get(), (arch + ".block_count").c_str()));
++        const int64_t bc_id = gguf_find_key(gguf_ctx.get(), (arch + ".block_count").c_str());
++        if (bc_id < 0 || gguf_get_kv_type(gguf_ctx.get(), bc_id) != GGUF_TYPE_UINT32) {
++            return {};
++        }
++        const uint32_t block_count = gguf_get_val_u32(gguf_ctx.get(), bc_id);
++        if (block_count == 0u) {
++            return {};
++        }
+ 
+         if (gguf_find_tensor(gguf_ctx.get(), ("blk." + std::to_string(block_count - 1) + ".nextn.eh_proj.weight").c_str()) >= 0) {
+             return { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+@@ -3526,10 +3685,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
      }
  
      common_speculative_ptr result(new common_speculative {
@@ -184,7 +498,7 @@ index 6c35362..9540436 100644
      });
  
      const int32_t n_max_configured = common_speculative_n_max(&params);
-@@ -3603,6 +3620,34 @@ bool common_speculative_process(common_speculative * spec, const common_batch &
+@@ -3603,6 +3763,34 @@ bool common_speculative_process(common_speculative * spec, const common_batch &
      return result;
  }
  
@@ -219,7 +533,7 @@ index 6c35362..9540436 100644
  void common_speculative_draft(common_speculative * spec) {
      if (spec == nullptr) {
          return;
-@@ -3613,10 +3658,13 @@ void common_speculative_draft(common_speculative * spec) {
+@@ -3613,10 +3801,13 @@ void common_speculative_draft(common_speculative * spec) {
      {
          int n_drafting = 0;
  
@@ -234,7 +548,7 @@ index 6c35362..9540436 100644
                  n_drafting++;
              }
          }
-@@ -3626,8 +3674,35 @@ void common_speculative_draft(common_speculative * spec) {
+@@ -3626,8 +3817,35 @@ void common_speculative_draft(common_speculative * spec) {
          }
      }
  
@@ -271,7 +585,7 @@ index 6c35362..9540436 100644
              common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
              impl->draft(dparams);
              impl->n_call_draft++;
-@@ -3637,6 +3712,13 @@ void common_speculative_draft(common_speculative * spec) {
+@@ -3637,6 +3855,13 @@ void common_speculative_draft(common_speculative * spec) {
  
          for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
              auto & dp = dparams[seq_id];
@@ -285,7 +599,7 @@ index 6c35362..9540436 100644
  
              if (!dp.drafting) {
                  continue;
-@@ -3648,19 +3730,22 @@ void common_speculative_draft(common_speculative * spec) {
+@@ -3648,19 +3873,22 @@ void common_speculative_draft(common_speculative * spec) {
              if (dp.drafting && !result.empty()) {
                  dp.drafting = false;
  
@@ -313,7 +627,7 @@ index 6c35362..9540436 100644
                      SPC_DBG("called impl %s, hist size = %zu, call_count = %zu, gen = %zu\n",
                              common_speculative_type_to_str(impl.get()->type).c_str(), dp.prompt->size(),
                              impl.get()->n_call_draft, result.size());
-@@ -3670,7 +3755,13 @@ void common_speculative_draft(common_speculative * spec) {
+@@ -3670,7 +3898,13 @@ void common_speculative_draft(common_speculative * spec) {
  
                      impl->n_gen_drafts++;
                      impl->n_gen_tokens += result.size();
@@ -327,7 +641,7 @@ index 6c35362..9540436 100644
              }
  
              if (dp.drafting) {
-@@ -3690,6 +3781,8 @@ void common_speculative_draft(common_speculative * spec) {
+@@ -3690,6 +3924,8 @@ void common_speculative_draft(common_speculative * spec) {
          if (dp.drafting) {
              dp.drafting = false;
          }
@@ -336,8 +650,42 @@ index 6c35362..9540436 100644
      }
  }
  
+@@ -3754,6 +3990,33 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
+     }
+ }
+ 
++void common_speculative_on_seq_rm(common_speculative * spec, llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
++    if (spec == nullptr) {
++        return;
++    }
++    for (auto & impl : spec->impls) {
++        impl->on_seq_rm(seq_id, p0, p1);
++    }
++}
++
++void common_speculative_on_seq_cp(common_speculative * spec, llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
++    if (spec == nullptr) {
++        return;
++    }
++    for (auto & impl : spec->impls) {
++        impl->on_seq_cp(seq_id_src, seq_id_dst, p0, p1);
++    }
++}
++
++void common_speculative_on_seq_shift(common_speculative * spec, llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) {
++    if (spec == nullptr) {
++        return;
++    }
++    for (auto & impl : spec->impls) {
++        impl->on_seq_shift(seq_id, p0, p1, delta);
++    }
++}
++
+ void common_speculative_print_stats(const common_speculative * spec) {
+     if (spec == nullptr) {
+         return;
 diff --git a/common/speculative.h b/common/speculative.h
-index 949114f..8d34ce4 100644
+index 949114f..62cc6cb 100644
 --- a/common/speculative.h
 +++ b/common/speculative.h
 @@ -79,6 +79,12 @@ struct common_speculative_draft_params {
@@ -367,8 +715,20 @@ index 949114f..8d34ce4 100644
  // informs the speculative context that n_accepted tokens were accepted by the target model
  void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
  
+@@ -99,6 +112,11 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t
+ bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
+ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
+ 
++// v0.6.14 P2-07: Notify stateful drafters (e.g. EAGLE-3 deferred boundary) of KV seq lifecycle ops.
++void common_speculative_on_seq_rm   (common_speculative * spec, llama_seq_id seq_id, llama_pos p0, llama_pos p1);
++void common_speculative_on_seq_cp   (common_speculative * spec, llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1);
++void common_speculative_on_seq_shift(common_speculative * spec, llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta);
++
+ // print statistics about the speculative decoding
+ void common_speculative_print_stats(const common_speculative * spec);
+ 
 diff --git a/include/llama.h b/include/llama.h
-index 3fb2bb3..833379c 100644
+index 3fb2bb3..cd54159 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -366,6 +366,7 @@ extern "C" {
@@ -444,7 +804,7 @@ index 3fb2bb3..833379c 100644
  
          // [EXPERIMENTAL]
          // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
-@@ -1139,6 +1182,242 @@ extern "C" {
+@@ -1139,6 +1182,255 @@ extern "C" {
      // Set abort callback
      LLAMA_API void llama_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);
  
@@ -642,6 +1002,7 @@ index 3fb2bb3..833379c 100644
 +    };
 +
 +    LLAMA_API void     llama_ppr_set_next_context_spec_hint(uint32_t max_draft_tokens, uint64_t draft_vram_reserve_bytes);
++    LLAMA_API void     llama_ppr_set_next_context_spec_target_vram_reserve(uint64_t target_vram_reserve_bytes);
 +    LLAMA_API void     llama_ppr_set_next_context_spec_draft_device(int32_t device_index);
 +    LLAMA_API void     llama_ppr_set_next_context_spec_draft_kv_types(enum ggml_type type_k, enum ggml_type type_v);
 +    LLAMA_API void     llama_ppr_set_next_context_spec_auto_yield(bool allow_yield);
@@ -650,6 +1011,18 @@ index 3fb2bb3..833379c 100644
 +    LLAMA_API int32_t  llama_ppr_get_spec_auto_yield_state(const struct llama_context * ctx);
 +    // v0.6.6 Review P1-2: Authoritative engine capability query for LLM_GRAPH_TYPE_DECODER_MTP.
 +    LLAMA_API bool     llama_ppr_arch_supports_mtp(const char * arch_name, uint32_t n_layer_nextn);
++    // v0.6.14: Authoritative b13362 engine capability query for EAGLE-3 target hidden-state extraction
++    // (t_layer_inp[il] for id < n_layer; unmasked [n_embd, n_tokens] t_h_nextn for id == n_layer).
++    LLAMA_API bool     llama_ppr_arch_supports_eagle3(const char * arch_name,
++            bool requires_layer_inp, bool requires_final_nextn);
++    // v0.6.14: Authoritative post-load EAGLE-3 compatibility validation against live model_tgt, model_dft,
++    // and ctx_tgt (arch, logical n_layer, head/RoPE geometry, shared/own tok_embd & output, d2t type/shape/range,
++    // DeepStack layer-0, decision head, n_embd_out, pooling). Returns true iff safe to initialize EAGLE-3.
++    LLAMA_API bool     llama_ppr_validate_loaded_eagle3(
++            const struct llama_model   * model_tgt,
++            const struct llama_model   * model_dft,
++            const struct llama_context * ctx_tgt,
++            char * err_buf, size_t err_buf_size);
 +    LLAMA_API uint32_t llama_ppr_get_spec_max_draft(const struct llama_context * ctx);
 +    // Static reserved PPR fast-path capacity cap (independent of per-slot sleep state; 0 = no PPR fast-path cap).
 +    LLAMA_API uint32_t llama_ppr_get_spec_static_cap(const struct llama_context * ctx);
@@ -688,7 +1061,7 @@ index 3fb2bb3..833379c 100644
      // This is automatically done when using one of the functions below to obtain the computation results
      // and is not necessary to call it explicitly in most cases
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 0bbc7d7..cb898e6 100644
+index 0bbc7d7..74700f6 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -6,7 +6,12 @@
@@ -704,7 +1077,7 @@ index 0bbc7d7..cb898e6 100644
  #include "llama-mmap.h"
  #include "llama-model.h"
  #include "llama-moe-cache.h"
-@@ -15,15 +20,65 @@
+@@ -15,15 +20,66 @@
  #include "llama.h"
  
  #include "ppr-trace.h"
@@ -763,6 +1136,7 @@ index 0bbc7d7..cb898e6 100644
 +// (read-only during no_alloc fit probes; consumed only by the real allocating default llama_context).
 +static thread_local uint32_t  g_ppr_thread_spec_max_draft = 0;
 +static thread_local uint64_t  g_ppr_thread_spec_draft_vram_reserve = 0;
++static thread_local uint64_t  g_ppr_thread_spec_target_vram_reserve = 0;
 +static thread_local int32_t   g_ppr_thread_spec_draft_vram_device = 0;
 +static thread_local ggml_type g_ppr_thread_spec_draft_type_k = GGML_TYPE_COUNT;
 +static thread_local ggml_type g_ppr_thread_spec_draft_type_v = GGML_TYPE_COUNT;
@@ -770,7 +1144,7 @@ index 0bbc7d7..cb898e6 100644
  
  //
  // llama_context
-@@ -216,6 +271,11 @@ llama_context::llama_context(
+@@ -216,6 +272,11 @@ llama_context::llama_context(
      cparams.embeddings_nextn        = false;
      cparams.embeddings_nextn_masked = false;
      cparams.offload_kqv             = params.offload_kqv;
@@ -782,7 +1156,7 @@ index 0bbc7d7..cb898e6 100644
      cparams.no_perf                 = params.no_perf;
  
      // +1: id n_layer() taps the output of the last layer ("input" of the head)
-@@ -336,6 +396,44 @@ llama_context::llama_context(
+@@ -336,6 +397,44 @@ llama_context::llama_context(
      cparams.flash_attn = params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED;
      cparams.auto_fa    = params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO;
  
@@ -827,7 +1201,7 @@ index 0bbc7d7..cb898e6 100644
      // the KV cache is shared with ctx_other, so follow its flash attention setting instead of resolving it here:
      // the probe disables it when the layers and the shared KV are on different devices, which breaks a quantized V cache
      if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
-@@ -549,6 +647,95 @@ llama_context::llama_context(
+@@ -549,6 +648,95 @@ llama_context::llama_context(
              }
          }
  
@@ -923,7 +1297,7 @@ index 0bbc7d7..cb898e6 100644
          llama_set_abort_callback(this, params.abort_callback, params.abort_callback_data);
  
          // graph outputs buffer
-@@ -565,117 +752,1772 @@ llama_context::llama_context(
+@@ -565,102 +753,1765 @@ llama_context::llama_context(
  
      // init the memory module
      if (!hparams.vocab_only) {
@@ -947,20 +1321,28 @@ index 0bbc7d7..cb898e6 100644
 +        std::uint64_t auto_plan_disk_staging_cap_bytes = 0ULL;
 +        ggml_type eff_type_k = params.type_k;
 +        ggml_type eff_type_v = params.type_v;
-+        auto is_uma_gpu_dev_ctx = [](ggml_backend_dev_t dev) -> bool {
++        auto is_macos_metal_uma_dev_ctx = [](ggml_backend_dev_t dev) -> bool {
 +            if (!dev) {
 +                return false;
-+            }
-+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-+                return true;
 +            }
 +#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
 +            const char * dname = ggml_backend_dev_name(dev);
 +            if (dname && (std::strncmp(dname, "MTL", 3) == 0 || std::strncmp(dname, "Metal", 5) == 0)) {
 +                return true;
 +            }
++#else
++            (void) dev;
 +#endif
 +            return false;
++        };
++        auto is_uma_gpu_dev_ctx = [&](ggml_backend_dev_t dev) -> bool {
++            if (!dev) {
++                return false;
++            }
++            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
++                return true;
++            }
++            return is_macos_metal_uma_dev_ctx(dev);
 +        };
 +        auto resolve_auto_driver_reserve_ctx = [](ggml_backend_dev_t dev, bool dev_is_uma, uint64_t explicit_res) -> uint64_t {
 +            if (explicit_res > 0) {
@@ -989,6 +1371,7 @@ index 0bbc7d7..cb898e6 100644
 +        {
 +            uint32_t  spec_max_draft = params.ppr_spec_max_draft;
 +            uint64_t  draft_vram_res = params.ppr_spec_draft_vram_reserve;
++            uint64_t  target_vram_res = 0;
 +            int32_t   draft_vram_dev = params.ppr_spec_draft_vram_device;
 +            ggml_type draft_type_k   = GGML_TYPE_COUNT;
 +            ggml_type draft_type_v   = GGML_TYPE_COUNT;
@@ -1003,12 +1386,14 @@ index 0bbc7d7..cb898e6 100644
 +                } else if (draft_vram_res == 0 && g_ppr_thread_spec_draft_vram_device < 0) {
 +                    draft_vram_dev = g_ppr_thread_spec_draft_vram_device;
 +                }
++                target_vram_res = g_ppr_thread_spec_target_vram_reserve;
 +                draft_type_k = g_ppr_thread_spec_draft_type_k;
 +                draft_type_v = g_ppr_thread_spec_draft_type_v;
 +                spec_auto_yield_allowed = g_ppr_thread_spec_auto_yield_allowed;
 +                if (!model.no_alloc()) {
 +                    g_ppr_thread_spec_max_draft = 0;
 +                    g_ppr_thread_spec_draft_vram_reserve = 0;
++                    g_ppr_thread_spec_target_vram_reserve = 0;
 +                    g_ppr_thread_spec_draft_vram_device = 0;
 +                    g_ppr_thread_spec_draft_type_k = GGML_TYPE_COUNT;
 +                    g_ppr_thread_spec_draft_type_v = GGML_TYPE_COUNT;
@@ -1017,6 +1402,7 @@ index 0bbc7d7..cb898e6 100644
 +            }
 +            cparams.ppr_spec_max_draft = std::min<uint32_t>(spec_max_draft, 15U);
 +            cparams.ppr_spec_draft_vram_reserve = draft_vram_res;
++            cparams.ppr_spec_target_vram_reserve = target_vram_res;
 +            cparams.ppr_spec_draft_vram_device = draft_vram_dev;
 +            cparams.ppr_spec_draft_type_k = draft_type_k;
 +            cparams.ppr_spec_draft_type_v = draft_type_v;
@@ -1283,8 +1669,10 @@ index 0bbc7d7..cb898e6 100644
 +                    gb.device_index = static_cast<int>(d);
 +                    gb.env_class = d_igpu ? ppr::EnvClass::type_b : ppr::EnvClass::type_c;
 +                    gb.live_free_pre_kv_bytes = d_free;
-+                    // Iron Rule: ONLY primary display GPU (d == 0) carries desktop safety headroom; secondary cards = 0!
-+                    gb.safety_headroom_bytes = (d == 0 && !d_igpu)
++                    // Iron Rule: ONLY primary display GPU (d == 0) carries desktop safety headroom;
++                    // secondary cards = 0. Apple Silicon Metal UMA uses its 512 MiB / max_pct guard
++                    // (aligned with HeteroExperts); Linux GTT UMA keeps 0 here (OS reserve via host_usable).
++                    gb.safety_headroom_bytes = (d == 0 && (!d_igpu || is_macos_metal_uma_dev_ctx(gpu_devs[d])))
 +                        ? ppr::compute_effective_desktop_headroom(guard, sample_gpu_total_bytes(d), desktop_max_pct)
 +                        : 0ULL;
 +                    gb.driver_misc_reserve_bytes = resolve_auto_driver_reserve_ctx(
@@ -1446,7 +1834,7 @@ index 0bbc7d7..cb898e6 100644
 +
 +            const uint64_t est_ws = std::min<uint64_t>(est_ws_base, live_free_pre_kv / 4ULL);
 +
-+            const uint64_t eff_headroom_d0 = (has_gpu && !is_igpu)
++            const uint64_t eff_headroom_d0 = (has_gpu && (!is_igpu || is_macos_metal_uma_dev_ctx(gpu_devs[0])))
 +                ? ppr::compute_effective_desktop_headroom(guard, sample_gpu_total_bytes(0), desktop_max_pct)
 +                : 0ULL;
 +            const uint64_t auto_driver_d0 = has_gpu
@@ -1488,7 +1876,19 @@ index 0bbc7d7..cb898e6 100644
 +                    ain.driver_misc_reserve_bytes = ppr::capacity_add(
 +                        ain.driver_misc_reserve_bytes, cparams.ppr_spec_draft_vram_reserve);
 +                }
-+            } else if (has_gpu && cparams.ppr_spec_draft_vram_device == -2 && hparams.n_layer_nextn > 0) {
++            }
++            if (has_gpu && cparams.ppr_spec_target_vram_reserve > 0) {
++                if (is_multi_gpu) {
++                    if (!per_gpu_budgets.empty()) {
++                        per_gpu_budgets[0].driver_misc_reserve_bytes = ppr::capacity_add(
++                            per_gpu_budgets[0].driver_misc_reserve_bytes, cparams.ppr_spec_target_vram_reserve);
++                    }
++                } else {
++                    ain.driver_misc_reserve_bytes = ppr::capacity_add(
++                        ain.driver_misc_reserve_bytes, cparams.ppr_spec_target_vram_reserve);
++                }
++            }
++            if (has_gpu && cparams.ppr_spec_draft_vram_device == -2 && hparams.n_layer_nextn > 0) {
 +                // v0.6.5 Review P1-2: Also account for built-in MTP NextN KV/h_nextn/compute reserve
 +                // during startup plan_kv_auto using the draft context's actual cache_type_k/v (default F16).
 +                const ggml_type mtp_tk = (cparams.ppr_spec_draft_type_k != GGML_TYPE_COUNT)
@@ -1796,7 +2196,8 @@ index 0bbc7d7..cb898e6 100644
 +                const std::string prev_reason = auto_plan.reason;
 +                const bool had_model_draft_reserve =
 +                    (cparams.ppr_spec_draft_vram_device == -2) ||
-+                    (cparams.ppr_spec_draft_vram_reserve > 0ULL);
++                    (cparams.ppr_spec_draft_vram_reserve > 0ULL) ||
++                    (cparams.ppr_spec_target_vram_reserve > 0ULL);
 +                bool resolved_stage1 = false;
 +                if (had_model_draft_reserve) {
 +                    ppr::KvAutoPlanInput ain_ngram = ain;
@@ -1809,6 +2210,7 @@ index 0bbc7d7..cb898e6 100644
 +                    if (ngram_plan.feasible) {
 +                        auto_plan = ngram_plan;
 +                        cparams.ppr_spec_draft_vram_reserve = 0;
++                        cparams.ppr_spec_target_vram_reserve = 0;
 +                        cparams.ppr_spec_draft_vram_device = 0;
 +                        cparams.ppr_spec_auto_yield_state = 1;
 +                        resolved_stage1 = true;
@@ -1834,6 +2236,7 @@ index 0bbc7d7..cb898e6 100644
 +                        ain.speculative_enabled = false;
 +                        cparams.ppr_spec_max_draft = 0;
 +                        cparams.ppr_spec_draft_vram_reserve = 0;
++                        cparams.ppr_spec_target_vram_reserve = 0;
 +                        cparams.ppr_spec_draft_vram_device = 0;
 +                        cparams.ppr_spec_auto_yield_state = 2;
 +                        std::fprintf(
@@ -2016,10 +2419,6 @@ index 0bbc7d7..cb898e6 100644
 +                }
  
 -        sampling.token_ids_full_vocab.resize(n_vocab);
--        for (int i = 0; i < n_vocab; ++i) {
--            sampling.token_ids_full_vocab[i] = i;
--        }
--    }
 +                const auto desktop_probe = ppr::probe_desktop_environment();
 +                const auto guard = ppr::resolve_desktop_vram_guard(
 +                    ppr_rt.desktop_vram_guard, desktop_probe, 0ULL);
@@ -2048,9 +2447,10 @@ index 0bbc7d7..cb898e6 100644
 +                    sp1.device_index = static_cast<int>(d);
 +                    sp1.live_free_pre_kv_bytes = live_free_pre_kv;
 +                    sp1.env_class = is_igpu ? ppr::EnvClass::type_b : ppr::EnvClass::type_c;
-+                    sp1.guard_active = (d == 0 && !is_igpu) && guard.guard_active;
-+                    // Primary discrete display GPU only; UMA and secondary GPUs do not deduct desktop headroom.
-+                    sp1.safety_headroom_bytes = (d == 0 && !is_igpu)
++                    const bool d_carries_desktop_headroom = (d == 0 && (!is_igpu || is_macos_metal_uma_dev_ctx(gpu_dev)));
++                    sp1.guard_active = d_carries_desktop_headroom && guard.guard_active;
++                    // Primary display GPU (discrete or Apple Silicon Metal UMA); Linux GTT UMA and secondary GPUs keep 0.
++                    sp1.safety_headroom_bytes = d_carries_desktop_headroom
 +                        ? ppr::compute_effective_desktop_headroom(guard, static_cast<uint64_t>(d_total_raw), ppr_rt.desktop_vram_max_pct)
 +                        : 0ULL;
 +                    sp1.driver_misc_reserve_bytes = resolve_auto_driver_reserve_ctx(
@@ -2065,9 +2465,7 @@ index 0bbc7d7..cb898e6 100644
 +                    sp1.forced_b1_cpu_layers = ppr_rt.kv_b1_cpu_layers;
 +                    sp1.per_layer_kv_est_bytes.assign(n_layer_all, 0ULL);
 +                }
- 
--    // registered last, so that a constructor that throws leaves no dangling child in the parent
--    if (sched_child) {
++
 +                auto find_b1_gpu_idx = [&](ggml_backend_dev_t dev) -> int {
 +                    for (size_t d = 0; d < gpu_devs.size(); ++d) {
 +                        if (gpu_devs[d] == dev) return static_cast<int>(d);
@@ -2732,14 +3130,10 @@ index 0bbc7d7..cb898e6 100644
 +        const int n_vocab = model.vocab.n_tokens();
 +
 +        sampling.token_ids_full_vocab.resize(n_vocab);
-+        for (int i = 0; i < n_vocab; ++i) {
-+            sampling.token_ids_full_vocab[i] = i;
-+        }
-+    }
-+
-+    // registered last, so that a constructor that throws leaves no dangling child in the parent
-+    if (sched_child) {
-         ctx_parent->ctx_children.push_back(this);
+         for (int i = 0; i < n_vocab; ++i) {
+             sampling.token_ids_full_vocab[i] = i;
+         }
+@@ -672,10 +2523,32 @@ llama_context::llama_context(
      }
  }
  
@@ -2772,7 +3166,7 @@ index 0bbc7d7..cb898e6 100644
      // the MoE cache reads its counters from the devices
      moe_cache.reset();
  
-@@ -739,6 +2581,10 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+@@ -739,6 +2612,10 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
              // TODO: make this descriptor-specific; model.dev_layer() preserves the current behavior,
              // but is still wrong for cases like --no-kv-offload.
              ggml_backend_dev_t device_layer = model.dev_layer(node.il);
@@ -2783,7 +3177,7 @@ index 0bbc7d7..cb898e6 100644
  
              if (device_fused != device_layer) {
                  LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but %s "
-@@ -766,6 +2612,16 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+@@ -766,6 +2643,16 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
          cparams.auto_fa = false;
      }
  
@@ -2800,7 +3194,7 @@ index 0bbc7d7..cb898e6 100644
      // the fallback attends to the whole unified cache with a dense mask
      if (cparams.auto_fkvr) {
          cparams.fused_kv_rows = cparams.flash_attn;
-@@ -773,6 +2629,34 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+@@ -773,6 +2660,34 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
          cparams.auto_fkvr = false;
      }
  
@@ -2835,7 +3229,7 @@ index 0bbc7d7..cb898e6 100644
      if (cparams.auto_fhc) {
          LLAMA_LOG_INFO("%s: resolving fused DeepSeek V4 HC support:\n", func);
          resolve(llm_fused_op_dsv4_hc_pre_probe,  cparams.fused_dsv4_hc_pre);
-@@ -962,7 +2846,24 @@ void llama_context::sched_reserve() {
+@@ -962,7 +2877,24 @@ void llama_context::sched_reserve() {
      const int64_t t_start_us = ggml_time_us();
  
      const uint32_t n_seqs = cparams.n_seq_max;
@@ -2861,7 +3255,7 @@ index 0bbc7d7..cb898e6 100644
  
      const size_t max_nodes = this->graph_max_nodes();
  
-@@ -1022,28 +2923,511 @@ void llama_context::sched_reserve() {
+@@ -1022,32 +2954,519 @@ void llama_context::sched_reserve() {
  
      const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
  
@@ -2879,6 +3273,9 @@ index 0bbc7d7..cb898e6 100644
 -                    /*.op_offload =*/ cparams.op_offload,
 -                });
 -                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
+-            }
+-            if (!gf) {
+-                throw std::runtime_error("failed to allocate compute pp buffers");
 +    if (ppr_experts && !ppr_experts->capacity_complete()) {
 +        // Measure CPU workspace across all registered backends (handles GPU builds in CPU fallback).
 +        std::vector<size_t> prefill_sizes(backend_ptrs.size(), 0);
@@ -2898,12 +3295,16 @@ index 0bbc7d7..cb898e6 100644
 +            for (const auto & [type, bytes] : memory->memory_breakdown()) {
 +                kv_bytes = ppr::capacity_add(kv_bytes, bytes);
              }
--            if (!gf) {
--                throw std::runtime_error("failed to allocate compute pp buffers");
-+        }
+         }
 +        ppr_experts->reserve_context_workspace(std::max(prefill_bytes, decode_bytes), kv_bytes);
 +    }
-+
+ 
+-        n_splits_pp        = ggml_backend_sched_get_n_splits(sched.get());
+-        n_nodes_pp         = ggml_graph_n_nodes(gf);
+-        n_inputs_pp        = get_gf_res_reserve()->inputs.size();
+-        n_input_tensors_pp = this->n_input_tensors;
+-
+-        graph_has_logits = get_gf_res_reserve()->get_logits() != nullptr;
 +    // Deferred exact per-device VRAM ledger inside sched_reserve() (idempotent guard).
 +    // Measures exact model non-expert, KV/SSM, and split_only=true compute workspace across both
 +    // full-resident and paged graphs BEFORE allocating resident native tensors or paged BankClasses.
@@ -2911,16 +3312,14 @@ index 0bbc7d7..cb898e6 100644
 +        if (auto * kv = ppr_resolve_b2_kv_cache(memory.get())) {
 +            if (auto * skv = kv->get_ppr_streaming_kv()) {
 +                skv->clear_step_data();
-             }
-         }
++            }
++        }
 +    }
 +    if (ppr_hetero_experts && !ppr_hetero_experts->is_finalized()) {
 +        const size_t n_gpus = ppr_gpu_backend_indices.size();
 +        const auto model_mb = model.memory_breakdown();
 +        const auto kv_mb = memory ? memory->memory_breakdown() : std::map<ggml_backend_buffer_type_t, size_t>{};
- 
--        n_splits_pp        = ggml_backend_sched_get_n_splits(sched.get());
--        n_nodes_pp         = ggml_graph_n_nodes(gf);
++
 +        std::vector<size_t> max_compute_per_backend(backend_ptrs.size(), 0);
 +        auto measure_pass = [&](ppr::HeteroProbeMode mode) {
 +            ppr_hetero_experts->set_probe_mode(mode);
@@ -3151,6 +3550,10 @@ index 0bbc7d7..cb898e6 100644
 +                        cparams.n_ctx_seq, n_tokens, eff_q_sub, n_subchunks);
 +                }
 +            }
++        }
++        if (cparams.ppr_spec_target_vram_reserve > 0ULL && n_gpus > 0U) {
++            ledgers[0].extra_vram_reserve_bytes = ppr::capacity_add(
++                ledgers[0].extra_vram_reserve_bytes, cparams.ppr_spec_target_vram_reserve);
 +        }
 +        ppr_hetero_experts->finalize_allocation(ledgers);
 +
@@ -3388,10 +3791,14 @@ index 0bbc7d7..cb898e6 100644
 +
 +        n_splits_pp        = ggml_backend_sched_get_n_splits(sched.get());
 +        n_nodes_pp         = ggml_graph_n_nodes(gf);
-         n_inputs_pp        = get_gf_res_reserve()->inputs.size();
-         n_input_tensors_pp = this->n_input_tensors;
++        n_inputs_pp        = get_gf_res_reserve()->inputs.size();
++        n_input_tensors_pp = this->n_input_tensors;
++
++        graph_has_logits = get_gf_res_reserve()->get_logits() != nullptr;
+     }
  
-@@ -1592,6 +3976,10 @@ void llama_context::detach_threadpool() {
+     // the margin covers the small graphs that need more than the measured one, and the alignment and padding of the banks
+@@ -1592,6 +4011,10 @@ void llama_context::detach_threadpool() {
  void llama_context::set_n_threads(int32_t n_threads, int32_t n_threads_batch) {
      LLAMA_LOG_DEBUG("%s: n_threads = %d, n_threads_batch = %d\n", __func__, n_threads, n_threads_batch);
  
@@ -3402,7 +3809,7 @@ index 0bbc7d7..cb898e6 100644
      cparams.n_threads       = n_threads;
      cparams.n_threads_batch = n_threads_batch;
  }
-@@ -1607,7 +3995,15 @@ void llama_context::set_abort_callback(bool (*abort_callback)(void * data), void
+@@ -1607,7 +4030,15 @@ void llama_context::set_abort_callback(bool (*abort_callback)(void * data), void
          if (reg) {
              auto * set_abort_callback_fn = (ggml_backend_set_abort_callback_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_abort_callback");
              if (set_abort_callback_fn) {
@@ -3419,7 +3826,7 @@ index 0bbc7d7..cb898e6 100644
              }
          }
      }
-@@ -2032,6 +4428,24 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2032,6 +4463,24 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          return nullptr;
      }
  
@@ -3444,7 +3851,7 @@ index 0bbc7d7..cb898e6 100644
      auto * res = get_gf_res_prev();
      auto * gf  = res->get_gf();
  
-@@ -2081,6 +4495,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2081,6 +4530,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
              return nullptr;
          }
  
@@ -3455,7 +3862,7 @@ index 0bbc7d7..cb898e6 100644
          gf_res_prev_active = res;
      }
  
-@@ -2094,12 +4512,85 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2094,12 +4547,85 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
      }
  
@@ -3541,7 +3948,7 @@ index 0bbc7d7..cb898e6 100644
  
      // PPR: export the real router tensors of the traced layer (CPU read-back)
      if (ppr_trace_active()) {
-@@ -2117,6 +4608,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2117,6 +4643,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
  }
  
  int llama_context::encode(const llama_batch_ext & batch_inp) {
@@ -3554,7 +3961,7 @@ index 0bbc7d7..cb898e6 100644
      if (batch_inp.tokens.empty()) {
          LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
          return -1;
-@@ -2380,6 +4877,41 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
+@@ -2380,6 +4912,41 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
  }
  
  int llama_context::decode(const llama_batch_ext & batch_inp) {
@@ -3596,7 +4003,7 @@ index 0bbc7d7..cb898e6 100644
      if (!memory) {
          LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
          return encode(batch_inp);
-@@ -2514,10 +5046,137 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2514,10 +5081,137 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      // handle any pending shifts/copies
      memory_update(false);
  
@@ -3735,7 +4142,7 @@ index 0bbc7d7..cb898e6 100644
          if (!mctx) {
              return -2;
          }
-@@ -2534,6 +5193,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2534,6 +5228,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                  }
              case LLAMA_MEMORY_STATUS_FAILED_PREPARE:
                  {
@@ -3750,7 +4157,7 @@ index 0bbc7d7..cb898e6 100644
                      if (!did_optimize) {
                          did_optimize = true;
  
-@@ -2628,9 +5295,171 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2628,9 +5330,171 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
  
          ggml_status status;
  
@@ -3922,7 +4329,7 @@ index 0bbc7d7..cb898e6 100644
              // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
              llama_pos pos_min[LLAMA_MAX_SEQ];
              for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
-@@ -2798,6 +5627,42 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2798,6 +5662,42 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          n_tokens_prev  += ubatch.n_tokens;
      } while (mctx->next());
  
@@ -3965,7 +4372,7 @@ index 0bbc7d7..cb898e6 100644
      if (layer_inp_dev && ev_layer_inp_written) {
          ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
      }
-@@ -3176,6 +6041,11 @@ uint32_t llama_context::graph_max_nodes() const {
+@@ -3176,6 +6076,11 @@ uint32_t llama_context::graph_max_nodes() const {
      if (cparams.moe_cache_size > 0) {
          res += 32u*model.hparams.n_layer_all;
      }
@@ -3977,7 +4384,7 @@ index 0bbc7d7..cb898e6 100644
  
      // a quantized KV cache may rotate Q and K (K cache) and V and the attention output (V cache) of each layer,
      // 3 nodes per rotation plus the rotation matrices, which the per-tensor estimate above does not cover for
-@@ -3183,6 +6053,35 @@ uint32_t llama_context::graph_max_nodes() const {
+@@ -3183,6 +6088,35 @@ uint32_t llama_context::graph_max_nodes() const {
      if (cparams.kv_quantized) {
          res += 16u*model.hparams.n_layer_all;
      }
@@ -4013,7 +4420,7 @@ index 0bbc7d7..cb898e6 100644
  
      // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
      for (const auto & [seq_id, sampler] : sampling.samplers) {
-@@ -3266,6 +6165,13 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -3266,6 +6200,13 @@ ggml_cgraph * llama_context::graph_reserve(
      LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
      GGML_ASSERT(n_outputs >= 1);
  
@@ -4027,7 +4434,7 @@ index 0bbc7d7..cb898e6 100644
      if (n_tokens % n_seqs != 0) {
          n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs
          LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
-@@ -3320,7 +6226,21 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -3320,7 +6261,21 @@ ggml_cgraph * llama_context::graph_reserve(
      // initialize scheduler with the specified graph
      if (split_only) {
          if (sizes) {
@@ -4050,7 +4457,7 @@ index 0bbc7d7..cb898e6 100644
          } else {
              ggml_backend_sched_split_graph(sched.get(), gf);
          }
-@@ -3334,6 +6254,10 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -3334,6 +6289,10 @@ ggml_cgraph * llama_context::graph_reserve(
          return nullptr;
      }
  
@@ -4061,7 +4468,7 @@ index 0bbc7d7..cb898e6 100644
      return gf;
  }
  
-@@ -3342,6 +6266,35 @@ llm_graph_params llama_context::graph_params(
+@@ -3342,6 +6301,35 @@ llm_graph_params llama_context::graph_params(
                        const llama_ubatch & ubatch,
              const llama_memory_context_i * mctx,
                            llm_graph_type   gtype) const {
@@ -4097,7 +4504,7 @@ index 0bbc7d7..cb898e6 100644
      return {
          /*.model       =*/ &model,
          /*.cparams     =*/ cparams,
-@@ -3354,6 +6307,16 @@ llm_graph_params llama_context::graph_params(
+@@ -3354,6 +6342,16 @@ llm_graph_params llama_context::graph_params(
          /*.mctx        =*/ mctx,
          /*.cross       =*/ &cross,
          /*.moe_cache   =*/ moe_cache.get(),
@@ -4114,7 +4521,7 @@ index 0bbc7d7..cb898e6 100644
          /*.layer_inp_dev =*/ layer_inp_dev,
          /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
          /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
-@@ -3388,6 +6351,17 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph
+@@ -3388,6 +6386,17 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph
  ggml_status llama_context::graph_compute(
              ggml_cgraph * gf,
                     bool   batched) {
@@ -4132,7 +4539,7 @@ index 0bbc7d7..cb898e6 100644
      int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
      ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
  
-@@ -3415,7 +6389,72 @@ ggml_status llama_context::graph_compute(
+@@ -3415,7 +6424,72 @@ ggml_status llama_context::graph_compute(
          ggml_backend_sched_set_eval_callback(sched.get(), ppr_trace_eval_callback, nullptr);
      }
  
@@ -4206,7 +4613,7 @@ index 0bbc7d7..cb898e6 100644
      if (status != GGML_STATUS_SUCCESS) {
          LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
      }
-@@ -3433,10 +6472,16 @@ ggml_status llama_context::graph_compute(
+@@ -3433,10 +6507,16 @@ ggml_status llama_context::graph_compute(
  bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
      auto * lctx = static_cast<llama_context *>(user_data);
  
@@ -4224,7 +4631,7 @@ index 0bbc7d7..cb898e6 100644
  
      auto & st = lctx->copy_experts;
  
-@@ -3574,6 +6619,10 @@ public:
+@@ -3574,6 +6654,10 @@ public:
          return size_written;
      }
  
@@ -4235,7 +4642,7 @@ index 0bbc7d7..cb898e6 100644
  private:
      const bool skip_tensors;
  
-@@ -4312,24 +7361,101 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
+@@ -4312,24 +7396,101 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
      return file.tell();
  }
  
@@ -4244,6 +4651,10 @@ index 0bbc7d7..cb898e6 100644
 -
 -    file.write_u32(LLAMA_STATE_SEQ_MAGIC);
 -    file.write_u32(LLAMA_STATE_SEQ_VERSION);
+-
+-    // save the prompt
+-    file.write_u32((uint32_t) n_token_count);
+-    file.write_raw(tokens, sizeof(llama_token) * n_token_count);
 +size_t llama_context::state_seq_load_snapshot(
 +        llama_seq_id seq_id,
 +        const uint8_t * data,
@@ -4285,9 +4696,9 @@ index 0bbc7d7..cb898e6 100644
 +    pos += tok_bytes;
 +    *n_token_count_out = n_token_count;
  
--    // save the prompt
--    file.write_u32((uint32_t) n_token_count);
--    file.write_raw(tokens, sizeof(llama_token) * n_token_count);
+-    // save the context state using stream saving
+-    llama_io_write_file io(&file);
+-    state_seq_write_data(io, seq_id, 0);
 +    llama_io_read_host io(data + pos, size - pos);
 +    try {
 +        const size_t nread = state_seq_read_data(io, seq_id, 0);
@@ -4303,10 +4714,7 @@ index 0bbc7d7..cb898e6 100644
 +        return 0;
 +    }
 +}
- 
--    // save the context state using stream saving
--    llama_io_write_file io(&file);
--    state_seq_write_data(io, seq_id, 0);
++
 +size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * filepath, const llama_token * tokens, size_t n_token_count) {
 +    // PPR Granularity A: atomic large-buffer coalesced write (eliminates non-atomic truncation,
 +    // tiny per-tensor fwrite syscalls, and OS page-cache pollution while preserving exact file format).
@@ -4351,7 +4759,7 @@ index 0bbc7d7..cb898e6 100644
  }
  
  size_t llama_context::state_write_data(llama_io_write_i & io) {
-@@ -4733,12 +7859,28 @@ llama_context_params llama_context_default_params() {
+@@ -4733,12 +7894,28 @@ llama_context_params llama_context_default_params() {
          /*.moe_cache_cpu_share         =*/ 0.0f,
          /*.abort_callback              =*/ nullptr,
          /*.abort_callback_data         =*/ nullptr,
@@ -4380,7 +4788,7 @@ index 0bbc7d7..cb898e6 100644
          /*.sampler                     =*/ nullptr,
          /*.n_sampler                   =*/ 0,
          /*.ctx_other                   =*/ nullptr,
-@@ -5141,6 +8283,795 @@ struct ggml_cgraph * llama_graph_reserve(
+@@ -5141,6 +8318,1047 @@ struct ggml_cgraph * llama_graph_reserve(
      return ctx->graph_reserve(n_tokens, n_seqs, n_outputs, mctx.get());
  }
  
@@ -4741,6 +5149,10 @@ index 0bbc7d7..cb898e6 100644
 +    g_ppr_thread_spec_draft_vram_reserve = draft_vram_reserve_bytes;
 +}
 +
++void llama_ppr_set_next_context_spec_target_vram_reserve(uint64_t target_vram_reserve_bytes) {
++    g_ppr_thread_spec_target_vram_reserve = target_vram_reserve_bytes;
++}
++
 +void llama_ppr_set_next_context_spec_draft_device(int32_t device_index) {
 +    g_ppr_thread_spec_draft_vram_device = device_index;
 +}
@@ -4805,6 +5217,254 @@ index 0bbc7d7..cb898e6 100644
 +        }
 +    }
 +    return false;
++}
++
++bool llama_ppr_arch_supports_eagle3(const char * arch_name,
++                                    bool requires_layer_inp,
++                                    bool requires_final_nextn) {
++    if (!arch_name || !*arch_name || (!requires_layer_inp && !requires_final_nextn)) {
++        return false;
++    }
++    // Authoritative b13362 causal-LM capability tables matching src/models/*.cpp & src/llama-arch.cpp:
++    // - kLayerInpArchs: models populating res->t_layer_inp[il] for 0 <= il < n_layer.
++    // - kFinalNextnArchs: models populating unmasked [n_embd, n_tokens] res->t_h_nextn
++    //   before crop_after_nextn (excludes hyper-connection models whose t_h_nextn has width n_embd * hc).
++    static constexpr const char * kLayerInpArchs[] = {
++        "bailingmoe3",
++        "clover_moe",
++        "deepseek4",
++        "deepseek41",
++        "flint",
++        "gemma4",
++        "gpt-oss",
++        "granite",
++        "granite_swa",
++        "granitehybrid",
++        "granitemoe",
++        "graniteswitch",
++        "hunyuan-dense",
++        "hunyuan_vl",
++        "inkling2",
++        "inkling2_loop",
++        "k2-horizon",
++        "lfm2",
++        "lfm2moe",
++        "lfm3",
++        "llama",
++        "maion-coder",
++        "mimo2",
++        "minicpm",
++        "minicpm5_moe",
++        "minimax-01",
++        "minimax-m2",
++        "minimax-m3",
++        "mistral-large4",
++        "muse-glimmer",
++        "muse-spark",
++        "nanbeige",
++        "nemotron_h",
++        "nemotron_h_moe",
++        "qwen3",
++        "qwen35",
++        "qwen35moe",
++        "qwen3moe",
++        "qwen3next",
++        "qwen3tts",
++        "qwen3vl",
++        "qwen4exp",
++        "ricursive",
++        "sensenova_u1",
++        "spark2_5",
++        "zaya1",
++    };
++    static constexpr const char * kFinalNextnArchs[] = {
++        "bailingmoe3",
++        "cohere2moe",
++        "deepseek2",
++        "deepseek2-ocr",
++        "deepseek32",
++        "gemma4",
++        "glm-dsa",
++        "glm4moe",
++        "glm5-next",
++        "gpt-oss",
++        "hy_v3",
++        "hy_v4_flash",
++        "mellum",
++        "mimo2",
++        "mistral4",
++        "nemotron_h",
++        "nemotron_h_moe",
++        "qwen35",
++        "qwen35moe",
++        "qwen3next",
++        "step35",
++        "xing4_0",
++    };
++    auto in_table = [](const char * name, const char * const * tbl, size_t n) -> bool {
++        for (size_t i = 0; i < n; ++i) {
++            if (std::strcmp(name, tbl[i]) == 0) {
++                return true;
++            }
++        }
++        return false;
++    };
++    if (requires_layer_inp &&
++        !in_table(arch_name, kLayerInpArchs, sizeof(kLayerInpArchs) / sizeof(kLayerInpArchs[0]))) {
++        return false;
++    }
++    if (requires_final_nextn &&
++        !in_table(arch_name, kFinalNextnArchs, sizeof(kFinalNextnArchs) / sizeof(kFinalNextnArchs[0]))) {
++        return false;
++    }
++    return true;
++}
++
++bool llama_ppr_validate_loaded_eagle3(const llama_model   * model_tgt,
++                                      const llama_model   * model_dft,
++                                      const llama_context * ctx_tgt,
++                                      char * err_buf, size_t err_buf_size) {
++    auto fail = [&](const char * msg) -> bool {
++        if (err_buf && err_buf_size > 0) {
++            std::snprintf(err_buf, err_buf_size, "%s", msg);
++        }
++        return false;
++    };
++    if (!model_tgt || !model_dft || !ctx_tgt) {
++        return fail("null_target_or_draft_model");
++    }
++    if (model_dft->arch != LLM_ARCH_EAGLE3) {
++        return fail("draft_arch_is_not_eagle3");
++    }
++    const auto & dhp = model_dft->hparams;
++    const auto & thp = model_tgt->hparams;
++    if (dhp.n_layer() != 1u) {
++        return fail("bad_block_count");
++    }
++    if (dhp.n_embd == 0u || thp.n_embd == 0u || thp.n_layer() == 0u) {
++        return fail("invalid_model_dims");
++    }
++    if (dhp.n_head() == 0u || dhp.n_head_kv() == 0u || (dhp.n_head() % dhp.n_head_kv()) != 0u) {
++        return fail("invalid_head_count");
++    }
++    const uint32_t head_k = dhp.n_embd_head_k();
++    const uint32_t head_v = dhp.n_embd_head_v();
++    if (head_k == 0u || head_v == 0u || head_k != head_v) {
++        return fail("head_dim_mismatch");
++    }
++    const uint32_t n_rot = dhp.n_rot();
++    if (n_rot == 0u || n_rot > head_k || (n_rot % 2u) != 0u) {
++        return fail("invalid_rope_dim");
++    }
++    if (model_dft->target_layer_ids.size() != 3u) {
++        return fail("bad_target_layers_count");
++    }
++    if (static_cast<uint64_t>(dhp.n_embd_inp_enc()) != 3ULL * static_cast<uint64_t>(thp.n_embd)) {
++        return fail("target_hidden_size_mismatch");
++    }
++    if (ctx_tgt->pooling_type() != LLAMA_POOLING_TYPE_NONE) {
++        return fail("target_pooling_unsupported");
++    }
++    if (thp.n_layer_decision > 0u) {
++        return fail("target_decision_model_unsupported");
++    }
++    const uint32_t n_vocab_tgt = model_tgt->vocab.n_tokens();
++    const uint32_t n_vocab_dft = model_dft->vocab.n_tokens();
++    if (n_vocab_tgt == 0u || n_vocab_dft != n_vocab_tgt) {
++        return fail("vocab_size_mismatch");
++    }
++    if (!model_dft->fc ||
++        model_dft->fc->ne[0] != static_cast<int64_t>(dhp.n_embd_inp_enc()) ||
++        model_dft->fc->ne[1] != static_cast<int64_t>(dhp.n_embd)) {
++        return fail("fc_shape_mismatch");
++    }
++    if (model_dft->tok_embd == nullptr) {
++        if (model_tgt->tok_embd == nullptr) {
++            return fail("missing_shared_tok_embd");
++        }
++        if (dhp.n_embd != thp.n_embd) {
++            return fail("shared_tok_embd_dim_mismatch");
++        }
++        if (model_tgt->tok_embd->ne[1] < static_cast<int64_t>(n_vocab_tgt)) {
++            return fail("shared_tok_embd_vocab_mismatch");
++        }
++    } else {
++        if (model_dft->tok_embd->ne[0] != static_cast<int64_t>(dhp.n_embd) ||
++            model_dft->tok_embd->ne[1] < static_cast<int64_t>(n_vocab_tgt)) {
++            return fail("own_tok_embd_shape_mismatch");
++        }
++    }
++    if (model_dft->d2t != nullptr) {
++        if (model_dft->output == nullptr) {
++            return fail("shared_output_with_d2t_unsupported");
++        }
++        if (model_dft->d2t->type != GGML_TYPE_I64 ||
++            model_dft->d2t->ne[0] <= 0 ||
++            model_dft->d2t->ne[1] != 1 ||
++            model_dft->d2t->ne[2] != 1 ||
++            model_dft->d2t->ne[3] != 1 ||
++            model_dft->d2t->ne[0] != model_dft->output->ne[1]) {
++            return fail("invalid_d2t_tensor");
++        }
++        if (model_dft->d2t->buffer != nullptr) {
++            const size_t n_d2t = static_cast<size_t>(model_dft->d2t->ne[0]);
++            std::vector<int64_t> d2t_vals(n_d2t, -1);
++            ggml_backend_tensor_get(model_dft->d2t, d2t_vals.data(), 0, n_d2t * sizeof(int64_t));
++            for (size_t i = 0; i < n_d2t; ++i) {
++                if (d2t_vals[i] < 0 || d2t_vals[i] >= static_cast<int64_t>(n_vocab_dft)) {
++                    return fail("d2t_index_out_of_range");
++                }
++            }
++        }
++    }
++    if (model_dft->output == nullptr) {
++        if (model_tgt->output == nullptr) {
++            return fail("missing_shared_output");
++        }
++        if (dhp.n_embd != thp.n_embd) {
++            return fail("shared_output_dim_mismatch");
++        }
++        if (model_tgt->output->ne[1] != static_cast<int64_t>(n_vocab_tgt)) {
++            return fail("shared_output_vocab_mismatch");
++        }
++    } else {
++        const int64_t expected_out_rows = (model_dft->d2t != nullptr)
++            ? model_dft->d2t->ne[0]
++            : static_cast<int64_t>(n_vocab_dft);
++        if (model_dft->output->ne[0] != static_cast<int64_t>(dhp.n_embd) ||
++            model_dft->output->ne[1] != expected_out_rows) {
++            return fail("own_output_shape_mismatch");
++        }
++    }
++
++    const uint32_t n_layer_tgt = thp.n_layer();
++    bool needs_layer_inp = false;
++    bool needs_final_nextn = false;
++    bool uses_layer_0 = false;
++    for (int32_t lid : model_dft->target_layer_ids) {
++        if (lid < 0 || static_cast<uint32_t>(lid) > n_layer_tgt) {
++            return fail("target_layer_out_of_range");
++        }
++        if (lid == 0) {
++            uses_layer_0 = true;
++        }
++        if (static_cast<uint32_t>(lid) < n_layer_tgt) {
++            needs_layer_inp = true;
++        } else {
++            needs_final_nextn = true;
++        }
++    }
++    if (uses_layer_0 && thp.n_deepstack_layers > 0u) {
++        return fail("target_deepstack_layer0_unsupported");
++    }
++    if (needs_final_nextn && thp.n_embd_out() != thp.n_embd) {
++        return fail("target_final_nextn_embd_out_mismatch");
++    }
++    const char * tgt_arch = llm_arch_name(model_tgt->arch);
++    if (!llama_ppr_arch_supports_eagle3(tgt_arch, needs_layer_inp, needs_final_nextn)) {
++        return fail(needs_final_nextn ? "target_arch_final_nextn_unsupported" : "target_arch_layer_inp_unsupported");
++    }
++    return true;
 +}
 +
 +uint32_t llama_ppr_get_spec_max_draft(const llama_context * ctx) {
@@ -5176,7 +5836,7 @@ index 0bbc7d7..cb898e6 100644
  // llama adapter API
  
  int32_t llama_set_adapters_lora(
-@@ -5152,6 +9083,9 @@ int32_t llama_set_adapters_lora(
+@@ -5152,6 +9370,9 @@ int32_t llama_set_adapters_lora(
          GGML_ASSERT(n_adapters == 0 && "invalid llama_set_adapters_lora call");
      }
  
@@ -5286,10 +5946,10 @@ index 2fe0db3..18a3c27 100644
      // decode output (2-dimensional array: [n_outputs][n_vocab])
      buffer_view<float> logits = {nullptr, 0};
 diff --git a/src/llama-cparams.h b/src/llama-cparams.h
-index 096c3d8..be107c0 100644
+index 096c3d8..186e887 100644
 --- a/src/llama-cparams.h
 +++ b/src/llama-cparams.h
-@@ -76,4 +76,49 @@ struct llama_cparams {
+@@ -76,4 +76,50 @@ struct llama_cparams {
  
      // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
      llama_context * ctx_state_src;
@@ -5312,6 +5972,7 @@ index 096c3d8..be107c0 100644
 +    // v0.6.1 Phase 1.3: Native speculative decoding adapter state
 +    uint32_t  ppr_spec_max_draft = 0;
 +    uint64_t  ppr_spec_draft_vram_reserve = 0;
++    uint64_t  ppr_spec_target_vram_reserve = 0; // v0.6.14 P1-07: target GPU 0 reserve (t_layer_inp + shared lm_head logits)
 +    int32_t   ppr_spec_draft_vram_device = 0; // >=0: external draft dev idx, -1: CPU draft, -2: built-in MTP per-device exact reserve
 +    ggml_type ppr_spec_draft_type_k = GGML_TYPE_COUNT; // GGML_TYPE_COUNT = unspecified (defaults to F16 for built-in MTP)
 +    ggml_type ppr_spec_draft_type_v = GGML_TYPE_COUNT;
@@ -12326,6 +12987,27 @@ index dff61a9..1c0a53f 100644
      GGML_ASSERT(layer.ffn_gate_shexp);
      GGML_ASSERT(layer.ffn_down_shexp);
      GGML_ASSERT(layer.ffn_up_shexp);
+diff --git a/src/models/deepseek41.cpp b/src/models/deepseek41.cpp
+index 8011859..607f4b2 100644
+--- a/src/models/deepseek41.cpp
++++ b/src/models/deepseek41.cpp
+@@ -974,12 +974,16 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
+     }
+ 
+     bool prune_enabled = !cparams.embeddings
++            && !cparams.embeddings_nextn
+             && (hparams.dsv41_cand_src <= prune_layer_id)
+             && (prune_layer_id >= 0 && prune_layer_id + 1 < n_layer);
+ 
+     if (prune_enabled) {
+         for (int il = prune_layer_id + 1; il < n_layer; ++il) {
+             prune_enabled &= !hparams.is_ple(il);
++            if (static_cast<size_t>(il) < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
++                prune_enabled = false;
++            }
+         }
+     }
+     const bool can_prune = prune_enabled && (inp_dsv4->mctx->get_raw()->get_n_write() == (uint32_t) n_tokens);
 diff --git a/src/models/models.h b/src/models/models.h
 index 4c05b7d..f27334b 100644
 --- a/src/models/models.h
@@ -12941,22 +13623,23 @@ index 92c8661..550bca2 100644
  
      params.verbosity = LOG_LEVEL_ERROR; // by default, less verbose logs
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 5fddbbf..ff4e608 100644
+index 5fddbbf..2ba2446 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -1,4 +1,11 @@
+@@ -1,4 +1,12 @@
  #include "server-context.h"
 +#ifdef PPR_ON_DEMAND
 +#include "ppr/kv_budget_broker.hpp"
 +#include "ppr/kv_spill_arena.hpp"
 +#include "ppr/runtime_config.hpp"
 +#include "ppr/slot_microbatch_sched.hpp"
++#include "ppr/spec_adaptive_draft.hpp"
 +#include "ppr/startup_capacity.hpp"
 +#endif
  #include <atomic>
  #include <thread>
  #include "base64.hpp"
-@@ -357,6 +364,12 @@ struct server_slot {
+@@ -357,6 +365,12 @@ struct server_slot {
              return false;
          }
  
@@ -12969,7 +13652,24 @@ index 5fddbbf..ff4e608 100644
          const int64_t t_start = ggml_time_us();
  
          const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
-@@ -684,6 +697,11 @@ struct server_slot {
+@@ -389,6 +403,8 @@ struct server_slot {
+         bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id);
+         if (!res) {
+             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
++        } else {
++            common_speculative_on_seq_rm(spec, id, -1, -1);
+         }
+ 
+         return res;
+@@ -398,6 +414,7 @@ struct server_slot {
+         SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
+ 
+         mem.seq_rm(id, -1, -1);
++        common_speculative_on_seq_rm(spec, id, -1, -1);
+ 
+         prompt.clear();
+     }
+@@ -684,6 +701,11 @@ struct server_slot {
      }
  
      void release() {
@@ -12981,7 +13681,23 @@ index 5fddbbf..ff4e608 100644
          if (is_processing()) {
              GGML_ASSERT(task);
  
-@@ -1172,7 +1190,34 @@ private:
+@@ -879,6 +901,7 @@ struct server_slot {
+     void copy_prompt_to(server_slot & other) const {
+         mem.seq_rm(other.id,     -1, -1);
+         mem.seq_cp(id, other.id, -1, -1);
++        common_speculative_on_seq_cp(spec, id, other.id, -1, -1);
+ 
+         other.prompt = prompt.clone();
+     }
+@@ -888,6 +911,7 @@ struct server_slot {
+ 
+         mem.seq_rm(other.id,     -1, -1);
+         mem.seq_cp(id, other.id, -1, -1);
++        common_speculative_on_seq_cp(spec, id, other.id, -1, -1);
+ 
+         other.i_batch = i_batch;
+ 
+@@ -1172,7 +1196,34 @@ private:
  
      int64_t t_last_load_progress_ms = 0;
  
@@ -13016,7 +13732,7 @@ index 5fddbbf..ff4e608 100644
          spec.reset();
          spec_init.reset();
  
-@@ -1186,6 +1231,12 @@ private:
+@@ -1186,6 +1237,12 @@ private:
  
          mtmd_free(mctx);
          mctx = nullptr;
@@ -13029,7 +13745,7 @@ index 5fddbbf..ff4e608 100644
      }
  
      void handle_sleeping_state(bool new_state) {
-@@ -1248,16 +1299,26 @@ private:
+@@ -1248,16 +1305,54 @@ private:
          const bool is_resume = sleeping;
  
          params_base = params;
@@ -13047,6 +13763,34 @@ index 5fddbbf..ff4e608 100644
          params_base.n_outputs_max = output_limits.total;
          params_base.n_outputs_max_per_seq = output_limits.per_seq;
  
++        // v0.6.14 P2-02 + N-04: Drop unused -md external draft before probe/reserve/load whenever
++        // explicit --spec-type (e.g. none, ngram-mod, draft-mtp) requires no external draft model.
++        {
++            auto types_need_external_draft = [](const std::vector<common_speculative_type> & types) -> bool {
++                for (auto t : types) {
++                    if (t == COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE ||
++                        t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3 ||
++                        t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
++                        t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
++                        t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
++                        t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR) {
++                        return true;
++                    }
++                }
++                return false;
++            };
++            if (params_base.speculative.ppr_types_explicit &&
++                params_base.speculative.has_dft() &&
++                !types_need_external_draft(params_base.speculative.types)) {
++                SRV_INF("[ppr-spec] ignoring unused external draft '%s' because explicit --spec-type=%s does not use an external draft\n",
++                        params_base.speculative.draft.mparams.path.c_str(),
++                        common_speculative_type_name_str(params_base.speculative.types).c_str());
++                params_base.speculative.draft.mparams = {};
++                params_base.speculative.draft.devices.clear();
++                params_base.speculative.draft.n_gpu_layers = -1;
++            }
++        }
++
          const bool has_mmproj = !params.mmproj.path.empty();
 -        const bool has_draft = params.speculative.has_dft();
 -        const bool spec_mtp = std::find(params_base.speculative.types.begin(),
@@ -13061,7 +13805,7 @@ index 5fddbbf..ff4e608 100644
  
          if (callback_state) {
              std::vector<std::string> stages = {"text_model"};
-@@ -1343,17 +1404,470 @@ private:
+@@ -1343,17 +1438,1004 @@ private:
              params_base.load_progress_callback_user_data = &load_progress_text;
          }
  
@@ -13091,9 +13835,431 @@ index 5fddbbf..ff4e608 100644
 +            return false;
 +        }
 +        bool ppr_auto_added_mtp = false;
++        bool ppr_auto_eagle3 = false;
++        bool ppr_spec_auto_strict_on = false;
++        bool ppr_had_ext_vram_reserve = false;
++        bool ppr_active_eagle3 = false;
 +        const bool ppr_user_explicit_load_mtp = params_base.load_mtp;
 +        {
-+            // v0.6.6 Track 2 + Review Round 1/2 (P1-A, P1-2, P2-1, P2-A/B/C, Option A):
++            // v0.6.14: Hardened GGUF header probes (no_alloc = true) shared by --spec-auto / off / explicit
++            // EAGLE-3 validation and metadata-driven external draft VRAM reservation (P1-01..P1-07, P2-03..P2-05, N-01, N-05).
++            enum class GgufReadStatus { Missing, Ok, Invalid };
++
++            auto read_gguf_strict_u32 = [](const gguf_context * gctx, const std::string & key, uint32_t & out) -> GgufReadStatus {
++                const int64_t kid = gguf_find_key(gctx, key.c_str());
++                if (kid < 0) {
++                    return GgufReadStatus::Missing;
++                }
++                const auto kt = gguf_get_kv_type(gctx, kid);
++                if (kt == GGUF_TYPE_UINT32) {
++                    out = gguf_get_val_u32(gctx, kid);
++                    return GgufReadStatus::Ok;
++                }
++                return GgufReadStatus::Invalid;
++            };
++            auto read_gguf_u32_or_arr_max_strict = [](const gguf_context * gctx, const std::string & key, uint32_t & out) -> GgufReadStatus {
++                const int64_t kid = gguf_find_key(gctx, key.c_str());
++                if (kid < 0) {
++                    return GgufReadStatus::Missing;
++                }
++                const auto kt = gguf_get_kv_type(gctx, kid);
++                if (kt == GGUF_TYPE_UINT32) {
++                    out = gguf_get_val_u32(gctx, kid);
++                    return GgufReadStatus::Ok;
++                }
++                if (kt == GGUF_TYPE_ARRAY) {
++                    const auto at = gguf_get_arr_type(gctx, kid);
++                    const size_t n = gguf_get_arr_n(gctx, kid);
++                    // P1-01: NEVER call gguf_get_arr_data() before checking at != GGUF_TYPE_STRING!
++                    if (at != GGUF_TYPE_UINT32 || n == 0) {
++                        return GgufReadStatus::Invalid;
++                    }
++                    const void * data = gguf_get_arr_data(gctx, kid);
++                    if (!data) {
++                        return GgufReadStatus::Invalid;
++                    }
++                    const auto * p = static_cast<const uint32_t *>(data);
++                    uint32_t mx = 0u;
++                    for (size_t i = 0; i < n; ++i) {
++                        mx = std::max(mx, p[i]);
++                    }
++                    out = mx;
++                    return GgufReadStatus::Ok;
++                }
++                return GgufReadStatus::Invalid;
++            };
++            // N-01: Match src/llama-vocab.cpp:2327-2347 precedence:
++            // unless tokenizer.ggml.model is "no_vocab"/"none", tokenizer.ggml.tokens wins over <arch>.vocab_size.
++            auto read_gguf_vocab_size_strict = [&](const gguf_context * gctx, const std::string & arch, uint32_t & out) -> GgufReadStatus {
++                std::string tok_model;
++                const int64_t tm_id = gguf_find_key(gctx, "tokenizer.ggml.model");
++                if (tm_id >= 0) {
++                    if (gguf_get_kv_type(gctx, tm_id) != GGUF_TYPE_STRING) {
++                        return GgufReadStatus::Invalid;
++                    }
++                    tok_model = gguf_get_val_str(gctx, tm_id);
++                }
++                const bool no_vocab = (tok_model == "no_vocab" || tok_model == "none");
++                if (!no_vocab) {
++                    const int64_t tok_id = gguf_find_key(gctx, "tokenizer.ggml.tokens");
++                    if (tok_id >= 0) {
++                        if (gguf_get_kv_type(gctx, tok_id) != GGUF_TYPE_ARRAY ||
++                            gguf_get_arr_type(gctx, tok_id) != GGUF_TYPE_STRING) {
++                            return GgufReadStatus::Invalid;
++                        }
++                        const size_t n = gguf_get_arr_n(gctx, tok_id);
++                        if (n == 0 || n > UINT32_MAX) {
++                            return GgufReadStatus::Invalid;
++                        }
++                        out = static_cast<uint32_t>(n);
++                        return GgufReadStatus::Ok;
++                    }
++                }
++                return read_gguf_strict_u32(gctx, arch + ".vocab_size", out);
++            };
++            // P2-03 + N-05: Deterministic single shard resolver covering shard 0..sc-1 with checked size summation.
++            auto resolve_gguf_shards_checked = [](const std::vector<std::string> & paths,
++                                                  std::vector<std::string> & out_shards,
++                                                  uint64_t & out_total_bytes,
++                                                  std::string & out_err) -> bool {
++                out_shards.clear();
++                out_total_bytes = 0ULL;
++                out_err.clear();
++                if (paths.empty()) {
++                    out_err = "empty_model_paths";
++                    return false;
++                }
++                out_shards = paths;
++                struct gguf_init_params gp = { /* .no_alloc = */ true, /* .ctx = */ nullptr };
++                gguf_context * gctx = gguf_init_from_file(paths[0].c_str(), gp);
++                if (!gctx) {
++                    out_err = "unreadable_gguf_header";
++                    return false;
++                }
++                if (out_shards.size() == 1u) {
++                    const int64_t sc_id = gguf_find_key(gctx, "split.count");
++                    const int64_t sn_id = gguf_find_key(gctx, "split.no");
++                    uint32_t sc = 0u, sn = 0u;
++                    bool bad_split = false;
++                    if (sc_id >= 0) {
++                        const auto t = gguf_get_kv_type(gctx, sc_id);
++                        if (t == GGUF_TYPE_UINT16) sc = gguf_get_val_u16(gctx, sc_id);
++                        else if (t == GGUF_TYPE_UINT32) sc = gguf_get_val_u32(gctx, sc_id);
++                        else bad_split = true;
++                    }
++                    if (sn_id >= 0) {
++                        const auto t = gguf_get_kv_type(gctx, sn_id);
++                        if (t == GGUF_TYPE_UINT16) sn = gguf_get_val_u16(gctx, sn_id);
++                        else if (t == GGUF_TYPE_UINT32) sn = gguf_get_val_u32(gctx, sn_id);
++                        else bad_split = true;
++                    }
++                    if (bad_split || sc > 256u || (sc > 1u && sn >= sc)) {
++                        gguf_free(gctx);
++                        out_err = "invalid_split_metadata";
++                        return false;
++                    }
++                    if (sc > 1u) {
++                        std::vector<char> pbuf(paths[0].size() + 1u, 0);
++                        const int32_t plen = llama_split_prefix(
++                            pbuf.data(), pbuf.size(), paths[0].c_str(),
++                            static_cast<int32_t>(sn), static_cast<int32_t>(sc));
++                        if (plen <= 0) {
++                            gguf_free(gctx);
++                            out_err = "invalid_split_filename";
++                            return false;
++                        }
++                        const std::string pfx(pbuf.data(), static_cast<size_t>(plen));
++                        out_shards.clear();
++                        for (uint32_t si = 0u; si < sc; ++si) {
++                            std::vector<char> sbuf(pfx.size() + 64u, 0);
++                            const int32_t slen = llama_split_path(
++                                sbuf.data(), sbuf.size(), pfx.c_str(),
++                                static_cast<int32_t>(si), static_cast<int32_t>(sc));
++                            if (slen <= 0) {
++                                gguf_free(gctx);
++                                out_err = "invalid_split_shard_path";
++                                return false;
++                            }
++                            out_shards.emplace_back(sbuf.data(), static_cast<size_t>(slen));
++                        }
++                    }
++                }
++                gguf_free(gctx);
++
++                constexpr uint64_t kMaxBytes = (1ULL << 60);
++                for (const auto & sp : out_shards) {
++                    std::error_code ec;
++                    const auto sz = std::filesystem::file_size(sp, ec);
++                    if (ec) {
++                        out_err = "missing_or_unreadable_shard";
++                        return false;
++                    }
++                    const uint64_t u = static_cast<uint64_t>(sz);
++                    out_total_bytes = (u >= kMaxBytes || out_total_bytes >= kMaxBytes - u)
++                        ? kMaxBytes
++                        : (out_total_bytes + u);
++                }
++                return true;
++            };
++            auto probe_gguf_draft_meta = [&](const std::vector<std::string> & paths, uint64_t & out_file_bytes) -> ppr::Eagle3DraftMeta {
++                ppr::Eagle3DraftMeta m{};
++                out_file_bytes = 0ULL;
++                std::vector<std::string> dft_shards;
++                std::string shard_err;
++                if (!resolve_gguf_shards_checked(paths, dft_shards, out_file_bytes, shard_err)) {
++                    m.metadata_invalid = true;
++                    m.metadata_error = shard_err;
++                    return m;
++                }
++                struct gguf_init_params gp = { /* .no_alloc = */ true, /* .ctx = */ nullptr };
++                gguf_context * gctx = gguf_init_from_file(dft_shards[0].c_str(), gp);
++                if (!gctx) {
++                    m.metadata_invalid = true;
++                    m.metadata_error = "unreadable_draft_shard0";
++                    return m;
++                }
++                const int64_t arch_id = gguf_find_key(gctx, "general.architecture");
++                std::string arch;
++                if (arch_id >= 0) {
++                    if (gguf_get_kv_type(gctx, arch_id) != GGUF_TYPE_STRING) {
++                        m.metadata_invalid = true;
++                        m.metadata_error = "invalid_arch_type";
++                    } else {
++                        arch = gguf_get_val_str(gctx, arch_id);
++                    }
++                }
++                if (!m.metadata_invalid && !arch.empty()) {
++                    m.is_eagle3 = (arch == "eagle3");
++                    auto mark_inv = [&](const char * why) {
++                        if (!m.metadata_invalid) {
++                            m.metadata_invalid = true;
++                            m.metadata_error = why;
++                        }
++                    };
++                    if (read_gguf_strict_u32(gctx, arch + ".block_count", m.block_count) == GgufReadStatus::Invalid) {
++                        mark_inv("invalid_block_count_type");
++                    }
++                    if (read_gguf_strict_u32(gctx, arch + ".embedding_length", m.n_embd) == GgufReadStatus::Invalid) {
++                        mark_inv("invalid_embedding_length_type");
++                    }
++                    if (read_gguf_vocab_size_strict(gctx, arch, m.n_vocab) == GgufReadStatus::Invalid) {
++                        mark_inv("invalid_vocab_size_type");
++                    }
++                    const auto st_nh = read_gguf_u32_or_arr_max_strict(gctx, arch + ".attention.head_count", m.n_head);
++                    if (st_nh == GgufReadStatus::Invalid) {
++                        mark_inv("invalid_head_count_type");
++                    }
++                    const auto st_nhkv = read_gguf_u32_or_arr_max_strict(gctx, arch + ".attention.head_count_kv", m.n_head_kv);
++                    if (st_nhkv == GgufReadStatus::Invalid) {
++                        mark_inv("invalid_head_count_kv_type");
++                    } else if (st_nhkv == GgufReadStatus::Missing) {
++                        m.n_head_kv = m.n_head;
++                    }
++                    // P1-02: Mirror src/llama-model.cpp:2077-2085 — key_length & value_length independently default to n_embd / n_head.
++                    const uint32_t default_head_dim = (m.n_head > 0u && m.n_embd > 0u) ? (m.n_embd / m.n_head) : 0u;
++                    uint32_t kl = 0u, vl = 0u, rd = 0u;
++                    const auto st_kl = read_gguf_strict_u32(gctx, arch + ".attention.key_length", kl);
++                    if (st_kl == GgufReadStatus::Invalid) {
++                        mark_inv("invalid_key_length_type");
++                    }
++                    m.head_dim_k = (st_kl == GgufReadStatus::Ok) ? kl : default_head_dim;
++
++                    const auto st_vl = read_gguf_strict_u32(gctx, arch + ".attention.value_length", vl);
++                    if (st_vl == GgufReadStatus::Invalid) {
++                        mark_inv("invalid_value_length_type");
++                    }
++                    m.head_dim_v = (st_vl == GgufReadStatus::Ok) ? vl : default_head_dim;
++
++                    const auto st_rd = read_gguf_strict_u32(gctx, arch + ".rope.dimension_count", rd);
++                    if (st_rd == GgufReadStatus::Invalid) {
++                        mark_inv("invalid_rope_dimension_count_type");
++                    }
++                    m.n_rot = (st_rd == GgufReadStatus::Ok) ? rd : m.head_dim_k;
++
++                    if (m.is_eagle3) {
++                        uint32_t ths = 0u;
++                        const auto st_ths = read_gguf_strict_u32(gctx, arch + ".target_hidden_size", ths);
++                        if (st_ths == GgufReadStatus::Invalid) {
++                            mark_inv("invalid_target_hidden_size_type");
++                        } else if (st_ths == GgufReadStatus::Ok && ths > 0u) {
++                            m.has_target_hidden_size = true;
++                            m.target_hidden_size = ths;
++                        }
++                        const int64_t tl_id = gguf_find_key(gctx, (arch + ".target_layers").c_str());
++                        if (tl_id >= 0) {
++                            if (gguf_get_kv_type(gctx, tl_id) != GGUF_TYPE_ARRAY) {
++                                mark_inv("invalid_target_layers_type");
++                            } else {
++                                const auto at = gguf_get_arr_type(gctx, tl_id);
++                                const size_t n = gguf_get_arr_n(gctx, tl_id);
++                                // P1-01: Check array element type BEFORE calling gguf_get_arr_data().
++                                if (at != GGUF_TYPE_INT32 && at != GGUF_TYPE_UINT32) {
++                                    mark_inv("invalid_target_layers_elem_type");
++                                } else if (n > 0 && n <= 16) {
++                                    const void * data = gguf_get_arr_data(gctx, tl_id);
++                                    if (!data) {
++                                        mark_inv("null_target_layers_data");
++                                    } else if (at == GGUF_TYPE_INT32) {
++                                        const auto * p = static_cast<const int32_t *>(data);
++                                        m.target_layers.assign(p, p + n);
++                                    } else {
++                                        const auto * p = static_cast<const uint32_t *>(data);
++                                        for (size_t i = 0; i < n; ++i) {
++                                            m.target_layers.push_back(p[i] <= static_cast<uint32_t>(INT32_MAX)
++                                                ? static_cast<int32_t>(p[i]) : -1);
++                                        }
++                                    }
++                                }
++                            }
++                        }
++                        m.fc_checked = true;
++                        auto inspect_draft_tensors = [&](const gguf_context * sctx) {
++                            const int64_t tid_d2t = gguf_find_tensor(sctx, "d2t");
++                            if (tid_d2t >= 0) {
++                                m.has_d2t = true;
++                                const auto dt = gguf_get_tensor_type(sctx, tid_d2t);
++                                const int64_t * ne = gguf_get_tensor_ne(sctx, tid_d2t);
++                                if (dt == GGML_TYPE_I64 && ne && ne[0] > 0 && ne[0] <= UINT32_MAX &&
++                                    ne[1] == 1 && ne[2] == 1 && ne[3] == 1) {
++                                    m.d2t_valid_type_shape = true;
++                                    m.d2t_vocab_size = static_cast<uint32_t>(ne[0]);
++                                } else {
++                                    m.d2t_valid_type_shape = false;
++                                    m.d2t_vocab_size = 0u;
++                                }
++                            }
++                            const int64_t tid_fc = gguf_find_tensor(sctx, "fc.weight");
++                            if (tid_fc >= 0) {
++                                m.has_fc = true;
++                                const int64_t * ne = gguf_get_tensor_ne(sctx, tid_fc);
++                                if (ne && ne[0] > 0 && ne[0] <= UINT32_MAX && ne[1] > 0 && ne[1] <= UINT32_MAX) {
++                                    m.fc_dim0 = static_cast<uint32_t>(ne[0]);
++                                    m.fc_dim1 = static_cast<uint32_t>(ne[1]);
++                                }
++                            }
++                            const int64_t tid_tok = gguf_find_tensor(sctx, "token_embd.weight");
++                            if (tid_tok >= 0) {
++                                m.has_own_tok_embd = true;
++                                const int64_t * ne = gguf_get_tensor_ne(sctx, tid_tok);
++                                if (ne && ne[0] > 0 && ne[0] <= UINT32_MAX && ne[1] > 0 && ne[1] <= UINT32_MAX) {
++                                    m.own_tok_embd_dim0 = static_cast<uint32_t>(ne[0]);
++                                    m.own_tok_embd_rows = static_cast<uint32_t>(ne[1]);
++                                }
++                            }
++                            const int64_t tid_out = gguf_find_tensor(sctx, "output.weight");
++                            if (tid_out >= 0) {
++                                m.has_own_output = true;
++                                const int64_t * ne = gguf_get_tensor_ne(sctx, tid_out);
++                                if (ne && ne[0] > 0 && ne[0] <= UINT32_MAX && ne[1] > 0 && ne[1] <= UINT32_MAX) {
++                                    m.own_output_dim0 = static_cast<uint32_t>(ne[0]);
++                                    m.own_output_rows = static_cast<uint32_t>(ne[1]);
++                                }
++                            }
++                        };
++                        inspect_draft_tensors(gctx);
++                        gguf_free(gctx);
++                        gctx = nullptr;
++                        // Scan remaining shards (shard 0 already inspected above).
++                        for (size_t pi = 1; pi < dft_shards.size(); ++pi) {
++                            gguf_context * sctx = gguf_init_from_file(dft_shards[pi].c_str(), gp);
++                            if (!sctx) {
++                                mark_inv("unreadable_draft_shard");
++                                break;
++                            }
++                            inspect_draft_tensors(sctx);
++                            gguf_free(sctx);
++                        }
++                    }
++                }
++                if (gctx) {
++                    gguf_free(gctx);
++                }
++                return m;
++            };
++            auto probe_gguf_target_meta = [&](const std::vector<std::string> & paths, uint32_t & n_ctx_train_out) -> ppr::Eagle3TargetMeta {
++                ppr::Eagle3TargetMeta t{};
++                n_ctx_train_out = 0u;
++                if (paths.empty()) {
++                    return t;
++                }
++                struct gguf_init_params gp = { /* .no_alloc = */ true, /* .ctx = */ nullptr };
++                gguf_context * gctx = gguf_init_from_file(paths[0].c_str(), gp);
++                if (!gctx) {
++                    return t;
++                }
++                const int64_t arch_id = gguf_find_key(gctx, "general.architecture");
++                if (arch_id >= 0 && gguf_get_kv_type(gctx, arch_id) == GGUF_TYPE_STRING) {
++                    t.arch = gguf_get_val_str(gctx, arch_id);
++                    uint32_t n_block_all = 0u;
++                    uint32_t n_nextn = 0u;
++                    (void) read_gguf_strict_u32(gctx, t.arch + ".block_count", n_block_all);
++                    {
++                        const int64_t nn_id = gguf_find_key(gctx, (t.arch + ".nextn_predict_layers").c_str());
++                        if (nn_id >= 0) {
++                            if (gguf_get_kv_type(gctx, nn_id) == GGUF_TYPE_UINT32) {
++                                n_nextn = gguf_get_val_u32(gctx, nn_id);
++                            } else if (gguf_get_kv_type(gctx, nn_id) == GGUF_TYPE_INT32) {
++                                const int32_t v = gguf_get_val_i32(gctx, nn_id);
++                                if (v > 0) n_nextn = static_cast<uint32_t>(v);
++                            }
++                        }
++                    }
++                    // P1-05: Match src/llama-hparams.cpp:363 logical llama_model_n_layer() = block_count - nextn_predict_layers,
++                    // plus src/models/inkling2-loop.cpp:24 virtual loop visit expansion.
++                    uint32_t n_layer_logical = (n_block_all > n_nextn) ? (n_block_all - n_nextn) : 0u;
++                    if (t.arch == "inkling2_loop" && n_layer_logical > 0u) {
++                        uint32_t lstart = 0u, lend = 0u, lcnt = 0u;
++                        if (read_gguf_strict_u32(gctx, t.arch + ".loop.start", lstart) == GgufReadStatus::Ok &&
++                            read_gguf_strict_u32(gctx, t.arch + ".loop.end",   lend)   == GgufReadStatus::Ok &&
++                            read_gguf_strict_u32(gctx, t.arch + ".loop.count", lcnt)   == GgufReadStatus::Ok &&
++                            lend > lstart && lcnt > 1u) {
++                            const uint64_t extra = static_cast<uint64_t>(lcnt - 1u) * static_cast<uint64_t>(lend - lstart);
++                            if (extra <= UINT32_MAX - n_layer_logical) {
++                                n_layer_logical += static_cast<uint32_t>(extra);
++                            }
++                        }
++                    }
++                    t.n_layer = n_layer_logical;
++                    (void) read_gguf_strict_u32(gctx, t.arch + ".embedding_length", t.n_embd);
++                    (void) read_gguf_strict_u32(gctx, t.arch + ".embedding_length_out", t.n_embd_out);
++                    (void) read_gguf_strict_u32(gctx, t.arch + ".n_deepstack_layers", t.n_deepstack_layers);
++                    (void) read_gguf_strict_u32(gctx, t.arch + ".decision.block_count", t.n_layer_decision);
++                    (void) read_gguf_vocab_size_strict(gctx, t.arch, t.n_vocab);
++                    (void) read_gguf_strict_u32(gctx, t.arch + ".context_length", n_ctx_train_out);
++                    t.has_pooling = (params_base.pooling_type != LLAMA_POOLING_TYPE_NONE &&
++                                     params_base.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED);
++                    t.arch_supports_layer_inp   = llama_ppr_arch_supports_eagle3(t.arch.c_str(), /*requires_layer_inp=*/true,  /*requires_final_nextn=*/false);
++                    t.arch_supports_final_nextn = llama_ppr_arch_supports_eagle3(t.arch.c_str(), /*requires_layer_inp=*/false, /*requires_final_nextn=*/true);
++                    const int64_t tid_tgt_out = gguf_find_tensor(gctx, "output.weight");
++                    if (tid_tgt_out >= 0 && t.n_vocab > 0u) {
++                        const int64_t * ne = gguf_get_tensor_ne(gctx, tid_tgt_out);
++                        if (ne && ne[1] != static_cast<int64_t>(t.n_vocab)) {
++                            t.target_output_vocab_matches = false;
++                        }
++                    }
++                }
++                gguf_free(gctx);
++                return t;
++            };
++            auto clear_abandoned_external_draft = [&]() {
++                if (has_draft || params_base.speculative.has_dft()) {
++                    params_base.speculative.draft.mparams = {};
++                    params_base.speculative.draft.devices.clear();
++                    params_base.speculative.draft.n_gpu_layers = -1;
++                }
++            };
++
++            uint32_t ppr_tgt_n_ctx_train = 0u;
++            uint64_t ppr_dft_file_bytes = 0ULL;
++            ppr::Eagle3DraftMeta  ppr_dft_meta{};
++            ppr::Eagle3TargetMeta ppr_tgt_meta{};
++            uint32_t ppr_eagle3_distinct_layers = 0u;
++            if (has_draft) {
++                ppr_dft_meta = probe_gguf_draft_meta(params_base.speculative.draft.mparams.get_paths(), ppr_dft_file_bytes);
++                ppr_tgt_meta = probe_gguf_target_meta(params_base.model.get_paths(), ppr_tgt_n_ctx_train);
++            }
++
++            // v0.6.6 Track 2 + Review Round 1/2 (P1-A, P1-2, P2-1, P2-A/B/C, Option A) + v0.6.14 EAGLE-3:
 +            // Startup PPR_SPEC_AUTO (--spec-auto off|auto|on; balanced/throughput -> auto, exact -> off).
 +            // Explicit --spec-type / --spec-default (including --spec-type none) ALWAYS takes precedence.
 +            bool ppr_spec_auto_yield_allowed = false;
@@ -13215,60 +14381,124 @@ index 5fddbbf..ff4e608 100644
 +                const char * sel_reason = "disabled";
 +
 +                if (blocked_by_exact_or_b2) {
++                    // P1-06: Clear any auto-inferred external draft (e.g. arg.cpp DRAFT_EAGLE3) when
++                    // exact preset or explicit B2 blocks auto speculation so no unvalidated draft loads.
++                    clear_abandoned_external_draft();
++                    has_draft = false;
++                    spec_mtp  = false;
++                    has_spec  = false;
++                    ppr_dft_meta = {};
++                    ppr_dft_file_bytes = 0ULL;
++                    ppr_eagle3_distinct_layers = 0u;
++                    params_base.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE };
 +                    sel_reason = "blocked_exact_or_explicit_b2";
-+                } else if (has_draft) {
-+                    // Chain ngram-mod ahead of external draft model (-md)
-+                    if (!params_base.speculative.ppr_ngram_n_max_explicit) {
-+                        params_base.speculative.ngram_mod.n_max = 8;
-+                    }
-+                    if (!params_base.speculative.ppr_ngram_n_min_explicit) {
-+                        params_base.speculative.ngram_mod.n_min = 1;
-+                    }
-+                    std::vector<common_speculative_type> chained = { COMMON_SPECULATIVE_TYPE_NGRAM_MOD };
-+                    bool added_model_draft = false;
-+                    for (auto t : params_base.speculative.types) {
-+                        if (t != COMMON_SPECULATIVE_TYPE_NONE && t != COMMON_SPECULATIVE_TYPE_NGRAM_MOD) {
-+                            chained.push_back(t);
-+                            added_model_draft = true;
++                } else {
++                    ppr_spec_auto_strict_on = (ppr_rt.spec_auto == "on");
++                    const bool draft_is_eagle3_candidate = has_draft &&
++                        (ppr_dft_meta.is_eagle3 ||
++                         ppr_dft_meta.metadata_invalid ||
++                         std::find(params_base.speculative.types.begin(),
++                                   params_base.speculative.types.end(),
++                                   COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3) != params_base.speculative.types.end());
++                    if (draft_is_eagle3_candidate && (ppr_dft_meta.is_eagle3 || ppr_dft_meta.metadata_invalid)) {
++                        const auto e3_compat = ppr::validate_eagle3_draft_compat(ppr_dft_meta, ppr_tgt_meta);
++                        if (!e3_compat.compatible) {
++                            if (ppr_rt.spec_auto == "on") {
++                                SRV_ERR("[ppr-spec-auto] incompatible eagle3 draft '%s' for target arch='%s': reason=%s\n",
++                                        params_base.speculative.draft.mparams.path.c_str(),
++                                        ppr_tgt_meta.arch.c_str(),
++                                        e3_compat.reason.c_str());
++                                return false;
++                            }
++                            std::fprintf(
++                                stderr,
++                                "[ppr-spec-auto] skip_eagle3 target_arch=%s reason=%s (degrading to built-in MTP or ngram-mod)\n",
++                                ppr_tgt_meta.arch.c_str(),
++                                e3_compat.reason.c_str());
++                            clear_abandoned_external_draft();
++                            has_draft = false;
++                            has_spec  = spec_mtp;
++                            ppr_dft_meta = {};
++                            ppr_dft_file_bytes = 0ULL;
++                            ppr_eagle3_distinct_layers = 0u;
++                            params_base.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE };
++                        } else {
++                            ppr_eagle3_distinct_layers = e3_compat.distinct_target_layers;
 +                        }
 +                    }
-+                    if (!added_model_draft) {
-+                        chained.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
++
++                    if (has_draft && ppr_dft_meta.is_eagle3) {
++                        // v0.6.14: Compatible EAGLE-3 external head: chain ngram-mod -> draft-eagle3
++                        if (!params_base.speculative.ppr_ngram_n_max_explicit) {
++                            params_base.speculative.ngram_mod.n_max = 8;
++                        }
++                        if (!params_base.speculative.ppr_ngram_n_min_explicit) {
++                            params_base.speculative.ngram_mod.n_min = 1;
++                        }
++                        if (!params_base.speculative.ppr_draft_n_max_explicit) {
++                            params_base.speculative.draft.n_max = 3;
++                        }
++                        params_base.speculative.types = {
++                            COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
++                            COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,
++                        };
++                        ppr_auto_eagle3 = true;
++                        ppr_spec_auto_yield_allowed = (ppr_rt.spec_auto == "auto");
++                        sel_reason = "auto_chain_ngram_and_eagle3";
++                    } else if (has_draft) {
++                        // Chain ngram-mod ahead of external draft model (-md)
++                        if (!params_base.speculative.ppr_ngram_n_max_explicit) {
++                            params_base.speculative.ngram_mod.n_max = 8;
++                        }
++                        if (!params_base.speculative.ppr_ngram_n_min_explicit) {
++                            params_base.speculative.ngram_mod.n_min = 1;
++                        }
++                        std::vector<common_speculative_type> chained = { COMMON_SPECULATIVE_TYPE_NGRAM_MOD };
++                        bool added_model_draft = false;
++                        for (auto t : params_base.speculative.types) {
++                            if (t != COMMON_SPECULATIVE_TYPE_NONE && t != COMMON_SPECULATIVE_TYPE_NGRAM_MOD) {
++                                chained.push_back(t);
++                                added_model_draft = true;
++                            }
++                        }
++                        if (!added_model_draft) {
++                            chained.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
++                        }
++                        params_base.speculative.types = std::move(chained);
++                        ppr_spec_auto_yield_allowed = (ppr_rt.spec_auto == "auto");
++                        sel_reason = "auto_chain_ngram_and_external_draft";
++                    } else if (detected_nextn > 0u) {
++                        // Built-in NextN MTP: chain ngram-mod (n_max=8, n_min=1) -> draft-mtp (n_max=2)
++                        if (!params_base.speculative.ppr_ngram_n_max_explicit) {
++                            params_base.speculative.ngram_mod.n_max = 8;
++                        }
++                        if (!params_base.speculative.ppr_ngram_n_min_explicit) {
++                            params_base.speculative.ngram_mod.n_min = 1;
++                        }
++                        if (!params_base.speculative.ppr_draft_n_max_explicit) {
++                            params_base.speculative.draft.n_max = 2;
++                        }
++                        params_base.speculative.types = {
++                            COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
++                            COMMON_SPECULATIVE_TYPE_DRAFT_MTP,
++                        };
++                        spec_mtp = true;
++                        has_spec = true;
++                        ppr_auto_added_mtp = !ppr_user_explicit_load_mtp;
++                        ppr_spec_auto_yield_allowed = (ppr_rt.spec_auto == "auto");
++                        sel_reason = "auto_chain_ngram_and_builtin_mtp";
++                    } else {
++                        // Zero-VRAM universal fallback: ngram-mod (n_max=8, n_min=1, pairs with per-slot D=0 sleep)
++                        if (!params_base.speculative.ppr_ngram_n_max_explicit) {
++                            params_base.speculative.ngram_mod.n_max = 8;
++                        }
++                        if (!params_base.speculative.ppr_ngram_n_min_explicit) {
++                            params_base.speculative.ngram_mod.n_min = 1;
++                        }
++                        params_base.speculative.types = { COMMON_SPECULATIVE_TYPE_NGRAM_MOD };
++                        ppr_spec_auto_yield_allowed = (ppr_rt.spec_auto == "auto");
++                        sel_reason = "auto_zero_vram_ngram_mod";
 +                    }
-+                    params_base.speculative.types = std::move(chained);
-+                    ppr_spec_auto_yield_allowed = (ppr_rt.spec_auto == "auto");
-+                    sel_reason = "auto_chain_ngram_and_external_draft";
-+                } else if (detected_nextn > 0u) {
-+                    // Built-in NextN MTP: chain ngram-mod (n_max=8, n_min=1) -> draft-mtp (n_max=2)
-+                    if (!params_base.speculative.ppr_ngram_n_max_explicit) {
-+                        params_base.speculative.ngram_mod.n_max = 8;
-+                    }
-+                    if (!params_base.speculative.ppr_ngram_n_min_explicit) {
-+                        params_base.speculative.ngram_mod.n_min = 1;
-+                    }
-+                    if (!params_base.speculative.ppr_draft_n_max_explicit) {
-+                        params_base.speculative.draft.n_max = 2;
-+                    }
-+                    params_base.speculative.types = {
-+                        COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
-+                        COMMON_SPECULATIVE_TYPE_DRAFT_MTP,
-+                    };
-+                    spec_mtp = true;
-+                    has_spec = true;
-+                    ppr_auto_added_mtp = !ppr_user_explicit_load_mtp;
-+                    ppr_spec_auto_yield_allowed = (ppr_rt.spec_auto == "auto");
-+                    sel_reason = "auto_chain_ngram_and_builtin_mtp";
-+                } else {
-+                    // Zero-VRAM universal fallback: ngram-mod (n_max=8, n_min=1, pairs with per-slot D=0 sleep)
-+                    if (!params_base.speculative.ppr_ngram_n_max_explicit) {
-+                        params_base.speculative.ngram_mod.n_max = 8;
-+                    }
-+                    if (!params_base.speculative.ppr_ngram_n_min_explicit) {
-+                        params_base.speculative.ngram_mod.n_min = 1;
-+                    }
-+                    params_base.speculative.types = { COMMON_SPECULATIVE_TYPE_NGRAM_MOD };
-+                    ppr_spec_auto_yield_allowed = (ppr_rt.spec_auto == "auto");
-+                    sel_reason = "auto_zero_vram_ngram_mod";
 +                }
 +
 +                // Recompute output limits after updating params_base.speculative.types
@@ -13278,16 +14508,35 @@ index 5fddbbf..ff4e608 100644
 +
 +                std::fprintf(
 +                    stderr,
-+                    "[ppr-spec-auto] mode=%s selected=%s nextn=%u has_draft=%d ngram_n_min=%d ngram_n_max=%d draft_n_max=%d yield_allowed=%d reason=%s\n",
++                    "[ppr-spec-auto] mode=%s selected=%s nextn=%u has_draft=%d eagle3=%d ngram_n_min=%d ngram_n_max=%d draft_n_max=%d yield_allowed=%d reason=%s\n",
 +                    ppr_rt.spec_auto.c_str(),
 +                    common_speculative_type_name_str(params_base.speculative.types).c_str(),
 +                    detected_nextn,
 +                    has_draft ? 1 : 0,
++                    (has_draft && ppr_dft_meta.is_eagle3) ? 1 : 0,
 +                    params_base.speculative.ngram_mod.n_min,
 +                    params_base.speculative.ngram_mod.n_max,
 +                    params_base.speculative.draft.n_max,
 +                    ppr_spec_auto_yield_allowed ? 1 : 0,
 +                    sel_reason);
++            }
++
++            // P1-06: Enforce the EAGLE-3 safety gate on EVERY active EAGLE-3 route (including --spec-auto off,
++            // llama-cli default, and explicit --spec-type draft-eagle3) before allocating target/draft VRAM.
++            ppr_active_eagle3 = has_draft && (ppr_dft_meta.is_eagle3 ||
++                std::find(params_base.speculative.types.begin(),
++                          params_base.speculative.types.end(),
++                          COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3) != params_base.speculative.types.end());
++            if (ppr_active_eagle3) {
++                const auto e3_gate = ppr::validate_eagle3_draft_compat(ppr_dft_meta, ppr_tgt_meta);
++                if (!e3_gate.compatible) {
++                    SRV_ERR("[ppr-spec] incompatible eagle3 draft '%s' for target arch='%s': reason=%s\n",
++                            params_base.speculative.draft.mparams.path.c_str(),
++                            ppr_tgt_meta.arch.c_str(),
++                            e3_gate.reason.c_str());
++                    return false;
++                }
++                ppr_eagle3_distinct_layers = e3_gate.distinct_target_layers;
 +            }
 +
 +            ppr::ResolvedRuntimeConfig ppr_rt_ctx = ppr_rt;
@@ -13304,22 +14553,64 @@ index 5fddbbf..ff4e608 100644
 +            ppr::ScopedHostBudgetBroker broker_scope(ppr_host_budget_broker);
 +            const int32_t ppr_spec_n_max = common_speculative_n_max(&params_base.speculative);
 +            uint64_t ppr_draft_vram_res = 0;
++            uint64_t ppr_target_vram_res = 0;
 +            int32_t  ppr_draft_vram_dev = -1;
 +            if (has_draft) {
 +                const common_params dft_probe = common_base_params_to_speculative(params_base);
-+                // P2-6: Respect draft offload layers (--gpu-layers-draft 0 -> CPU-only => 0 VRAM)
-+                // and draft device placement (--device-draft -> map against target GPU list).
-+                if (dft_probe.n_gpu_layers != 0) {
-+                    std::vector<ggml_backend_dev_t> tgt_gpus = params_base.devices;
-+                    if (tgt_gpus.empty()) {
-+                        for (size_t di = 0; di < ggml_backend_dev_count(); ++di) {
-+                            ggml_backend_dev_t d = ggml_backend_dev_get(di);
-+                            const auto dt = ggml_backend_dev_type(d);
-+                            if (dt == GGML_BACKEND_DEVICE_TYPE_GPU || dt == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-+                                tgt_gpus.push_back(d);
-+                            }
++                const bool is_eagle3_draft = ppr_active_eagle3;
++                std::vector<ggml_backend_dev_t> tgt_gpus = params_base.devices;
++                if (tgt_gpus.empty()) {
++                    for (size_t di = 0; di < ggml_backend_dev_count(); ++di) {
++                        ggml_backend_dev_t d = ggml_backend_dev_get(di);
++                        const auto dt = ggml_backend_dev_type(d);
++                        if (dt == GGML_BACKEND_DEVICE_TYPE_GPU || dt == GGML_BACKEND_DEVICE_TYPE_IGPU) {
++                            tgt_gpus.push_back(d);
 +                        }
 +                    }
++                }
++
++                // P2-05: When -c 0 and !kv_unified with n_parallel > 1, common/fit.cpp multiplies
++                // n_ctx_train by n_parallel; reflect that scaling in pre-fit draft_n_ctx.
++                uint64_t est_draft_n_ctx = 4096ULL;
++                if (dft_probe.n_ctx > 0) {
++                    est_draft_n_ctx = static_cast<uint64_t>(dft_probe.n_ctx);
++                } else if (params_base.n_ctx > 0) {
++                    est_draft_n_ctx = static_cast<uint64_t>(params_base.n_ctx);
++                } else {
++                    const uint64_t base_ctx = (ppr_tgt_n_ctx_train > 0u) ? static_cast<uint64_t>(ppr_tgt_n_ctx_train) : 4096ULL;
++                    const uint64_t mult = (!params_base.kv_unified && params_base.n_parallel > 1)
++                        ? static_cast<uint64_t>(params_base.n_parallel) : 1ULL;
++                    est_draft_n_ctx = (base_ctx > (1ULL << 40) / mult) ? (1ULL << 40) : (base_ctx * mult);
++                }
++
++                ppr::ExternalDraftVramEstimateInput vin{};
++                vin.file_bytes = ppr_dft_file_bytes;
++                vin.n_gpu_layers = dft_probe.n_gpu_layers;
++                vin.draft_n_layer = ppr_dft_meta.block_count;
++                vin.draft_n_ctx = est_draft_n_ctx;
++                vin.draft_n_head_kv  = ppr_dft_meta.n_head_kv;
++                vin.draft_head_dim_k = ppr_dft_meta.head_dim_k;
++                vin.draft_head_dim_v = ppr_dft_meta.head_dim_v;
++                vin.k_bytes_per_elem =
++                    static_cast<double>(ggml_type_size(dft_probe.cache_type_k)) /
++                    static_cast<double>(std::max<int64_t>(1, ggml_blck_size(dft_probe.cache_type_k)));
++                vin.v_bytes_per_elem =
++                    static_cast<double>(ggml_type_size(dft_probe.cache_type_v)) /
++                    static_cast<double>(std::max<int64_t>(1, ggml_blck_size(dft_probe.cache_type_v)));
++                vin.is_eagle3 = is_eagle3_draft;
++                vin.has_own_output = ppr_dft_meta.has_own_output;
++                vin.has_d2t = ppr_dft_meta.has_d2t;
++                vin.d2t_vocab_size = ppr_dft_meta.d2t_vocab_size;
++                vin.eagle3_distinct_target_layers = ppr_eagle3_distinct_layers;
++                vin.draft_n_vocab = (ppr_dft_meta.n_vocab > 0u) ? ppr_dft_meta.n_vocab : ppr_tgt_meta.n_vocab;
++                vin.draft_n_ubatch = dft_probe.n_ubatch > 0 ? static_cast<uint32_t>(dft_probe.n_ubatch) : 0u;
++                vin.target_n_embd = ppr_tgt_meta.n_embd;
++                vin.target_n_ubatch = params_base.n_ubatch > 0 ? static_cast<uint32_t>(params_base.n_ubatch) : 512u;
++                const auto vest = ppr::estimate_external_draft_vram(vin);
++
++                // P1-07 + P2-04: Reserve draft VRAM on draft GPU AND target GPU 0 reserve
++                // (t_layer_inp + shared lm_head logits when -ngld 0 or draft is on another GPU).
++                if (vest.output_on_gpu && ppr_dft_file_bytes > 0) {
 +                    ggml_backend_dev_t dft_primary = !dft_probe.devices.empty()
 +                        ? dft_probe.devices[0]
 +                        : (!tgt_gpus.empty() ? tgt_gpus[0] : nullptr);
@@ -13329,37 +14620,17 @@ index 5fddbbf..ff4e608 100644
 +                            break;
 +                        }
 +                    }
-+                    if (ppr_draft_vram_dev >= 0) {
-+                        uint64_t dft_bytes = 0;
-+                        for (const auto & dp : dft_probe.model.get_paths()) {
-+                            std::error_code ec;
-+                            const auto sz = std::filesystem::file_size(dp, ec);
-+                            if (!ec) {
-+                                dft_bytes += static_cast<uint64_t>(sz);
-+                            }
-+                        }
-+                        if (dft_bytes > 0) {
-+                            // Scale partial layer offload conservatively when a finite layer count is given.
-+                            uint64_t weight_res = dft_bytes;
-+                            if (dft_probe.n_gpu_layers > 0 && dft_probe.n_gpu_layers < 28) {
-+                                weight_res = (dft_bytes * static_cast<uint64_t>(dft_probe.n_gpu_layers)) / 28ULL;
-+                            }
-+                            const uint64_t dft_ctx = dft_probe.n_ctx > 0
-+                                ? static_cast<uint64_t>(dft_probe.n_ctx)
-+                                : static_cast<uint64_t>(params_base.n_ctx > 0 ? params_base.n_ctx : 4096);
-+                            const double kb_per_elem =
-+                                static_cast<double>(ggml_type_size(dft_probe.cache_type_k)) /
-+                                static_cast<double>(std::max<int64_t>(1, ggml_blck_size(dft_probe.cache_type_k)));
-+                            const double vb_per_elem =
-+                                static_cast<double>(ggml_type_size(dft_probe.cache_type_v)) /
-+                                static_cast<double>(std::max<int64_t>(1, ggml_blck_size(dft_probe.cache_type_v)));
-+                            // Conservative small-draft KV estimate (28 layers x 1024 KV dim per K/V) + 128 MiB compute slack.
-+                            const uint64_t est_kv_bytes = static_cast<uint64_t>(
-+                                static_cast<double>(dft_ctx) * 28.0 * 1024.0 * (kb_per_elem + vb_per_elem));
-+                            const uint64_t slack_bytes = std::max<uint64_t>(128ULL << 20, est_kv_bytes + (128ULL << 20));
-+                            ppr_draft_vram_res = weight_res + slack_bytes;
-+                        }
++                    if (ppr_draft_vram_dev == 0) {
++                        ppr_draft_vram_res = vest.draft_device_bytes;
++                        ppr_target_vram_res = is_eagle3_draft ? vest.target_extract_bytes : 0ULL;
++                    } else if (ppr_draft_vram_dev > 0) {
++                        ppr_draft_vram_res = vest.draft_device_bytes;
++                        ppr_target_vram_res = is_eagle3_draft ? vest.target_other_device_bytes : 0ULL;
++                    } else if (is_eagle3_draft && !tgt_gpus.empty()) {
++                        ppr_target_vram_res = vest.target_other_device_bytes;
 +                    }
++                } else if (is_eagle3_draft && !tgt_gpus.empty()) {
++                    ppr_target_vram_res = vest.target_other_device_bytes;
 +                }
 +            } else if (spec_mtp) {
 +                // v0.6.3 P2-1 + v0.6.5 Review P1-2: Sentinel device -2 delegates built-in MTP VRAM
@@ -13368,16 +14639,19 @@ index 5fddbbf..ff4e608 100644
 +                ppr_draft_vram_dev = -2;
 +                ppr_draft_vram_res = 0;
 +            }
++            ppr_had_ext_vram_reserve = (ppr_draft_vram_res > 0ULL || ppr_target_vram_res > 0ULL);
 +            struct ScopedPprSpecHints {
-+                ScopedPprSpecHints(uint32_t max_draft, uint64_t vram_res, int32_t dev_idx,
++                ScopedPprSpecHints(uint32_t max_draft, uint64_t vram_res, uint64_t tgt_res, int32_t dev_idx,
 +                                   ggml_type dft_tk, ggml_type dft_tv, bool allow_yield) noexcept {
 +                    llama_ppr_set_next_context_spec_draft_device(dev_idx);
 +                    llama_ppr_set_next_context_spec_draft_kv_types(dft_tk, dft_tv);
 +                    llama_ppr_set_next_context_spec_auto_yield(allow_yield);
++                    llama_ppr_set_next_context_spec_target_vram_reserve(tgt_res);
 +                    llama_ppr_set_next_context_spec_hint(max_draft, vram_res);
 +                }
 +                ~ScopedPprSpecHints() noexcept {
 +                    llama_ppr_set_next_context_spec_hint(0U, 0ULL);
++                    llama_ppr_set_next_context_spec_target_vram_reserve(0ULL);
 +                    llama_ppr_set_next_context_spec_draft_device(0);
 +                    llama_ppr_set_next_context_spec_draft_kv_types(GGML_TYPE_COUNT, GGML_TYPE_COUNT);
 +                    llama_ppr_set_next_context_spec_auto_yield(false);
@@ -13385,26 +14659,19 @@ index 5fddbbf..ff4e608 100644
 +            } spec_hints_scope(
 +                ppr_spec_n_max > 0 ? std::min<uint32_t>(15U, static_cast<uint32_t>(ppr_spec_n_max)) : 0U,
 +                ppr_draft_vram_res,
++                ppr_target_vram_res,
 +                ppr_draft_vram_dev,
 +                spec_mtp ? params_base.speculative.draft.cache_type_k : GGML_TYPE_COUNT,
 +                spec_mtp ? params_base.speculative.draft.cache_type_v : GGML_TYPE_COUNT,
 +                ppr_spec_auto_yield_allowed);
 +            const int32_t prev_n_outputs_max = params_base.n_outputs_max;
++            const int32_t prev_n_outputs_max_per_seq = params_base.n_outputs_max_per_seq;
 +            llama_init = common_init_from_params(params_base);
 +
-+            // Review P2-1 + Option A + Round 2 P2-A / P2-B:
++            // Review P2-1 + Option A + Round 2 P2-A / P2-B + v0.6.14 P2-06:
 +            // If plan_kv_auto yielded auto-selected spec (stage 1: drop model draft & keep ngram-mod;
-+            // stage 2: disable all spec), update params_base, clear any abandoned external draft mparams
-+            // so reload's common_fit_apply() never re-opens or over-projects the abandoned draft GGUF,
-+            // and—when auto-loaded NextN weights were released—re-plan ngram-mod first on the actual
-+            // post-release VRAM budget before falling back to disable_all_spec.
-+            auto clear_abandoned_external_draft = [&]() {
-+                if (has_draft || params_base.speculative.has_dft()) {
-+                    params_base.speculative.draft.mparams = {};
-+                    params_base.speculative.draft.devices.clear();
-+                    params_base.speculative.draft.n_gpu_layers = -1;
-+                }
-+            };
++            // stage 2: disable all spec), update params_base, clear any abandoned external draft mparams,
++            // and reload whenever auto-loaded NextN weights were released OR output limits (total or per_seq) changed.
 +            if (llama_init && llama_init->context() != nullptr) {
 +                const int32_t yield_state = llama_ppr_get_spec_auto_yield_state(llama_init->context());
 +                if (yield_state == 1) {
@@ -13413,14 +14680,20 @@ index 5fddbbf..ff4e608 100644
 +                    has_draft = false;
 +                    spec_mtp  = false;
 +                    has_spec  = false;
++                    ppr_auto_eagle3 = false;
++                    ppr_active_eagle3 = false;
++                    ppr_had_ext_vram_reserve = false;
 +                    const auto new_limits = server_output_limits(params_base);
 +                    params_base.n_outputs_max = new_limits.total;
 +                    params_base.n_outputs_max_per_seq = new_limits.per_seq;
-+                    if (ppr_auto_added_mtp || params_base.n_outputs_max != prev_n_outputs_max) {
++                    if (ppr_auto_added_mtp ||
++                        params_base.n_outputs_max != prev_n_outputs_max ||
++                        params_base.n_outputs_max_per_seq != prev_n_outputs_max_per_seq) {
 +                        std::fprintf(
 +                            stderr,
-+                            "[ppr-spec-auto] reload_after_yield stage=drop_model_draft_keep_ngram release_mtp=%d n_outputs_max=%d->%d\n",
-+                            ppr_auto_added_mtp ? 1 : 0, prev_n_outputs_max, params_base.n_outputs_max);
++                            "[ppr-spec-auto] reload_after_yield stage=drop_model_draft_keep_ngram release_mtp=%d n_outputs_max=%d->%d per_seq=%d->%d\n",
++                            ppr_auto_added_mtp ? 1 : 0, prev_n_outputs_max, params_base.n_outputs_max,
++                            prev_n_outputs_max_per_seq, params_base.n_outputs_max_per_seq);
 +                        llama_init.reset();
 +                        if (ppr_host_budget_broker) {
 +                            ppr_host_budget_broker->reset();
@@ -13428,7 +14701,7 @@ index 5fddbbf..ff4e608 100644
 +                        const int32_t ng_n_max = common_speculative_n_max(&params_base.speculative);
 +                        ScopedPprSpecHints reload_hints(
 +                            ng_n_max > 0 ? std::min<uint32_t>(15U, static_cast<uint32_t>(ng_n_max)) : 0U,
-+                            0ULL, -1, GGML_TYPE_COUNT, GGML_TYPE_COUNT, /*allow_yield=*/false);
++                            0ULL, 0ULL, -1, GGML_TYPE_COUNT, GGML_TYPE_COUNT, /*allow_yield=*/false);
 +                        llama_init = common_init_from_params(params_base);
 +                    }
 +                    ppr_auto_added_mtp = false;
@@ -13437,19 +14710,20 @@ index 5fddbbf..ff4e608 100644
 +                    has_draft = false;
 +                    spec_mtp  = false;
 +                    has_spec  = false;
++                    ppr_auto_eagle3 = false;
++                    ppr_active_eagle3 = false;
++                    ppr_had_ext_vram_reserve = false;
 +                    if (ppr_auto_added_mtp) {
-+                        // Round 2 P2-A: Built-in NextN weights were auto-loaded on GPU during the initial
-+                        // plan_kv_auto, shrinking measured v_avail. Release NextN first, then re-plan
-+                        // "ngram-first, disable-if-needed" on the actual post-release VRAM budget.
 +                        params_base.speculative.types = { COMMON_SPECULATIVE_TYPE_NGRAM_MOD };
 +                        const auto ng_limits = server_output_limits(params_base);
 +                        params_base.n_outputs_max = ng_limits.total;
 +                        params_base.n_outputs_max_per_seq = ng_limits.per_seq;
 +                        const int32_t ng_outputs_max = params_base.n_outputs_max;
++                        const int32_t ng_outputs_per_seq = params_base.n_outputs_max_per_seq;
 +                        std::fprintf(
 +                            stderr,
-+                            "[ppr-spec-auto] reload_after_yield stage=release_mtp_replan_ngram release_mtp=1 n_outputs_max=%d->%d\n",
-+                            prev_n_outputs_max, ng_outputs_max);
++                            "[ppr-spec-auto] reload_after_yield stage=release_mtp_replan_ngram release_mtp=1 n_outputs_max=%d->%d per_seq=%d->%d\n",
++                            prev_n_outputs_max, ng_outputs_max, prev_n_outputs_max_per_seq, ng_outputs_per_seq);
 +                        llama_init.reset();
 +                        if (ppr_host_budget_broker) {
 +                            ppr_host_budget_broker->reset();
@@ -13459,7 +14733,7 @@ index 5fddbbf..ff4e608 100644
 +                        {
 +                            ScopedPprSpecHints replan_hints(
 +                                ng_n_max > 0 ? std::min<uint32_t>(15U, static_cast<uint32_t>(ng_n_max)) : 0U,
-+                                0ULL, -1, GGML_TYPE_COUNT, GGML_TYPE_COUNT, /*allow_yield=*/true);
++                                0ULL, 0ULL, -1, GGML_TYPE_COUNT, GGML_TYPE_COUNT, /*allow_yield=*/true);
 +                            llama_init = common_init_from_params(params_base);
 +                        }
 +                        if (llama_init && llama_init->context() != nullptr &&
@@ -13468,17 +14742,19 @@ index 5fddbbf..ff4e608 100644
 +                            const auto none_limits = server_output_limits(params_base);
 +                            params_base.n_outputs_max = none_limits.total;
 +                            params_base.n_outputs_max_per_seq = none_limits.per_seq;
-+                            if (params_base.n_outputs_max != ng_outputs_max) {
++                            if (params_base.n_outputs_max != ng_outputs_max ||
++                                params_base.n_outputs_max_per_seq != ng_outputs_per_seq) {
 +                                std::fprintf(
 +                                    stderr,
-+                                    "[ppr-spec-auto] reload_after_yield stage=disable_all_spec release_mtp=0 n_outputs_max=%d->%d\n",
-+                                    ng_outputs_max, params_base.n_outputs_max);
++                                    "[ppr-spec-auto] reload_after_yield stage=disable_all_spec release_mtp=0 n_outputs_max=%d->%d per_seq=%d->%d\n",
++                                    ng_outputs_max, params_base.n_outputs_max,
++                                    ng_outputs_per_seq, params_base.n_outputs_max_per_seq);
 +                                llama_init.reset();
 +                                if (ppr_host_budget_broker) {
 +                                    ppr_host_budget_broker->reset();
 +                                }
 +                                ScopedPprSpecHints reload_hints(
-+                                    0U, 0ULL, 0, GGML_TYPE_COUNT, GGML_TYPE_COUNT, /*allow_yield=*/false);
++                                    0U, 0ULL, 0ULL, 0, GGML_TYPE_COUNT, GGML_TYPE_COUNT, /*allow_yield=*/false);
 +                                llama_init = common_init_from_params(params_base);
 +                            }
 +                        }
@@ -13487,17 +14763,19 @@ index 5fddbbf..ff4e608 100644
 +                        const auto new_limits = server_output_limits(params_base);
 +                        params_base.n_outputs_max = new_limits.total;
 +                        params_base.n_outputs_max_per_seq = new_limits.per_seq;
-+                        if (params_base.n_outputs_max != prev_n_outputs_max) {
++                        if (params_base.n_outputs_max != prev_n_outputs_max ||
++                            params_base.n_outputs_max_per_seq != prev_n_outputs_max_per_seq) {
 +                            std::fprintf(
 +                                stderr,
-+                                "[ppr-spec-auto] reload_after_yield stage=disable_all_spec release_mtp=0 n_outputs_max=%d->%d\n",
-+                                prev_n_outputs_max, params_base.n_outputs_max);
++                                "[ppr-spec-auto] reload_after_yield stage=disable_all_spec release_mtp=0 n_outputs_max=%d->%d per_seq=%d->%d\n",
++                                prev_n_outputs_max, params_base.n_outputs_max,
++                                prev_n_outputs_max_per_seq, params_base.n_outputs_max_per_seq);
 +                            llama_init.reset();
 +                            if (ppr_host_budget_broker) {
 +                                ppr_host_budget_broker->reset();
 +                            }
 +                            ScopedPprSpecHints reload_hints(
-+                                0U, 0ULL, 0, GGML_TYPE_COUNT, GGML_TYPE_COUNT, /*allow_yield=*/false);
++                                0U, 0ULL, 0ULL, 0, GGML_TYPE_COUNT, GGML_TYPE_COUNT, /*allow_yield=*/false);
 +                            llama_init = common_init_from_params(params_base);
 +                        }
 +                    }
@@ -13532,7 +14810,7 @@ index 5fddbbf..ff4e608 100644
              SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
              return false;
          }
-@@ -1378,6 +1892,13 @@ private:
+@@ -1378,6 +2460,112 @@ private:
  
          add_bos_token = llama_vocab_get_add_bos(vocab);
  
@@ -13541,12 +14819,111 @@ index 5fddbbf..ff4e608 100644
 +        // (including releasing auto-loaded NextN weights & inflated n_outputs_max via single clean reload).
 +        const bool ppr_auto_mtp_fallback_eligible =
 +            (ppr_rt.spec_auto == "auto" && !params_base.speculative.ppr_types_explicit && spec_mtp && !has_draft);
++        bool ppr_auto_eagle3_fallback_eligible =
++            (ppr_rt.spec_auto == "auto" && !params_base.speculative.ppr_types_explicit && ppr_auto_eagle3 && has_draft);
++
++        // v0.6.14 P2-06: Shared clean target reload after late MTP or EAGLE-3 fallback so stranded
++        // HeteroExperts VRAM reserve / auto-loaded NextN weights / inflated output limits are reclaimed.
++        auto ppr_reload_target_after_late_fallback = [&](const char * stage_tag, bool release_mtp,
++                                                         int32_t prev_out, int32_t prev_per_seq) -> bool {
++            std::fprintf(
++                stderr,
++                "[ppr-spec-auto] %s release_mtp=%d n_outputs_max=%d->%d per_seq=%d->%d\n",
++                stage_tag,
++                release_mtp ? 1 : 0,
++                prev_out, params_base.n_outputs_max,
++                prev_per_seq, params_base.n_outputs_max_per_seq);
++            llama_init.reset();
++            model_tgt = nullptr;
++            ctx_tgt   = nullptr;
++            if (ppr_host_budget_broker) {
++                ppr_host_budget_broker->reset();
++            }
++            ppr_had_ext_vram_reserve = false;
++            if (release_mtp) {
++                ppr_auto_added_mtp = false;
++            }
++            ppr::ResolvedRuntimeConfig ppr_rt_fb = ppr_rt;
++            ppr_rt_fb.kv_disk_share_with_prompt_cache =
++                (params_base.cache_ram_mib != 0 && !ppr_rt.kv_disk_dir.empty());
++            struct ScopedFbRt {
++                const void * prev = nullptr;
++                explicit ScopedFbRt(const ppr::ResolvedRuntimeConfig * cfg) noexcept
++                    : prev(llama_ppr_set_thread_resolved_runtime_config(cfg)) {}
++                ~ScopedFbRt() noexcept { (void) llama_ppr_set_thread_resolved_runtime_config(prev); }
++            } fb_rt_scope(&ppr_rt_fb);
++            ppr::ScopedHostBudgetBroker fb_broker_scope(ppr_host_budget_broker);
++            const int32_t ng_n_max = common_speculative_n_max(&params_base.speculative);
++            struct ScopedFbSpecHints {
++                ScopedFbSpecHints(uint32_t max_d, int32_t dev_i, bool allow_y) noexcept {
++                    llama_ppr_set_next_context_spec_draft_device(dev_i);
++                    llama_ppr_set_next_context_spec_draft_kv_types(GGML_TYPE_COUNT, GGML_TYPE_COUNT);
++                    llama_ppr_set_next_context_spec_auto_yield(allow_y);
++                    llama_ppr_set_next_context_spec_target_vram_reserve(0ULL);
++                    llama_ppr_set_next_context_spec_hint(max_d, 0ULL);
++                }
++                ~ScopedFbSpecHints() noexcept {
++                    llama_ppr_set_next_context_spec_hint(0U, 0ULL);
++                    llama_ppr_set_next_context_spec_target_vram_reserve(0ULL);
++                    llama_ppr_set_next_context_spec_draft_device(0);
++                    llama_ppr_set_next_context_spec_draft_kv_types(GGML_TYPE_COUNT, GGML_TYPE_COUNT);
++                    llama_ppr_set_next_context_spec_auto_yield(false);
++                }
++            };
++            auto run_fb_reload = [&](uint32_t max_d, int32_t dev_i, bool allow_y) {
++                ScopedFbSpecHints hints(max_d, dev_i, allow_y);
++                llama_init = common_init_from_params(params_base);
++            };
++            run_fb_reload(
++                ng_n_max > 0 ? std::min<uint32_t>(15U, static_cast<uint32_t>(ng_n_max)) : 0U,
++                -1, /*allow_y=*/true);
++            if (llama_init && llama_init->context() != nullptr &&
++                llama_ppr_get_spec_auto_yield_state(llama_init->context()) == 2) {
++                const int32_t ng_out = params_base.n_outputs_max;
++                const int32_t ng_per_seq = params_base.n_outputs_max_per_seq;
++                params_base.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE };
++                const auto none_lim = server_output_limits(params_base);
++                params_base.n_outputs_max = none_lim.total;
++                params_base.n_outputs_max_per_seq = none_lim.per_seq;
++                if (params_base.n_outputs_max != ng_out || params_base.n_outputs_max_per_seq != ng_per_seq) {
++                    llama_init.reset();
++                    if (ppr_host_budget_broker) {
++                        ppr_host_budget_broker->reset();
++                    }
++                    run_fb_reload(0U, 0, /*allow_y=*/false);
++                }
++            }
++            model_tgt = llama_init ? llama_init->model() : nullptr;
++            ctx_tgt   = llama_init ? llama_init->context() : nullptr;
++            if (model_tgt == nullptr || ctx_tgt == nullptr) {
++                if (ppr_host_budget_broker) {
++                    ppr_host_budget_broker->reset();
++                    ppr_host_budget_broker.reset();
++                }
++                SRV_ERR("failed to reload target model after late spec fallback (%s): '%s'\n",
++                        stage_tag, params_base.model.path.c_str());
++                return false;
++            }
++            vocab = llama_model_get_vocab(model_tgt);
++            is_enc_dec = llama_model_has_encoder(model_tgt) && llama_model_has_decoder(model_tgt);
++            try {
++                decision.init(model_tgt);
++                decision.n_spans_max = llama_n_spans_max(ctx_tgt);
++            } catch (const std::exception & e) {
++                SRV_ERR("failed to re-init decision model after late spec fallback: %s\n", e.what());
++                return false;
++            }
++            n_ctx = llama_n_ctx(ctx_tgt);
++            add_bos_token = llama_vocab_get_add_bos(vocab);
++            params_base.speculative.draft.ctx_tgt = ctx_tgt;
++            return true;
++        };
 +#endif
 +
          if (has_spec) {
              // spec_mtp doesn't use load a model internally, so we report 0.0 and 1.0 manually
              load_progress_callback(0.0f, &load_progress_spec);
-@@ -1390,7 +1911,18 @@ private:
+@@ -1390,22 +2578,151 @@ private:
                  params_dft.load_progress_callback           = load_progress_callback;
                  params_dft.load_progress_callback_user_data = &load_progress_spec;
  
@@ -13565,14 +14942,112 @@ index 5fddbbf..ff4e608 100644
                  model_dft = spec_init->model();
                  ctx_dft   = spec_init->context();
  
-@@ -1400,12 +1932,111 @@ private:
+-                if (has_draft && model_dft == nullptr) {
+-                    SRV_ERR("failed to load draft model, '%s'\n", params_dft.model.path.c_str());
+-                    return false;
++                // v0.6.14 P1-03 + P1-04 + P1-05 + N-03: Authoritative post-load EAGLE-3 validation
++                // against live model_tgt / model_dft / ctx_tgt before creating mmproj or speculative impl.
++                bool postload_eagle3_failed = false;
++                char postload_eagle3_err[256] = {};
++                if (has_draft && model_dft != nullptr) {
++                    const bool is_e3_post =
++                        std::find(params_base.speculative.types.begin(),
++                                  params_base.speculative.types.end(),
++                                  COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3) != params_base.speculative.types.end()
++#ifdef PPR_ON_DEMAND
++                        || ppr_active_eagle3
++#endif
++                        ;
++                    if (is_e3_post &&
++                        !llama_ppr_validate_loaded_eagle3(model_tgt, model_dft, ctx_tgt,
++                                                          postload_eagle3_err, sizeof(postload_eagle3_err))) {
++                        postload_eagle3_failed = true;
++                    }
                  }
  
-                 if (ctx_dft == nullptr) {
+-                if (ctx_dft == nullptr) {
 -                    SRV_ERR("%s", "failed to create MTP context\n");
 -                    return false;
++                if (postload_eagle3_failed || (has_draft && model_dft == nullptr)) {
 +#ifdef PPR_ON_DEMAND
-+                    if (ppr_auto_mtp_fallback_eligible) {
++                    if (ppr_auto_eagle3_fallback_eligible) {
++                        SRV_WRN("[ppr-spec-auto] %s (degrading to ngram-mod%s%s)\n",
++                                postload_eagle3_failed ? "eagle3_postload_validate_failed_fallback_to_ngram_mod"
++                                                       : "eagle3_load_failed_fallback_to_ngram_mod",
++                                postload_eagle3_failed ? ": " : "",
++                                postload_eagle3_failed ? postload_eagle3_err : "");
++                        spec_init.reset();
++                        model_dft = nullptr;
++                        ctx_dft   = nullptr;
++                        has_draft = false;
++                        has_spec  = false;
++                        ppr_auto_eagle3 = false;
++                        ppr_active_eagle3 = false;
++                        ppr_auto_eagle3_fallback_eligible = false;
++                        params_base.speculative.draft.mparams = {};
++                        params_base.speculative.draft.devices.clear();
++                        params_base.speculative.draft.n_gpu_layers = -1;
++                        params_base.speculative.types = { COMMON_SPECULATIVE_TYPE_NGRAM_MOD };
++                        const int32_t prev_fb_out = params_base.n_outputs_max;
++                        const int32_t prev_fb_per_seq = params_base.n_outputs_max_per_seq;
++                        const auto fb_limits = server_output_limits(params_base);
++                        params_base.n_outputs_max = fb_limits.total;
++                        params_base.n_outputs_max_per_seq = fb_limits.per_seq;
++                        if (ppr_had_ext_vram_reserve ||
++                            params_base.n_outputs_max != prev_fb_out ||
++                            params_base.n_outputs_max_per_seq != prev_fb_per_seq) {
++                            if (!ppr_reload_target_after_late_fallback(
++                                    "reload_after_eagle3_load_fail", /*release_mtp=*/false,
++                                    prev_fb_out, prev_fb_per_seq)) {
++                                return false;
++                            }
++                        }
++                    } else
++#endif
++                    {
++                        if (postload_eagle3_failed) {
++                            SRV_ERR("[ppr-spec] loaded eagle3 validation failed for '%s': %s\n",
++                                    params_dft.model.path.c_str(), postload_eagle3_err);
++                        } else {
++                            SRV_ERR("failed to load draft model, '%s'\n", params_dft.model.path.c_str());
++                        }
++                        return false;
++                    }
+                 }
+ 
+-                params_base.speculative.draft.ctx_tgt = ctx_tgt;
+-                params_base.speculative.draft.ctx_dft = ctx_dft;
++                if (has_spec && ctx_dft == nullptr) {
++#ifdef PPR_ON_DEMAND
++                    if (ppr_auto_eagle3_fallback_eligible) {
++                        SRV_WRN("%s", "[ppr-spec-auto] eagle3_ctx_init_failed_fallback_to_ngram_mod (auto-selected draft-eagle3 context unavailable; degrading to ngram-mod)\n");
++                        spec_init.reset();
++                        model_dft = nullptr;
++                        ctx_dft   = nullptr;
++                        has_draft = false;
++                        has_spec  = false;
++                        ppr_auto_eagle3 = false;
++                        ppr_active_eagle3 = false;
++                        ppr_auto_eagle3_fallback_eligible = false;
++                        params_base.speculative.draft.mparams = {};
++                        params_base.speculative.draft.devices.clear();
++                        params_base.speculative.draft.n_gpu_layers = -1;
++                        params_base.speculative.types = { COMMON_SPECULATIVE_TYPE_NGRAM_MOD };
++                        const int32_t prev_fb_out = params_base.n_outputs_max;
++                        const int32_t prev_fb_per_seq = params_base.n_outputs_max_per_seq;
++                        const auto fb_limits = server_output_limits(params_base);
++                        params_base.n_outputs_max = fb_limits.total;
++                        params_base.n_outputs_max_per_seq = fb_limits.per_seq;
++                        if (ppr_had_ext_vram_reserve ||
++                            params_base.n_outputs_max != prev_fb_out ||
++                            params_base.n_outputs_max_per_seq != prev_fb_per_seq) {
++                            if (!ppr_reload_target_after_late_fallback(
++                                    "reload_after_eagle3_ctx_fail", /*release_mtp=*/false,
++                                    prev_fb_out, prev_fb_per_seq)) {
++                                return false;
++                            }
++                        }
++                    } else if (ppr_auto_mtp_fallback_eligible) {
 +                        SRV_WRN("%s", "[ppr-spec-auto] mtp_init_failed_fallback_to_ngram_mod (auto-selected draft-mtp unavailable; degrading to ngram-mod)\n");
 +                        spec_init.reset();
 +                        model_dft = nullptr;
@@ -13581,88 +15056,17 @@ index 5fddbbf..ff4e608 100644
 +                        has_spec  = false;
 +                        params_base.speculative.types = { COMMON_SPECULATIVE_TYPE_NGRAM_MOD };
 +                        const int32_t prev_fb_outputs = params_base.n_outputs_max;
++                        const int32_t prev_fb_per_seq = params_base.n_outputs_max_per_seq;
 +                        const auto fb_limits = server_output_limits(params_base);
 +                        params_base.n_outputs_max = fb_limits.total;
 +                        params_base.n_outputs_max_per_seq = fb_limits.per_seq;
 +                        // Round 2 P2-C: Release auto-loaded NextN weights via clean reload (preserving explicit --nextn/load_mtp).
 +                        if (ppr_auto_added_mtp && !ppr_user_explicit_load_mtp) {
-+                            std::fprintf(
-+                                stderr,
-+                                "[ppr-spec-auto] reload_after_mtp_init_fail release_mtp=1 n_outputs_max=%d->%d\n",
-+                                prev_fb_outputs, params_base.n_outputs_max);
-+                            llama_init.reset();
-+                            model_tgt = nullptr;
-+                            ctx_tgt   = nullptr;
-+                            if (ppr_host_budget_broker) {
-+                                ppr_host_budget_broker->reset();
-+                            }
-+                            ppr_auto_added_mtp = false;
-+                            ppr::ResolvedRuntimeConfig ppr_rt_fb = ppr_rt;
-+                            ppr_rt_fb.kv_disk_share_with_prompt_cache =
-+                                (params_base.cache_ram_mib != 0 && !ppr_rt.kv_disk_dir.empty());
-+                            struct ScopedFbRt {
-+                                const void * prev = nullptr;
-+                                explicit ScopedFbRt(const ppr::ResolvedRuntimeConfig * cfg) noexcept
-+                                    : prev(llama_ppr_set_thread_resolved_runtime_config(cfg)) {}
-+                                ~ScopedFbRt() noexcept { (void) llama_ppr_set_thread_resolved_runtime_config(prev); }
-+                            } fb_rt_scope(&ppr_rt_fb);
-+                            ppr::ScopedHostBudgetBroker fb_broker_scope(ppr_host_budget_broker);
-+                            const int32_t ng_n_max = common_speculative_n_max(&params_base.speculative);
-+                            struct ScopedFbSpecHints {
-+                                ScopedFbSpecHints(uint32_t max_d, int32_t dev_i, bool allow_y) noexcept {
-+                                    llama_ppr_set_next_context_spec_draft_device(dev_i);
-+                                    llama_ppr_set_next_context_spec_draft_kv_types(GGML_TYPE_COUNT, GGML_TYPE_COUNT);
-+                                    llama_ppr_set_next_context_spec_auto_yield(allow_y);
-+                                    llama_ppr_set_next_context_spec_hint(max_d, 0ULL);
-+                                }
-+                                ~ScopedFbSpecHints() noexcept {
-+                                    llama_ppr_set_next_context_spec_hint(0U, 0ULL);
-+                                    llama_ppr_set_next_context_spec_draft_device(0);
-+                                    llama_ppr_set_next_context_spec_draft_kv_types(GGML_TYPE_COUNT, GGML_TYPE_COUNT);
-+                                    llama_ppr_set_next_context_spec_auto_yield(false);
-+                                }
-+                            };
-+                            auto run_fb_reload = [&](uint32_t max_d, int32_t dev_i, bool allow_y) {
-+                                ScopedFbSpecHints hints(max_d, dev_i, allow_y);
-+                                llama_init = common_init_from_params(params_base);
-+                            };
-+                            run_fb_reload(
-+                                ng_n_max > 0 ? std::min<uint32_t>(15U, static_cast<uint32_t>(ng_n_max)) : 0U,
-+                                -1, /*allow_y=*/true);
-+                            if (llama_init && llama_init->context() != nullptr &&
-+                                llama_ppr_get_spec_auto_yield_state(llama_init->context()) == 2) {
-+                                const int32_t ng_out = params_base.n_outputs_max;
-+                                params_base.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE };
-+                                const auto none_lim = server_output_limits(params_base);
-+                                params_base.n_outputs_max = none_lim.total;
-+                                params_base.n_outputs_max_per_seq = none_lim.per_seq;
-+                                if (params_base.n_outputs_max != ng_out) {
-+                                    llama_init.reset();
-+                                    if (ppr_host_budget_broker) {
-+                                        ppr_host_budget_broker->reset();
-+                                    }
-+                                    run_fb_reload(0U, 0, /*allow_y=*/false);
-+                                }
-+                            }
-+                            model_tgt = llama_init ? llama_init->model() : nullptr;
-+                            ctx_tgt   = llama_init ? llama_init->context() : nullptr;
-+                            if (model_tgt == nullptr || ctx_tgt == nullptr) {
-+                                if (ppr_host_budget_broker) {
-+                                    ppr_host_budget_broker->reset();
-+                                    ppr_host_budget_broker.reset();
-+                                }
-+                                SRV_ERR("failed to reload target model after MTP fallback: '%s'\n", params_base.model.path.c_str());
++                            if (!ppr_reload_target_after_late_fallback(
++                                    "reload_after_mtp_init_fail", /*release_mtp=*/true,
++                                    prev_fb_outputs, prev_fb_per_seq)) {
 +                                return false;
 +                            }
-+                            vocab = llama_model_get_vocab(model_tgt);
-+                            try {
-+                                decision.init(model_tgt);
-+                            } catch (const std::exception & e) {
-+                                SRV_ERR("failed to re-init decision model after MTP fallback: %s\n", e.what());
-+                                return false;
-+                            }
-+                            n_ctx = llama_n_ctx(ctx_tgt);
-+                            add_bos_token = llama_vocab_get_add_bos(vocab);
 +                        }
 +                    } else
 +#endif
@@ -13670,10 +15074,8 @@ index 5fddbbf..ff4e608 100644
 +                        SRV_ERR("%s", "failed to create MTP context\n");
 +                        return false;
 +                    }
-                 }
- 
--                params_base.speculative.draft.ctx_tgt = ctx_tgt;
--                params_base.speculative.draft.ctx_dft = ctx_dft;
++                }
++
 +                if (ctx_dft != nullptr) {
 +                    params_base.speculative.draft.ctx_tgt = ctx_tgt;
 +                    params_base.speculative.draft.ctx_dft = ctx_dft;
@@ -13681,7 +15083,67 @@ index 5fddbbf..ff4e608 100644
              }
  
              load_progress_callback(1.0f, &load_progress_spec);
-@@ -1553,6 +2184,19 @@ private:
+@@ -1545,16 +2862,87 @@ private:
+                 if (params_base.speculative.has_synth()) {
+                     return false;
+                 }
++#ifdef PPR_ON_DEMAND
++                if (ppr_spec_auto_strict_on) {
++                    SRV_ERR("%s", "[ppr-spec-auto] --spec-auto on failed to initialize speculative decoding; aborting startup\n");
++                    return false;
++                }
++                if (ppr_auto_eagle3_fallback_eligible) {
++                    SRV_WRN("%s", "[ppr-spec-auto] eagle3_spec_init_failed_fallback_to_ngram_mod (degrading to ngram-mod)\n");
++                    spec_init.reset();
++                    ctx_dft   = nullptr;
++                    model_dft = nullptr;
++                    has_draft = false;
++                    has_spec  = false;
++                    ppr_auto_eagle3 = false;
++                    ppr_active_eagle3 = false;
++                    ppr_auto_eagle3_fallback_eligible = false;
++                    params_base.speculative.draft.ctx_dft = nullptr;
++                    params_base.speculative.draft.mparams = {};
++                    params_base.speculative.draft.devices.clear();
++                    params_base.speculative.draft.n_gpu_layers = -1;
++                    params_base.speculative.types = { COMMON_SPECULATIVE_TYPE_NGRAM_MOD };
++                    const int32_t prev_fb_out = params_base.n_outputs_max;
++                    const int32_t prev_fb_per_seq = params_base.n_outputs_max_per_seq;
++                    const auto fb_limits = server_output_limits(params_base);
++                    params_base.n_outputs_max = fb_limits.total;
++                    params_base.n_outputs_max_per_seq = fb_limits.per_seq;
++                    // Only reload target when mmproj is not attached (mctx holds model_tgt pointer).
++                    if (mctx == nullptr &&
++                        (ppr_had_ext_vram_reserve ||
++                         params_base.n_outputs_max != prev_fb_out ||
++                         params_base.n_outputs_max_per_seq != prev_fb_per_seq)) {
++                        if (!ppr_reload_target_after_late_fallback(
++                                "reload_after_eagle3_spec_init_fail", /*release_mtp=*/false,
++                                prev_fb_out, prev_fb_per_seq)) {
++                            return false;
++                        }
++                        ctx_tgt_seq_rm_type = common_context_can_seq_rm(ctx_tgt);
++                    }
++                    if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
++                        try {
++                            spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
++                        } catch (const std::exception & e2) {
++                            SRV_ERR("failed to initialize fallback ngram-mod context: %s\n", e2.what());
++                        }
++                    }
++                }
++#endif
+             }
+         }
++#ifdef PPR_ON_DEMAND
++        else if (ppr_spec_auto_strict_on) {
++            SRV_ERR("%s", "[ppr-spec-auto] --spec-auto on requires target context seq_rm support; aborting startup\n");
++            return false;
++        }
++#endif
+ 
+         if (ctx_dft) {
+             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
          }
  
          if (spec) {
@@ -13700,8 +15162,16 @@ index 5fddbbf..ff4e608 100644
 +#endif
              SRV_TRC("%s", "speculative decoding context initialized\n");
          } else {
++#ifdef PPR_ON_DEMAND
++            if (ppr_spec_auto_strict_on) {
++                SRV_ERR("%s", "[ppr-spec-auto] --spec-auto on requires an active speculative decoding context; aborting startup\n");
++                return false;
++            }
++#endif
              spec_init.reset();
-@@ -1644,6 +2288,47 @@ private:
+             ctx_dft   = nullptr;
+             model_dft = nullptr;
+@@ -1644,6 +3032,47 @@ private:
              params_base.cache_idle_slots = false;
          }
  
@@ -13749,7 +15219,7 @@ index 5fddbbf..ff4e608 100644
          if (params_base.cache_ram_mib != 0) {
              if (params_base.cache_ram_mib < 0) {
                  SRV_TRC("prompt cache is enabled, size limit: %s\n", "no limit");
-@@ -1653,6 +2338,55 @@ private:
+@@ -1653,6 +3082,55 @@ private:
              SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
  
              prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
@@ -13805,7 +15275,7 @@ index 5fddbbf..ff4e608 100644
          } else {
              SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
          }
-@@ -2137,12 +2871,22 @@ private:
+@@ -2137,12 +3615,22 @@ private:
  
          // reset server kill-switch counter
          n_empty_consecutive = 0;
@@ -13828,7 +15298,7 @@ index 5fddbbf..ff4e608 100644
          // remember which tokens were sampled - used for repetition penalties during sampling
          const std::string token_str = result.text_to_send;
          slot.sampled = result.tok;
-@@ -3039,6 +3783,20 @@ private:
+@@ -3039,6 +4527,20 @@ private:
                          break;
                      }
  
@@ -13849,7 +15319,7 @@ index 5fddbbf..ff4e608 100644
                      // special case: if input is provided via CLI, tokenize it first
                      // otherwise, no need to tokenize as it's already done inside the HTTP thread
                      if (task.cli) {
-@@ -3254,7 +4012,108 @@ private:
+@@ -3254,7 +4756,108 @@ private:
                      }
  
                      GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
@@ -13959,7 +15429,7 @@ index 5fddbbf..ff4e608 100644
                          ctx_tgt, filepath.c_str(), slot->id,
                          reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
                      if (nwrite == 0) {
-@@ -3262,17 +4121,16 @@ private:
+@@ -3262,17 +4865,16 @@ private:
                          break;
                      }
  
@@ -13978,7 +15448,7 @@ index 5fddbbf..ff4e608 100644
  
                      const int64_t t_end = ggml_time_us();
                      const double t_save_ms = (t_end - t_start) / 1000.0;
-@@ -3308,7 +4166,146 @@ private:
+@@ -3308,7 +4910,146 @@ private:
                      std::string filepath = task.slot_action.filepath;
  
                      size_t nread = 0;
@@ -14125,7 +15595,7 @@ index 5fddbbf..ff4e608 100644
                          size_t n_packed = 0;
                          llama_tokens packed;
                          nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, nullptr, 0, &n_packed);
-@@ -3333,16 +4330,17 @@ private:
+@@ -3333,16 +5074,17 @@ private:
  
                          slot->prompt.clear();
                          slot->prompt.tokens = std::move(restored);
@@ -14147,7 +15617,16 @@ index 5fddbbf..ff4e608 100644
                      const int64_t t_end = ggml_time_us();
                      const double t_restore_ms = (t_end - t_start) / 1000.0;
  
-@@ -3859,8 +4857,84 @@ private:
+@@ -3829,6 +5571,8 @@ private:
+ 
+                 slot.mem.seq_rm (slot.id, n_keep            , n_keep + n_discard);
+                 slot.mem.seq_add(slot.id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard);
++                common_speculative_on_seq_rm   (slot.spec, slot.id, n_keep, n_keep + n_discard);
++                common_speculative_on_seq_shift(slot.spec, slot.id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard);
+ 
+                 // add generated tokens to cache
+                 // ref: https://github.com/ggml-org/llama.cpp/pull/16818#discussion_r2473269481
+@@ -3859,8 +5603,128 @@ private:
          std::vector<server_slot *> generating;
          std::vector<server_slot *> drafting;
  
@@ -14227,18 +15706,63 @@ index 5fddbbf..ff4e608 100644
 +        }
 +#endif
 +
++        // v0.6.14 P1-08: Pre-budget total draft token room across ALL concurrently generating slots
++        // against live llama_n_batch(ctx_tgt) because batch.size() is still 0 until handle_last_sampled_token().
++        int ppr_remaining_draft_room = 0;
++        int ppr_remaining_new_drafters = 0;
++        if (spec) {
++            const int n_batch_live = static_cast<int>(llama_n_batch(ctx_tgt));
++            int n_gen_anchors = 0;
++            int n_replay_drafts = 0;
++            server_slot * pre_batched = nullptr;
++            auto count_gen_slot = [&](server_slot & s) {
++                if (s.state != SLOT_STATE_GENERATING || !s.task ||
++                    s.task->type == SERVER_TASK_TYPE_TTS || s.task->type == SERVER_TASK_TYPE_REALTIME) {
++                    return;
++                }
++                if (pre_batched == nullptr) {
++                    pre_batched = &s;
++                } else if (!pre_batched->can_batch_with(s)) {
++                    return;
++                }
++                n_gen_anchors += 1;
++                if (!s.spec_draft.empty()) {
++                    n_replay_drafts += static_cast<int>(s.spec_draft.size());
++                } else if (s.get_n_draft_max() > 0) {
++                    ppr_remaining_new_drafters += 1;
++                }
++            };
++#ifdef PPR_ON_DEMAND
++            if (ppr_mb_plan.active) {
++                for (auto * sp : ppr_dec_order) {
++                    if (sp) count_gen_slot(*sp);
++                }
++            } else {
++                for (auto & s : slots) {
++                    count_gen_slot(s);
++                }
++            }
++#else
++            for (auto & s : slots) {
++                count_gen_slot(s);
++            }
++#endif
++            ppr_remaining_draft_room = std::max(0, n_batch_live - n_gen_anchors - n_replay_drafts);
++        }
++
          // determine which slots are generating and drafting
 -        iterate(slots, [&](server_slot & slot) {
 +        auto process_generating_slot = [&](server_slot & slot) {
              if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                  return;
              }
-@@ -3884,7 +4958,62 @@ private:
+@@ -3884,7 +5748,64 @@ private:
                  const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                  const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
  
 -                const int n_draft_max = slot.get_n_draft_max();
 +                int n_draft_max = slot.get_n_draft_max();
++                const bool is_new_draft_candidate = (slot.spec_draft.empty() && n_draft_max > 0);
 +#ifdef PPR_ON_DEMAND
 +                int32_t ppr_n_max_ngram = -1;
 +                int32_t ppr_n_max_model = -1;
@@ -14263,12 +15787,8 @@ index 5fddbbf..ff4e608 100644
 +                        } else {
 +                            ppr_n_max_ngram = dec_ng; // -1 inherit, 0 skip ngram only, >0 cap ngram
 +                            ppr_n_max_model = dec_md; // -1 inherit, 0 skip model only, >0 cap model
-+                            if (ppr_static_cap > 0U || dec_ng > 0 || dec_md > 0) {
-+                                const int batch_room = std::max(0, static_cast<int>(params_base.n_batch) - static_cast<int>(batch.size()) - 1);
-+                                if (ppr_static_cap > 0U) {
-+                                    n_draft_max = std::min(n_draft_max, static_cast<int>(ppr_static_cap));
-+                                }
-+                                n_draft_max = std::min(n_draft_max, batch_room);
++                            if (ppr_static_cap > 0U) {
++                                n_draft_max = std::min(n_draft_max, static_cast<int>(ppr_static_cap));
 +                            }
 +                        }
 +                    } else {
@@ -14281,23 +15801,36 @@ index 5fddbbf..ff4e608 100644
 +                            if (ppr_dec > 0) {
 +                                n_draft_max = std::min(n_draft_max, static_cast<int>(ppr_dec));
 +                            }
-+                            // P2-1: Enforce PPR reserved static capacity & batch_room whenever PPR fast-path
-+                            // is active, even when policy decision returned -1 (inherit_upstream).
-+                            if (ppr_static_cap > 0U || ppr_dec > 0) {
-+                                const int batch_room = std::max(0, static_cast<int>(params_base.n_batch) - static_cast<int>(batch.size()) - 1);
-+                                if (ppr_static_cap > 0U) {
-+                                    n_draft_max = std::min(n_draft_max, static_cast<int>(ppr_static_cap));
-+                                }
-+                                n_draft_max = std::min(n_draft_max, batch_room);
++                            if (ppr_static_cap > 0U) {
++                                n_draft_max = std::min(n_draft_max, static_cast<int>(ppr_static_cap));
 +                            }
 +                        }
 +                    }
 +                }
 +#endif
++
++                if (slot.spec_draft.empty() && n_draft_max > 0) {
++                    const int rem_slots = std::max(1, ppr_remaining_new_drafters);
++                    const int fair_cap = (ppr_remaining_draft_room >= rem_slots)
++                        ? (ppr_remaining_draft_room / rem_slots)
++                        : ppr_remaining_draft_room;
++                    n_draft_max = std::min(n_draft_max, fair_cap);
++                }
++                if (is_new_draft_candidate && ppr_remaining_new_drafters > 0) {
++                    ppr_remaining_new_drafters -= 1;
++                }
  
                  if (n_draft_max > 0) {
                      GGML_ASSERT(slot.can_speculate());
-@@ -3913,7 +5042,8 @@ private:
+@@ -3899,6 +5820,7 @@ private:
+                         }
+                     } else {
+                         GGML_ASSERT(slot.spec_i_batch.empty());
++                        ppr_remaining_draft_room = std::max(0, ppr_remaining_draft_room - n_draft_max);
+ 
+                         slot.spec_ckpt.update_pos(
+                                 slot.prompt.n_tokens(),
+@@ -3913,7 +5835,8 @@ private:
  
                          const bool spec_reject = slot.use_spec_rejection();
  
@@ -14307,7 +15840,7 @@ index 5fddbbf..ff4e608 100644
                              /* .drafting = */ true,
                              /* .n_max    = */ n_draft_max,
                              /* .pos0     = */ slot.prompt.tokens.pos_next(),
-@@ -3924,12 +5054,29 @@ private:
+@@ -3924,12 +5847,29 @@ private:
                              /* .temp     = */ slot.task->params.sampling.temp,
                              /* .seed     = */ slot.task->params.sampling.seed,
                          };
@@ -14338,7 +15871,7 @@ index 5fddbbf..ff4e608 100644
  
          // generate the actual drafts (if any)
          if (!drafting.empty()) {
-@@ -3943,6 +5090,31 @@ private:
+@@ -3943,6 +5883,31 @@ private:
              auto & draft = slot.spec_draft;
              auto & ckpt  = slot.spec_ckpt;
  
@@ -14370,7 +15903,16 @@ index 5fddbbf..ff4e608 100644
              slot.stats.n_draft_tokens += draft.size();
  
              // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
-@@ -3987,8 +5159,22 @@ private:
+@@ -3970,6 +5935,8 @@ private:
+                     //const int64_t t_start = ggml_time_us();
+ 
+                     ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
++                    ckpt.data_spec.clear();
++                    common_speculative_get_state(spec.get(), slot.id, ckpt.data_spec);
+ 
+                     //const int64_t t_total = ggml_time_us() - t_start;
+                     //printf("checkpoint total: %f ms\n", t_total / 1000.0);
+@@ -3987,8 +5954,22 @@ private:
          });
  
          // update the batch with the sampled/drafted tokens
@@ -14393,7 +15935,7 @@ index 5fddbbf..ff4e608 100644
          });
  
          // process in chunks of params.n_batch
-@@ -3999,10 +5185,15 @@ private:
+@@ -3999,10 +5980,15 @@ private:
          auto & alora_disabled_id = batch.alora_disabled_id;
  
          // next, batch any pending prompts without exceeding n_batch
@@ -14410,7 +15952,7 @@ index 5fddbbf..ff4e608 100644
                  if (!add_ok || batch.size() >= n_batch) {
                      return; // batch is full, skip remaining slots
                  }
-@@ -4591,13 +5782,32 @@ private:
+@@ -4591,13 +6577,32 @@ private:
                      if (do_checkpoint) {
                          create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
                      }
@@ -14435,16 +15977,42 @@ index 5fddbbf..ff4e608 100644
 +#else
 +            iterate(slots, process_prefill_slot);
 +#endif
-+        }
+         }
 +#ifdef PPR_ON_DEMAND
 +        if (ppr_mb_plan.active) {
 +            ppr_microbatch_sched.reconcile_admitted_slots(ppr_admitted_ids);
-         }
++        }
 +#endif
      }
  
      // see https://github.com/ggml-org/llama.cpp/pull/29969
-@@ -4693,6 +5903,50 @@ private:
+@@ -4675,10 +6680,21 @@ private:
+             n_empty_consecutive = 0;
+         }
+ 
+-        // TODO @ngxson : dft model may have different n_embd than the tgt model, so we check & reject if that's the case
+-        // this case is not currently used by any models, but may need to be supported in the future
+-        if (spec && batch.has_embd()) {
+-            if (llama_model_n_embd_inp(model_dft) != llama_model_n_embd_inp(model_tgt)) {
++        // v0.6.14 N-02: Never dereference model_dft when null (e.g. ngram-mod / draft-mtp under --spec-auto),
++        // and bypass the n_embd_inp mismatch throw for EAGLE-3-only drafts (whose process() skips batch.has_embd()).
++        if (spec && model_dft != nullptr && batch.has_embd()) {
++            const bool is_eagle3_only_dft = std::none_of(
++                params_base.speculative.types.begin(),
++                params_base.speculative.types.end(),
++                [](common_speculative_type t) {
++                    return t == COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE ||
++                           t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
++                           t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
++                           t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
++                           t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
++                });
++            if (!is_eagle3_only_dft &&
++                llama_model_n_embd_inp(model_dft) != llama_model_n_embd_inp(model_tgt)) {
+                 SRV_ERR("%s", "unsupported batch.has_embd + spec case\n");
+                 throw std::runtime_error("unsupported batch.has_embd + spec case");
+             }
+@@ -4693,6 +6709,50 @@ private:
          // note: the sync is done here too, so that the wait is also covered by the yield
          int ret = 0;
          queue_tasks.yield_to_queue([&]() {
@@ -14495,7 +16063,17 @@ index 5fddbbf..ff4e608 100644
              ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
              if (ret == 0 && has_output) {
                  llama_synchronize(ctx_tgt);
-@@ -5018,6 +6272,31 @@ private:
+@@ -4986,6 +7046,9 @@ private:
+                         if (slot.ctx_dft) {
+                             GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                         }
++                        if (!ckpt.data_spec.empty()) {
++                            common_speculative_set_state(spec.get(), slot.id, ckpt.data_spec);
++                        }
+ 
+                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
+ 
+@@ -5018,6 +7081,31 @@ private:
              // update how many tokens out of those tested were accepted
              slot.stats.n_draft_accepted += n_accepted;
              slot.stats.n_draft_verif_steps += 1;

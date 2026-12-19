@@ -29,7 +29,18 @@ option(PPR_GGML_EXT_HIP_KV_QUANT_WARM "Enable optional HIP quantized warm KV gat
 option(PPR_GGML_EXT_CUDA_KV_QUANT_WARM "Enable optional CUDA quantized warm KV gather kernel (ggml-ext/backends/cuda, ops)" OFF)
 option(PPR_GGML_EXT_HIP_FATTN_KV_ROWS "Enable optional HIP FlashAttention kv_rows indirection kernel (ggml-ext/backends/hip, ops)" OFF)
 option(PPR_GGML_EXT_HIP_RDNA3_MMVQ "Enable optional HIP RDNA3/RDNA3.5 MMVQ multi-token tuning & Q4_K/Q5_K 32-bit scales fix (ggml-ext/backends/hip, ops)" OFF)
+option(PPR_GGML_EXT_METAL_TOP_K_ROWS "Enable optional Metal native ggml_internal_top_k_rows sparse attention row-list kernel (ggml-ext/backends/metal, ops)" OFF)
 
+if(PPR_GGML_EXT_METAL_SHARED_MEM OR PPR_GGML_EXT_METAL_F8_MMID)
+    message(FATAL_ERROR "PPR_GGML_EXT_METAL_SHARED_MEM and PPR_GGML_EXT_METAL_F8_MMID are not delivered in this release")
+endif()
+if((PPR_GGML_EXT_COMMON_SCHED OR PPR_GGML_EXT_HIP_ASYNC_H2D OR PPR_GGML_EXT_CUDA_ASYNC_H2D OR
+    PPR_GGML_EXT_VULKAN_ASYNC_H2D OR PPR_GGML_EXT_VULKAN_ADRENO_Q4K OR
+    PPR_GGML_EXT_HIP_KV_QUANT_WARM OR PPR_GGML_EXT_CUDA_KV_QUANT_WARM OR
+    PPR_GGML_EXT_HIP_FATTN_KV_ROWS OR PPR_GGML_EXT_HIP_RDNA3_MMVQ OR
+    PPR_GGML_EXT_METAL_TOP_K_ROWS) AND NOT PPR_ON_DEMAND)
+    message(FATAL_ERROR "Enabling any PPR_GGML_EXT_* flag requires PPR_ON_DEMAND=ON")
+endif()
 if(PPR_GGML_EXT_HIP_ASYNC_H2D AND NOT PPR_HIP)
     message(FATAL_ERROR "PPR_GGML_EXT_HIP_ASYNC_H2D=ON requires PPR_HIP=ON")
 endif()
@@ -39,7 +50,7 @@ endif()
 if(PPR_GGML_EXT_VULKAN_ASYNC_H2D AND NOT PPR_VULKAN)
     message(FATAL_ERROR "PPR_GGML_EXT_VULKAN_ASYNC_H2D=ON requires PPR_VULKAN=ON")
 endif()
-if((PPR_GGML_EXT_METAL_SHARED_MEM OR PPR_GGML_EXT_METAL_F8_MMID) AND NOT APPLE)
+if((PPR_GGML_EXT_METAL_SHARED_MEM OR PPR_GGML_EXT_METAL_F8_MMID OR PPR_GGML_EXT_METAL_TOP_K_ROWS) AND NOT APPLE)
     message(FATAL_ERROR "PPR_GGML_EXT_METAL_* extensions require macOS/Apple Silicon (APPLE)")
 endif()
 if(PPR_GGML_EXT_VULKAN_ADRENO_Q4K AND NOT PPR_VULKAN)
@@ -63,6 +74,10 @@ if(NOT EXISTS "${PPR_LLAMA_SOURCE}/src/ppr-trace.cpp" OR NOT PPR_ENGINE_COMMIT O
 endif()
 
 add_subdirectory("${PPR_LLAMA_SOURCE}" llama)
+
+if(PPR_GGML_EXT_METAL_TOP_K_ROWS AND NOT GGML_METAL)
+    message(FATAL_ERROR "PPR_GGML_EXT_METAL_TOP_K_ROWS=ON requires GGML_METAL=ON")
+endif()
 
 find_package(Threads REQUIRED)
 add_library(ppr-source STATIC src/aos_sidecar.cpp src/expert_source.cpp src/expert_buffer.cpp src/expert_prefetch.cpp
@@ -89,7 +104,8 @@ target_compile_definitions(ppr-source PUBLIC
     PPR_GGML_EXT_HIP_KV_QUANT_WARM=$<BOOL:${PPR_GGML_EXT_HIP_KV_QUANT_WARM}>
     PPR_GGML_EXT_CUDA_KV_QUANT_WARM=$<BOOL:${PPR_GGML_EXT_CUDA_KV_QUANT_WARM}>
     PPR_GGML_EXT_HIP_FATTN_KV_ROWS=$<BOOL:${PPR_GGML_EXT_HIP_FATTN_KV_ROWS}>
-    PPR_GGML_EXT_HIP_RDNA3_MMVQ=$<BOOL:${PPR_GGML_EXT_HIP_RDNA3_MMVQ}>)
+    PPR_GGML_EXT_HIP_RDNA3_MMVQ=$<BOOL:${PPR_GGML_EXT_HIP_RDNA3_MMVQ}>
+    PPR_GGML_EXT_METAL_TOP_K_ROWS=$<BOOL:${PPR_GGML_EXT_METAL_TOP_K_ROWS}>)
 target_link_libraries(ppr-source PUBLIC ggml-base Threads::Threads)
 
 if(PPR_HIP)

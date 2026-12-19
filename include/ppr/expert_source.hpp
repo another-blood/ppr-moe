@@ -194,8 +194,9 @@ public:
     void disable_aos_runtime(const char * reason) const noexcept;
     std::array<std::uint8_t, 32> aos_model_fingerprint() const;
     std::uint64_t aos_reads() const noexcept { return aos_reads_.load(std::memory_order_relaxed); }
+    std::uint64_t aos_direct_reads() const noexcept { return aos_direct_reads_.load(std::memory_order_relaxed); }
     std::uint64_t aos_bytes() const noexcept { return aos_bytes_.load(std::memory_order_relaxed); }
-    void record_aos_read(std::uint64_t reqs, std::uint64_t bytes) const noexcept;
+    void record_aos_read(std::uint64_t reqs, std::uint64_t bytes, bool direct = false) const noexcept;
     void verify_aos_identity() const;
     std::size_t read_aos_expert(std::size_t layer, std::size_t expert,
                                 void * gate_dst, void * up_dst, void * down_dst,
@@ -303,6 +304,7 @@ private:
     std::vector<AosDirEntry> aos_dir_;
     mutable std::atomic<bool> aos_runtime_disabled_{false};
     mutable std::atomic<std::uint64_t> aos_reads_{0};
+    mutable std::atomic<std::uint64_t> aos_direct_reads_{0};
     mutable std::atomic<std::uint64_t> aos_bytes_{0};
 };
 

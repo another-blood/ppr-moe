@@ -1,7 +1,7 @@
 # 编译与部署说明
 
-本文档说明如何从源码构建 PPR-MoE（`v0.6.12`），并部署运行 `llama-server` 与 `llama-cli`。  
-当前引擎固定上游基线为 `llama.cpp b13362`（见 [scripts/llama-pin.env](../scripts/llama-pin.env)），默认主线严格维持 **`0 ggml/` diff**（全部 9 份可选编译期 `PPR_GGML_EXT` 扩展严守 `0 ggml/include/ggml.h` diff 并配编译期 ABI 守卫），全平台零 SQLite3 / OpenSSL 外部依赖。
+本文档说明如何从源码构建 PPR-MoE（`v0.6.14`），并部署运行 `llama-server` 与 `llama-cli`。  
+当前引擎固定上游基线为 `llama.cpp b13362`（见 [scripts/llama-pin.env](../scripts/llama-pin.env)），默认主线严格维持 **`0 ggml/` diff**（全部 10 份可选编译期 `PPR_GGML_EXT` 扩展严守 `0 ggml/include/ggml.h` diff 并配编译期 ABI 守卫），全平台零 SQLite3 / OpenSSL 外部依赖。
 
 ---
 
@@ -14,7 +14,7 @@
 | **Linux AMD ROCm HIP** | ROCm（默认 `/opt/rocm`，可用 `ROCM_PATH` 覆盖；Ubuntu 系统包 ROCm 建议取消 `ROCM_PATH`） | 通过第 4 参数传入目标架构 `AMDGPU_TARGETS`（如独显 `gfx1100`、强 UMA `gfx1151` 等） |
 | **Linux NVIDIA CUDA** | CUDA Toolkit（支持 CUDA 12/13） | 通过第 4 参数传入目标算力 `CUDA_ARCHITECTURES`（如 `75`、`80`、`86`、`89`） |
 | **Linux 纯 CPU** | x86_64 Linux（推荐 AVX2 / AVX-512） | 零 GPU 依赖，同配置关闭权重重排（`--no-repack`）下与原生 `llama.cpp` 原始 logits 逐位一致 |
-| **macOS Apple Silicon（Metal / CPU）** | macOS `arm64` + Xcode Command Line Tools + `cmake >= 3.20`（可选 `ninja`，零 Homebrew 依赖） | 内嵌 Metal 着色器库（`GGML_METAL_EMBED_LIBRARY=ON`）与内置便携 SHA-256，自动启用共享内存直拷与 `F_NOCACHE` |
+| **macOS Apple Silicon（Metal / CPU）** | macOS `arm64` + Xcode Command Line Tools + `cmake >= 3.20`（可选 `ninja`，零 Homebrew 依赖） | 内嵌 Metal 着色器库（`GGML_METAL_EMBED_LIBRARY=ON`）与内置便携 SHA-256，默认启用 `512 MiB` UMA 头寸、Metal `ne02 <= 1024` GEMM 子类拆分、`60%` 强 UMA 保底与共享内存直拷 |
 | **Android `arm64-v8a`（CPU / Vulkan）** | Android NDK（`ANDROID_NDK_HOME`）；Vulkan 模式另需宿主提供 `vulkan/vulkan.hpp`（`VULKAN_HPP_INCLUDE_DIR` 或系统 `vulkan-headers`） | 零外部库依赖；采用 `BUILD_SHARED_LIBS=ON`，部署时须将同一次构建输出的全部 `bin/lib*.so`（除 `libllama.so` 与 `libggml*.so` 外，`llama-server` 另依赖 `libllama-server-impl.so`、`libllama-common.so`、`libmtmd.so`，`llama-cli` 另依赖 `libllama-cli-impl.so`）一并推送并设置 `LD_LIBRARY_PATH` |
 
 ---
@@ -38,8 +38,9 @@ PPR_GGML_EXT="common:sched,cuda:async_h2d,cuda:kv_quant_warm" PPR_BUILD_CLI_SERV
 # 4) Linux 纯 CPU
 PPR_BUILD_CLI_SERVER=1 ./scripts/build-linux-cpu ondemand build/cpu
 
-# 5) macOS Apple Silicon（Metal UMA 或纯 CPU，默认 core-0diff，亦支持 PPR_GGML_EXT 解析）
+# 5) macOS Apple Silicon（默认 core-0diff 推荐 Prefill 优先；紧内存长文/重 Decode 可选 metal:top_k_rows）
 PPR_BUILD_CLI_SERVER=1 ./scripts/build-macos ondemand metal build/macos-metal
+PPR_GGML_EXT="metal:top_k_rows" PPR_BUILD_CLI_SERVER=1 ./scripts/build-macos ondemand metal build/macos-metal-topk
 PPR_BUILD_CLI_SERVER=1 ./scripts/build-macos ondemand cpu build/macos-cpu
 
 # 6) Android arm64-v8a（默认 core-0diff；Adreno Vulkan 运行 Q4_K/Q6_K 推荐加 vulkan:adreno_q4k）
@@ -49,7 +50,7 @@ PPR_GGML_EXT="vulkan:adreno_q4k" PPR_BUILD_CLI_SERVER=1 \
 ```
 
 ### 可选编译期扩展 `PPR_GGML_EXT`
-默认不设置（`PPR_GGML_EXT=""`）时严格保持 **`0 ggml/` diff**；启用任意以下 **9 份**可选扩展均严守 **`0 ggml/include/ggml.h` diff** 并配编译期 ABI `#error` 守卫，支持同后端叠加（详见 [scripts/ggml-ext.sh](../scripts/ggml-ext.sh)）：
+默认不设置（`PPR_GGML_EXT=""`）时严格保持 **`0 ggml/` diff**；启用任意以下 **10 份**可选扩展均严守 **`0 ggml/include/ggml.h` diff** 并配编译期 ABI `#error` 守卫，支持同后端叠加（详见 [scripts/ggml-ext.sh](../scripts/ggml-ext.sh)）：
 
 | 扩展令牌 | 补丁路径 | 用途 |
 |---|---|---|
@@ -62,6 +63,7 @@ PPR_GGML_EXT="vulkan:adreno_q4k" PPR_BUILD_CLI_SERVER=1 \
 | `cuda:kv_quant_warm` | `engine/ggml-ext/backends/cuda/kv-quant-warm.patch` | CUDA 量化 Warm Cache（`GGML_TYPE_I8` `-78.1%` VRAM，0 CPU 解码）+ 4-输入融合 `Warm+Hot -> F16` Gather（`ABI 2`） |
 | `vulkan:async_h2d` | `engine/ggml-ext/backends/vulkan/sched-async-h2d.patch` | 独显 Vulkan 专用传输队列合批异步 H2D（`ABI 2`，UMA 自动静态旁路，Disk-Bound `level_2b` 自动启用） |
 | `vulkan:adreno_q4k` | `engine/ggml-ext/backends/vulkan/adreno-q4k.patch` | Adreno Vulkan `ABI 2` 全量化 `unpack8` 统一补丁（含 `Q4_K`/`Q6_K`/`Q8_0`/`Q2_K`/`Q3_K`/`Q5_K`/`IQ4_XS`、`Q8_0` FA 与运行期 `min(NUM_COLS, p.ncols)` 闭合 `NUM_COLS=1..8`） |
+| `metal:top_k_rows` | `engine/ggml-ext/backends/metal/top-k-rows.patch` | Apple Silicon Metal `ABI 1` 片上 SRAM 原生 `ggml_internal_top_k_rows` + `kv_rows + fa_vec` 广播 mask / 内存膨胀修复（128K `comp` 较 `core-0diff` 省 `178.7 MiB`、`+145` 槽且消除 CPU 回退；紧内存长文/重 Decode 推荐，Prefill 优先推默认 `core-0diff`） |
 
 > **离线或镜像仓库构建提示**：若本地已有 `llama.cpp` 仓库副本，可传入本地路径作为仓库参数避免重复网络拉取；将 `<mode>` 设为 `reference` 可构建同提交原生参考基线用于对照验证。
 
@@ -136,7 +138,25 @@ PPR_EXPERTS=1 PPR_AUTO_OPT=on \
   --host 127.0.0.1 --port 8080
 ```
 
-- Apple Silicon Metal 自动归类为 **Type B（UMA）**，低内存分页场景自动激活弹性 KV 尾段借用与共享内存直拷零拷贝（`PPR_METAL_DIRECT_SHARED=1`）及 `F_NOCACHE`，避免超物理内存模型触发系统 swap 风暴。
+- Apple Silicon Metal 自动归类为 **Type B（`strong_uma_gpu`）**，默认采用 `512 MiB` `macos_windowserver_uma` 头寸（回收 `+1 GiB`）、Metal `max_slots_per_class=1023`（维持 `ne[2] <= 1024` `simdgroup_mm` GEMM Prefill）、`60%` 强 UMA 保底、共享内存直拷零拷贝（`PPR_METAL_DIRECT_SHARED=1`）与低内存分页弹性 KV 尾段借用；
+- 推荐搭配 `ppr-pack-aos` 离线 4 KiB AoS 侧车与长上下文 `-ctk q4_0 -ctv q4_0`；`PPR_DIRECT_IO=auto` 在 macOS 默认走 APFS 缓冲读获更高 Decode 吞吐，需严格抑制页缓存/`pageouts` 时显式设 `PPR_DIRECT_IO=on` 启 4 KiB 对齐 `F_NOCACHE` 直读（实测 `pageouts` 降 `-95.7%`）；紧内存长文/重 Decode 可选用 `PPR_GGML_EXT="metal:top_k_rows"` 构建。
+
+### 3.4b 外挂轻量 EAGLE-3 头自动投机（`--spec-auto`）
+
+```bash
+BIN=./build/hip/ondemand/cmake/bin
+LD_LIBRARY_PATH="$BIN" \
+PPR_EXPERTS=1 PPR_AUTO_OPT=on \
+"$BIN/llama-server" \
+  -m /path/to/target-moe.gguf \
+  -md /path/to/eagle3-head.gguf \
+  -ngl 99 -ngld 99 -fit off -fa on \
+  -c 32768 -np 1 --ppr-preset balanced \
+  --host 127.0.0.1 --port 8080
+```
+
+- `--ppr-preset balanced`（默认 `--spec-auto auto`）自动探测 `eagle3` 头元数据并串联 `ngram-mod,draft-eagle3`；不兼容目标模型时 `auto` 自动跳过并顺延至内置 `draft-mtp` 或 `ngram-mod`（显式 `--spec-auto on` 严格 fail-closed 报错退出）；预算不足时按两阶段退让（Stage 1 卸 EAGLE-3 保 `ngram-mod`，Stage 2 退让全部投机切入分级 KV）。
+- 仅在传入与目标模型架构/隐藏维/词表匹配的 EAGLE-3 权重时启用；`-ngld 0` 可将 EAGLE-3 主体放在 CPU（共享目标 `output.weight` 的 GPU-0 logits 缓冲已纳入次级显存预留）。
 
 ### 3.5 Android 移动端（Adreno Vulkan / ARM64 CPU）
 
@@ -204,7 +224,7 @@ PPR_EXPERTS=1 PPR_AUTO_OPT=on PPR_PRESET=balanced \
 | `PPR_EXPERTS` | — | `0 \| 1` | `0` | 在 `llama-cli` / `llama-server` 中开启 PPR 按需专家引擎 |
 | `PPR_PRESET`（`llama-server` 可用 `--ppr-preset`） | `ppr-preset` | `exact \| balanced \| throughput` | 未激活 | 一键场景预设（`llama-cli` 用环境变量 `PPR_PRESET`，`llama-server` 可用 `--ppr-preset`） |
 | `PPR_AUTO_OPT` | `auto-opt` | `on \| off` | `on` | 统一配置层默认 `on`，按探测到的硬件内存域（Type A/B/C/CPU）自动应用推荐异构策略；设 `off` 便于手调对照 |
-| `PPR_DESKTOP_VRAM_GUARD` / `PPR_DESKTOP_VRAM_MAX_PCT` | `desktop-vram-guard` / `desktop-vram-max-pct` | `auto\|on\|off` / `0\|off\|auto\|none \| 50.0..99.5` | `auto` / 未设 | 桌面合成器显存安全护栏（Linux 独显主卡默认 `1536 MiB`，多卡仅主卡扣减）与可选百分比红线（`0/off/auto/none` 可在高优先级层显式关闭低层百分比覆盖，贯穿 pre-KV、post-KV、B1 与槽池） |
+| `PPR_DESKTOP_VRAM_GUARD` / `PPR_DESKTOP_VRAM_MAX_PCT` | `desktop-vram-guard` / `desktop-vram-max-pct` | `auto\|on\|off` / `0\|off\|auto\|none \| 50.0..99.5` | `auto` / 未设 | 桌面合成器显存安全护栏（Linux 独显主卡默认 `1536 MiB`，macOS UMA 默认 `512 MiB`，多卡仅主卡扣减）与可选百分比红线（`0/off/auto/none` 可在高优先级层显式关闭低层百分比覆盖，贯穿 pre-KV、post-KV、B1 与槽池） |
 | `PPR_KV_OFFLOAD_MODE` | `kv-offload-mode` | `tier_a \| b1_hybrid \| b2_paged \| auto` | `tier_a`（`balanced` 下 `auto`） | 分级 KV 卸载模式；`auto` 依预算自动选择 `L0` / `auto q8_0` / `L2 M3-1` / `L3–L4 M3-2` / `B1`（`q4_0`/`q3_ppr`/`q2_ppr` 要求 K/V 行宽 32 对齐，`q3_k` 要求 256 对齐） |
 | `PPR_KV_ELASTIC_BORROW` | `kv-elastic-borrow` | `off \| auto \| on` | `off`（`balanced` 下 `auto`） | 弹性 `-c` KV 尾段原地借用（支持独显分页 MoE 与低内存分页 Type B UMA） |
 | `PPR_KV_STREAMING` / `PPR_KV_STREAMING_GRANULARITY` / `PPR_KV_STREAMING_CS_TOKENS` / `PPR_KV_STREAMING_CS_RATIO` / `PPR_STREAM_KV_PROFILE` | `kv-streaming` / `kv-streaming-granularity` / `kv-streaming-cs-tokens` / `kv-streaming-cs-ratio` / `stream-kv-profile` | `0\|1\|auto\|off\|on` / `low\|medium\|high` / 非负整数（`0` 按比例/默认） / `(0.0, 1.0]` / `0\|1` | `0` / `low`（`G=4`） / `32768` / 未设 / `0` | 原生块稀疏 QSA `Streaming KV`（仅 `Qwen4` 独显单序列生效，UMA 与 `-np > 1` 自动旁路；与 `B2/M3`/`Elastic` 互斥；低优先级环境变量不会覆盖高优先级显式 `--kv-offload-mode`） |
@@ -212,7 +232,7 @@ PPR_EXPERTS=1 PPR_AUTO_OPT=on PPR_PRESET=balanced \
 | `PPR_KV_SPILL_DIRECT_IO` | `kv-spill-direct-io` | `off \| on \| auto`（兼容 `0 \| 1`） | `off` | 可选 4 KiB 对齐 `O_DIRECT` + `FS_NOCOW_FL` 冷 KV 换页（贯通 Prompt Cache 与 M3-2 B3 Arena；不支持时自动回退缓冲 I/O） |
 | `PPR_KV_B3_WARM_DTYPE` / `PPR_KV_PINNED_SCRATCH` | `kv-b3-warm-dtype` / — | `auto\|f16\|q8_0\|quant_ext` / `1\|0` | `auto` / `1`（独显） | M3-2 GPU Warm Cache 存储精度（编入 `{hip,cuda}:kv_quant_warm` 时 `auto` 优选 `quant_ext` `-78.1%` VRAM + 融合 Gather；`q8_0` 0-diff 省 `-46.9%` VRAM）与独显 `<= 16 MiB` 锁页暂存开关 |
 | `PPR_AOS_CACHE` / `PPR_AOS_VERIFY` | `aos-cache` / `aos-verify` | `auto \| off \| <path>` / `auto \| full` | `auto` / `auto` | 离线 4 KiB 对齐 AoS 只读侧车（`PPRAOS01 v2`）；`auto` 自动探测同路径 `.ppr-aos` 并校验头/分片纳秒身份/目录尾部 SHA-256 与运行期逐角色 64-bit XXH64，任意损坏或源 GGUF 篡改透明回退源 GGUF；纯 CPU `-ngl 0` 自动跳过 |
-| `PPR_SPEC_AUTO` | `spec-auto`（`llama-server` CLI：`--spec-auto`） | `off \| auto \| on` | `off`（`balanced` 下 `auto`） | 自动投机选型/串联（`ngram-mod` / `draft-mtp` / `draft-simple`）与两阶段 KV 退让 |
+| `PPR_SPEC_AUTO` | `spec-auto`（`llama-server` CLI：`--spec-auto`） | `off \| auto \| on` | `off`（`balanced` 下 `auto`） | 自动投机选型/串联（`ngram-mod` / `draft-mtp` / 兼容 EAGLE-3 头时的 `draft-eagle3` / `draft-simple`），含前后置兼容性门禁、元数据驱动显存估算、多并发 `n_batch` 限额、`seq_rm/cp/shift` 同步与两阶段 KV 退让 |
 | `PPR_SPEC_ADAPTIVE_D` / `PPR_SPEC_SLEEP_MODE` | `spec-adaptive-d` / —（`SLEEP_MODE` 仅环境变量） | `auto \| on \| off` | `auto` | MoE 分页自适应投机步长 `D` 与逐 slot `D=0` 休眠/唤醒控制 |
 | `PPR_HETERO_VRAM_POLICY` | `hetero-vram-policy` | `auto \| lru \| freq`（别名 `2q`） | `auto`（`auto-opt off` 时 `lru`） | VRAM 专家槽替换策略（`auto`：`>= 20%` 驻留走 $O(1)$ S3-FIFO `freq` + 分层 Prefill→Decode 频次归一化，`< 20%` 走 `lru`） |
 | `PPR_HETERO_COLD_CPU` | `hetero-cold-cpu` | `auto \| on \| off` | `auto`（`auto-opt off` 时 `off`） | Type C 独显小批量 3-Role `SILU` 冷专家 CPU 协作（设 `off` 仅关 Cold-CPU 协作；整体无损精确请用 `--ppr-preset exact` 并核对 `[ppr-numeric]`） |
@@ -235,7 +255,7 @@ PPR_EXPERTS=1 PPR_AUTO_OPT=on PPR_PRESET=balanced \
 
 | 模型架构类型 | 已验证代表结构 | 推荐启用优化 | 自动旁路 / 边界说明 |
 |---|---|---|---|
-| **纯 GQA 稀疏 MoE（3-Role）** | `qwen3moe`（30B / 235B）、`glm4moe`（68 GiB）、`qwen2moe`、`olmoe`、`deepseek2` | `--ppr-preset balanced` + `PPR_AUTO_OPT=on`；中长上下文启用弹性 KV 或 `auto` 分级 KV（重分页独显自动选 `L3 M3-2`，推荐 `{hip,cuda}:kv_quant_warm`）；内置 NextN 模型自动串联 `ngram-mod,draft-mtp` 并支持两阶段退让；超主存 Disk-Bound 叠加 `ppr-pack-aos`（IOPS 降 `3×`）+ `PPR_DIRECT_IO=auto` + `async_h2d` + Cold-CPU。 | 不适用 `Streaming KV`（仅限 QSA，自动安全旁路）。 |
+| **纯 GQA 稀疏 MoE（3-Role）** | `qwen3moe`（30B / 235B）、`glm4moe`（68 GiB）、`qwen2moe`、`olmoe`、`deepseek2` | `--ppr-preset balanced` + `PPR_AUTO_OPT=on`；中长上下文启用弹性 KV 或 `auto` 分级 KV（重分页独显自动选 `L3 M3-2`，推荐 `{hip,cuda}:kv_quant_warm`）；内置 NextN 模型自动串联 `ngram-mod,draft-mtp` 并支持两阶段退让；无内置 NextN 传入兼容 `-md <eagle3.gguf>` 自动串联 `ngram-mod,draft-eagle3`；超主存 Disk-Bound 叠加 `ppr-pack-aos`（IOPS 降 `3×`）+ `PPR_DIRECT_IO=auto` + `async_h2d` + Cold-CPU。 | 不适用 `Streaming KV`（仅限 QSA，自动安全旁路）。 |
 | **原生块稀疏 QSA + 内置 NextN** | `qwen4`（35B-A3B `IQ4_XS` / `Q4_K_M` / `Q2_K_XL`） | **独显 64K–512K 超长上下文首选 `PPR_KV_STREAMING=1`**（默认 `G=4`、`CS=32K`、内置 `NOW/AHEAD` 流水线、支持 `draft-mtp` 与原生快照），ROCm 独显叠加 `hip:fattn_kv_rows,hip:rdna3_mmvq`；短/中上下文或 UMA 直接用原生 `L0` + `ngram-mod,draft-mtp`（或 `-ctk q4_0 -ctv q4_0` + 弹性 KV）。 | `Streaming KV` 仅限独显单序列（UMA 与 `-np > 1` 自动旁路），与 `B2/M3`/`Elastic` 互斥；Vulkan 后端量化/BF16 自动回退安全原生合并写入。 |
 | **混合线性注意力 / SSM + MoE** | Gated DeltaNet（80B）、Mamba-2 Hybrid（30B） | 注意力层少、KV 轻，中短上下文直走 `L0 F16`；64K+ 磁盘换页自动启用 `Stage 2A`（Host F16 Warm LRU，0 VRAM）；完整支持 `-np > 1` 多并发 B2/M3 与 Hybrid Checkpoints 原生快照。 | 12/48 浅注意力层弹性 KV `auto` 的 `10%` 相对门槛会自动拦截防小容量退化；2-Role 布局自动关闭 Cold-CPU；非 QSA 自动旁路 `Streaming KV`。 |
 | **2-Role 融合/无门控 & 循环层 MoE** | `gpt-oss`（`MXFP4`）、`nemotron_h_moe`、`inkling2_loop`、`gemma4` | 仅分配 2 份权重缓冲，`paged_floor` 受 `<= 4 GiB/role` 总上限 `6 GiB` 钳位不浪费显存；循环物理层共享 VRAM 槽 + 独立 `slot_map`；放行常驻 `.bias` 与 F32 `.scale`。 | 自动关闭 Cold-CPU（仅限标准 3-Role `SILU`）；`MXFP4` 跳过 B2/M3 冷 KV 池。 |
@@ -251,8 +271,8 @@ PPR_EXPERTS=1 PPR_AUTO_OPT=on PPR_PRESET=balanced \
 ### 6.3 按设备拓扑与后端
 
 - **Type A（全常驻/高覆盖独显）**：全常驻原生直通 `level_0_bypass`；少量分页（`80%–99%`）保留完整 Host HS 池防止回落 NVMe。
-- **Type B 强 UMA（128 GiB）**：禁冗余 Host HS / Cold-CPU / Streaming KV / 异步拷贝队列，`paged_floor` 锁定 `25%` 并受 `4 GiB/role` 钳位。**Vulkan 为稳态吞吐首选**；**ROCm HIP**（小 BIOS carveout 自动按 live 内存/GTT 核算）适合 5.2× 更低冷启动或配合 `hip:kv_quant_warm` / `hip:rdna3_mmvq`。
-- **Type B 紧内存桌面 UMA（Apple Silicon Metal）**：自动启用 `PPR_METAL_DIRECT_SHARED=1`、`F_NOCACHE + F_RDAHEAD=0` 与低内存分页弹性 KV 尾段借用，支持超物理内存模型零 swap 运行。
+- **Type B 强 UMA（128 GiB）**：禁冗余 Host HS / Cold-CPU / Streaming KV / 异步拷贝队列，强 UMA `paged_floor` 提升至 `60%`（按可拆分 bank 上限钳位，全常驻仍走 `level_0_bypass`）。**Vulkan 为稳态吞吐首选**；**ROCm HIP**（小 BIOS carveout 自动按 live 内存/GTT 核算）适合 5.2× 更低冷启动或配合 `hip:kv_quant_warm` / `hip:rdna3_mmvq`。
+- **Type B 紧内存桌面 UMA（Apple Silicon Metal）**：默认 `core-0diff` 自动启用 `512 MiB` UMA 头寸、Metal `ne02 <= 1024` GEMM 子类拆分、`60%` 强 UMA 保底、`PPR_METAL_DIRECT_SHARED=1` 与低内存分页弹性 KV 尾段借用，推荐搭配 `ppr-pack-aos` 4 KiB AoS 与 `-ctk q4_0 -ctv q4_0`（抑页缓存时设 `PPR_DIRECT_IO=on` 启 4 KiB `F_NOCACHE`）；紧内存超长文/重 Decode 可选用 `metal:top_k_rows`。
 - **Type B 移动端紧内存 UMA（Android Adreno）**：自动启用 `safe_ubatch=8`、`-fa auto` F16 FA 防护、`summary=f16` 与 `paged_floor=25%`；按权重类型选择 `vulkan:adreno_q4k`、`core-0diff`（`Q4_0`/`IQ4_NL`）或 `-ngl 0` ARM64 CPU。
 - **Type C 独显（Upload-Bound vs Disk-Bound）**：Upload-Bound 自动提升 `paged_floor` 最高至 `60%` 且 **`level_1` 自动关闭异步 H2D 双分支**消除同步税；Disk-Bound 自动开启 `level_2b` 异步 H2D、`PPR_DIRECT_IO=auto`、离线 `PPRAOS01 v2` 侧车（IOPS 降 `3×`）、Cold-CPU 与 `AUTO L3 M3-2`（配 `kv_quant_warm` 自动解锁 `AUTO W=32`），并将 `paged_floor` 自动守在 `25%` 防越过 Host HS 悬崖。
 - **多卡独显（`-sm layer`）**：仅主卡 `d == 0` 扣桌面 `eff_headroom`、副卡禁用近似单卡 `sysfs` 回退；CUDA 推荐 `common:sched,cuda:async_h2d`（`ABI 3`）+ 可选 `cuda:kv_quant_warm`。
@@ -267,5 +287,6 @@ PPR_EXPERTS=1 PPR_AUTO_OPT=on PPR_PRESET=balanced \
    - `-sm tensor` / `-sm row` 张量并行（多卡请统一使用 `-sm layer`）；
    - 自定义 `-ot` tensor override 或 `--override-kv`（显式 fail-closed）；
    - 弹性 KV 暂不支持 `-fa off`（转置 V）或非统一多流 KV（自动 fail-closed 旁路）；
-   - Metal 分页模式下的 `F8_E4M3`（自动 fail-closed）。
+   - Metal 分页模式下的 `F8_E4M3`（自动 fail-closed）；
+   - 上游 `b13362` EAGLE-3 边界：`-fit on` 无分配拟合跳过共享权重 EAGLE-3（由 PPR `plan_kv_auto` 承担显存预留）；多卡 `-sm layer` 拆分外挂头为保守估算；纯注意力 `prompt_cache` 不持久化 EAGLE-3 边界 `data_spec`（`prompt_load` 自动安全失效）。
 3. **容器 / cgroup 限制**：在 Linux 容器内运行时，引擎自动读取 `cgroup v2` 的 `memory.max` / `memory.current`，配合 `PPR_DIRECT_IO=auto` 与 `PPR_AUTO_OPT=on` 防止触发容器 OOM。

@@ -28,6 +28,10 @@ inline constexpr std::uint64_t kDefaultMaxDeviceChunkBytes = 4ULL * 1024 * 1024 
 // Full-KV, GLM, and Streaming-KV + MTP peaks strictly below desktop redline while reclaiming
 // +512 MiB for MoE residency (stricter limits remain available via PPR_DESKTOP_VRAM_MAX_PCT).
 inline constexpr std::uint64_t kDefaultVramSafetyHeadroomBytes = 1536ULL * 1024 * 1024;
+// On macOS Metal UMA, MTLDevice.recommendedMaxWorkingSetSize already reserves OS/WindowServer memory
+// (~33% of physical RAM, e.g. ~5.33 GiB on 16 GiB UMA); keep a 512 MiB buffer above the Metal cap
+// rather than double-charging Linux's 1536 MiB discrete-GPU compositor reserve.
+inline constexpr std::uint64_t kMacosUmaVramSafetyHeadroomBytes = 512ULL * 1024 * 1024;
 inline constexpr std::uint64_t kHeadlessVramReserveBytes = 256ULL * 1024 * 1024;
 inline constexpr std::uint64_t kDesktopMinFreeVramGuardBytes = 512ULL * 1024 * 1024;
 inline constexpr std::uint64_t kHeadlessMinFreeVramGuardBytes = 128ULL * 1024 * 1024;

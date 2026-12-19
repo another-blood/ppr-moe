@@ -1914,9 +1914,10 @@ void HeteroExperts::execute_demand_miss_uploads(ggml_backend_t backend,
                             }
                             continue;
                         }
-                        record_phase_io(batch_phase_, inf.is_direct, 1, inf.read_len);
+                        const std::size_t actual_bytes = static_cast<std::size_t>(cqe.res);
+                        record_phase_io(batch_phase_, inf.is_direct, 1, actual_bytes);
                         if (grp.from_aos) {
-                            source_->record_aos_read(1, inf.read_len);
+                            source_->record_aos_read(1, actual_bytes, inf.is_direct);
                         }
                         try {
                             const unsigned char * base_hot = inf.buf_ptr + inf.head;

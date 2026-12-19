@@ -696,11 +696,11 @@ HeteroExperts::HeteroExperts(std::shared_ptr<const ExpertSource> source,
         // default safe ubatch ceiling of 8 (staying on ggml-vulkan mul_mat_vec instead of the
         // b12992 MULMAT_QUANT mul_mm.comp uber-shader that fails QGLC compilation on Adreno 735).
         // Override with PPR_ADRENO_MAX_UBATCH=0 (disable) or 1..512.
-        for (const auto & ds : devices_) {
+        for (auto & ds : devices_) {
             if (ascii_contains_icase(ds.device_info.backend_name, "vulkan") &&
                 ascii_contains_icase(ds.device_info.device_name, "adreno")) {
+                ds.is_adreno_vulkan = true;
                 has_adreno_vulkan_ = true;
-                break;
             }
         }
         if (has_adreno_vulkan_) {
@@ -1258,16 +1258,17 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
         std::vector<unsigned char> res_load_buf;
         bool verified_res_load = false;
 
-        // P2-3: Account for shared Host HS RAM across ALL discrete GPUs once so multi-GPU
-        // setups (e.g., 2x16 GiB) never double-count Host RAM when deciding the 60% paged floor.
+        // P2-3 + P2-09: Account for shared Host HS RAM across ALL non-Adreno discrete GPUs once so
+        // multi-GPU setups never double-count Host RAM or let an Adreno device suppress other GPUs.
         std::uint64_t total_discrete_owned_bytes = 0;
         for (std::size_t i = 0; i < n_devices; ++i) {
-            if (devices_[i].device_info.topology == DeviceTopologyClass::discrete_gpu) {
+            if (devices_[i].device_info.topology == DeviceTopologyClass::discrete_gpu &&
+                !devices_[i].is_adreno_vulkan) {
                 total_discrete_owned_bytes = capacity_add(total_discrete_owned_bytes, devices_[i].owned_expert_bytes);
             }
         }
         std::uint64_t total_host_usable_for_hs = 0;
-        if (total_discrete_owned_bytes > 0 && !has_adreno_vulkan_) {
+        if (total_discrete_owned_bytes > 0) {
             if (config_.host_hs_budget_explicit) {
                 total_host_usable_for_hs = config_.host_hs_budget_bytes;
             } else if (config_.host_hs_budget_bytes > 0) {
@@ -1491,51 +1492,58 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                         ds.resident_layers.push_back(il);
                     }
                 } else {
-                    std::vector<std::size_t> cands;
-                    cands.reserve(ds.owned_layers.size());
-                    for (const std::size_t il : ds.owned_layers) {
-                        if (layer_can_be_resident[il]) {
-                            cands.push_back(il);
-                        }
-                    }
-                    std::sort(cands.begin(), cands.end(), [&](std::size_t a, std::size_t b) {
-                        if (virt_ref_count[a] != virt_ref_count[b]) {
-                            return virt_ref_count[a] > virt_ref_count[b];
-                        }
-                        return a < b;
-                    });
                     const std::uint64_t max_stride = max_expert_stride_in(*source_);
                     const std::uint64_t min_paged_floor = capacity_mul(
                         std::max<std::size_t>(source_->top_k() * 2 + 1, 17), max_stride);
 
-                    // P0-4: Group owned layers into exact bank classes to compute the maximum
-                    // chunk-allocatable bytes of the remaining paged pool under effective_max_chunk
-                    // (e.g., <= 12 GiB for 3-role or <= 6 GiB for 2-role fused gate_up+down at 4 GiB/role).
+                    // P1-02: Group owned layers by full BankClassKey (matching DeviceSlotPool)
+                    // and compute each layer's splittable max paged allocation capacity under
+                    // effective_max_chunk (+1 guard slot, backend alignment, scales, and Metal 1023).
+                    // DeviceSlotPool splits multi-layer classes into up to L banks, so the class
+                    // capacity ceiling is the sum of per-layer bank caps rather than a single bank.
+                    const bool is_metal_dev =
+                        ds.is_metal_uma ||
+                        ascii_contains_icase(ds.device_info.backend_name, "mtl") ||
+                        ascii_contains_icase(ds.device_info.backend_name, "metal");
+                    std::size_t dev_owned_max_top_k = 0;
+                    for (const std::size_t il : ds.owned_layers) {
+                        dev_owned_max_top_k = std::max(dev_owned_max_top_k, source_->layer_top_k(il));
+                    }
+                    const std::size_t metal_bank_cap =
+                        (is_metal_dev && dev_owned_max_top_k <= 1023)
+                        ? static_cast<std::size_t>(1023)
+                        : static_cast<std::size_t>(0);
+
                     struct ResClassCap {
-                        std::array<ggml_type, 3> role_types{};
-                        std::array<std::size_t, 3> role_bytes{};
-                        std::uint64_t stride = 0;
-                        std::uint64_t max_alloc_bytes = 0;
-                        std::uint64_t rem_bytes = 0;
-                        std::size_t rem_layers = 0;
+                        BankClassKey key;
+                        std::size_t max_slots_per_bank = 0;
                     };
                     std::vector<ResClassCap> rclasses;
-                    std::vector<std::size_t> layer_rclass(n_layers, kMissing);
+                    HeteroResidentPlanInput rpin{};
+                    rpin.layers.reserve(ds.owned_layers.size());
                     for (const std::size_t il : ds.owned_layers) {
-                        std::array<ggml_type, 3> rt{GGML_TYPE_COUNT, GGML_TYPE_COUNT, GGML_TYPE_COUNT};
-                        std::array<std::size_t, 3> rb{0, 0, 0};
-                        std::uint64_t stride = 0;
+                        BankClassKey key;
+                        key.layout = source_->layer_layout(il);
+                        std::uint64_t scale_bytes = 0;
                         for (std::size_t r = 0; r < 3; ++r) {
-                            if (source_->has_role(il, roles[r])) {
-                                const auto blk = source_->block(il, 0, roles[r]);
-                                rt[r] = blk.type;
-                                rb[r] = blk.bytes;
-                                stride = capacity_add(stride, blk.bytes);
+                            if (!source_->has_role(il, roles[r])) {
+                                key.role_types[r] = GGML_TYPE_COUNT;
+                                key.role_bytes[r] = 0;
+                                key.role_shapes[r] = {0, 0};
+                                continue;
                             }
+                            const auto blk = source_->block(il, 0, roles[r]);
+                            key.role_types[r] = blk.type;
+                            key.role_bytes[r] = blk.bytes;
+                            key.role_shapes[r] = blk.shape;
+                            key.weight_scale_rows[r] = source_->scale_info(il, roles[r], ScaleKind::weight).rows_per_expert;
+                            key.input_scale_rows[r] = source_->scale_info(il, roles[r], ScaleKind::input).rows_per_expert;
+                            scale_bytes = capacity_add(scale_bytes, res_scale_bytes[il][r][0]);
+                            scale_bytes = capacity_add(scale_bytes, res_scale_bytes[il][r][1]);
                         }
                         std::size_t cid = kMissing;
                         for (std::size_t c = 0; c < rclasses.size(); ++c) {
-                            if (rclasses[c].role_types == rt && rclasses[c].role_bytes == rb) {
+                            if (rclasses[c].key == key) {
                                 cid = c;
                                 break;
                             }
@@ -1543,32 +1551,56 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                         if (cid == kMissing) {
                             cid = rclasses.size();
                             ResClassCap rc{};
-                            rc.role_types = rt;
-                            rc.role_bytes = rb;
-                            rc.stride = stride;
-                            std::size_t max_slots = SIZE_MAX;
+                            rc.key = key;
+                            std::size_t max_role = 0;
                             for (std::size_t r = 0; r < 3; ++r) {
-                                if (rb[r] > 0) {
-                                    const std::size_t mwg = static_cast<std::size_t>(effective_max_chunk / rb[r]);
-                                    max_slots = std::min(max_slots, mwg > 1 ? (mwg - 1) : 0);
-                                }
+                                max_role = std::max(max_role, key.role_bytes[r]);
                             }
-                            rc.max_alloc_bytes = (max_slots != SIZE_MAX)
-                                ? capacity_mul(max_slots, stride)
-                                : 0ULL;
+                            if (max_role > 0 && effective_max_chunk >= max_role) {
+                                std::size_t total = static_cast<std::size_t>(std::min<std::uint64_t>(
+                                    effective_max_chunk / max_role, static_cast<std::uint64_t>(SIZE_MAX / 2)));
+                                while (total > 0 &&
+                                       aligned_allocation_size(capacity_mul(total, max_role)) > effective_max_chunk) {
+                                    --total;
+                                }
+                                std::size_t usable = total > 1 ? (total - 1) : 0; // +1 guard slot
+                                if (metal_bank_cap > 0) {
+                                    usable = std::min(usable, metal_bank_cap);
+                                }
+                                rc.max_slots_per_bank = usable;
+                            }
                             rclasses.push_back(rc);
                         }
-                        layer_rclass[il] = cid;
-                        rclasses[cid].rem_bytes = capacity_add(rclasses[cid].rem_bytes, res_layer_bytes[il]);
-                        ++rclasses[cid].rem_layers;
+                        const std::size_t n_exp = source_->layer_experts(il);
+                        const std::size_t cap_slots = std::min(n_exp, rclasses[cid].max_slots_per_bank);
+                        std::uint64_t layer_max_alloc = res_layer_bytes[il];
+                        if (cap_slots < n_exp) {
+                            std::uint64_t bank_b = 0;
+                            for (std::size_t r = 0; r < 3; ++r) {
+                                if (key.role_bytes[r] > 0) {
+                                    bank_b = capacity_add(
+                                        bank_b,
+                                        align_up_sz(capacity_mul(cap_slots + 1, key.role_bytes[r]), buft_align));
+                                }
+                            }
+                            const std::uint64_t scaled_scales = (n_exp > 0)
+                                ? static_cast<std::uint64_t>(
+                                      (static_cast<long double>(scale_bytes) * static_cast<long double>(cap_slots)) /
+                                      static_cast<long double>(n_exp))
+                                : 0ULL;
+                            layer_max_alloc = std::min<std::uint64_t>(res_layer_bytes[il], capacity_add(bank_b, scaled_scales));
+                        }
+                        rpin.layers.push_back(HeteroResidentLayerInput{
+                            il, cid, res_layer_bytes[il], layer_max_alloc,
+                            virt_ref_count[il], layer_can_be_resident[il]
+                        });
                     }
 
-                    // P1-1 + P2-3: Estimate per-device share of remaining shared Host HS RAM so
-                    // elevating paged_floor from 25% to 60% only activates on discrete GPUs with
-                    // sufficient unallocated Host RAM across ALL participating discrete GPUs.
+                    // P1-1 + P2-3 + P2-09: Estimate per-device share of remaining shared Host HS RAM
+                    // strictly for non-Adreno discrete GPUs.
                     std::uint64_t host_usable_for_hs = 0;
                     const bool is_discrete_d = (ds.device_info.topology == DeviceTopologyClass::discrete_gpu);
-                    if (is_discrete_d && !has_adreno_vulkan_ &&
+                    if (is_discrete_d && !ds.is_adreno_vulkan &&
                         total_host_usable_for_hs > cumulative_paged_expert_bytes) {
                         const std::uint64_t rem_host_hs =
                             total_host_usable_for_hs - cumulative_paged_expert_bytes;
@@ -1582,76 +1614,18 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                         }
                     }
 
-                    std::uint64_t res_used = 0;
-                    std::uint64_t rem_paged_expert_bytes = all_owned_res_bytes;
-                    std::size_t rem_paged_count = ds.owned_layers.size();
+                    rpin.num_classes = rclasses.size();
+                    rpin.dev_hard_budget = dev_hard_budget;
+                    rpin.min_paged_floor = min_paged_floor;
+                    rpin.topology = ds.device_info.topology;
+                    rpin.is_adreno_vulkan = ds.is_adreno_vulkan;
+                    rpin.host_usable_for_hs = host_usable_for_hs;
 
-                    for (const std::size_t il : cands) {
-                        const std::uint64_t lb = res_layer_bytes[il];
-                        if (res_used + lb > dev_hard_budget) {
-                            continue;
-                        }
-                        const std::uint64_t after_res = res_used + lb;
-                        const std::uint64_t after_rem_budget = dev_hard_budget - after_res;
-                        const std::uint64_t after_paged_bytes =
-                            rem_paged_expert_bytes > lb ? (rem_paged_expert_bytes - lb) : 0;
-                        const std::size_t after_paged_cnt = rem_paged_count - 1;
-                        const std::size_t il_rc = layer_rclass[il];
-                        if (after_paged_cnt == 0) {
-                            chosen_res[il] = true;
-                            ds.resident_layers.push_back(il);
-                            res_used = after_res;
-                            rem_paged_expert_bytes = 0;
-                            rem_paged_count = 0;
-                            if (il_rc < rclasses.size()) {
-                                rclasses[il_rc].rem_bytes = rclasses[il_rc].rem_bytes > lb
-                                    ? (rclasses[il_rc].rem_bytes - lb) : 0ULL;
-                                if (rclasses[il_rc].rem_layers > 0) --rclasses[il_rc].rem_layers;
-                            }
-                            break;
-                        }
-                        // Exact max chunk-allocatable bytes for all remaining paged bank classes.
-                        std::uint64_t max_allocatable_paged = 0;
-                        for (std::size_t c = 0; c < rclasses.size(); ++c) {
-                            std::uint64_t cb = rclasses[c].rem_bytes;
-                            std::size_t cl = rclasses[c].rem_layers;
-                            if (c == il_rc) {
-                                cb = cb > lb ? (cb - lb) : 0ULL;
-                                cl = cl > 0 ? (cl - 1) : 0;
-                            }
-                            if (cl > 0) {
-                                max_allocatable_paged = capacity_add(
-                                    max_allocatable_paged, std::min(cb, rclasses[c].max_alloc_bytes));
-                            }
-                        }
-                        // Use 60% paged floor on discrete GPUs with sufficient Host HS RAM (covers
-                        // ~54% 512-tok active working set without capacity thrashing); retain 25%
-                        // floor on UMA, Adreno, tight Host RAM, or disabled Host HS.
-                        const bool use_high_paged_floor =
-                            is_discrete_d && !has_adreno_vulkan_ &&
-                            host_usable_for_hs > 0ULL &&
-                            rem_paged_expert_bytes <= host_usable_for_hs;
-                        const std::uint64_t raw_floor = use_high_paged_floor
-                            ? ((after_paged_bytes * 3ULL + 4ULL) / 5ULL)
-                            : ((after_paged_bytes + 3ULL) / 4ULL);
-                        std::uint64_t required_paged_budget = std::max(min_paged_floor, raw_floor);
-                        if (max_allocatable_paged > 0ULL && required_paged_budget > max_allocatable_paged) {
-                            required_paged_budget = max_allocatable_paged;
-                        }
-                        if (after_rem_budget >= required_paged_budget) {
-                            chosen_res[il] = true;
-                            ds.resident_layers.push_back(il);
-                            res_used = after_res;
-                            rem_paged_expert_bytes = after_paged_bytes;
-                            rem_paged_count = after_paged_cnt;
-                            if (il_rc < rclasses.size()) {
-                                rclasses[il_rc].rem_bytes = rclasses[il_rc].rem_bytes > lb
-                                    ? (rclasses[il_rc].rem_bytes - lb) : 0ULL;
-                                if (rclasses[il_rc].rem_layers > 0) --rclasses[il_rc].rem_layers;
-                            }
-                        }
+                    const HeteroResidentPlanResult rpres = select_hetero_resident_layers(rpin);
+                    ds.resident_layers = rpres.resident_layers;
+                    for (const std::size_t il : ds.resident_layers) {
+                        chosen_res[il] = true;
                     }
-                    std::sort(ds.resident_layers.begin(), ds.resident_layers.end());
                 }
             }
             std::uint64_t dev_paged_expert_bytes = 0;
@@ -1663,7 +1637,7 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                     dev_paged_expert_bytes = capacity_add(dev_paged_expert_bytes, res_layer_bytes[il]);
                 }
             }
-            if (ds.device_info.topology == DeviceTopologyClass::discrete_gpu) {
+            if (ds.device_info.topology == DeviceTopologyClass::discrete_gpu && !ds.is_adreno_vulkan) {
                 cumulative_paged_expert_bytes = capacity_add(cumulative_paged_expert_bytes, dev_paged_expert_bytes);
                 remaining_discrete_owned_bytes = remaining_discrete_owned_bytes > ds.owned_expert_bytes
                     ? (remaining_discrete_owned_bytes - ds.owned_expert_bytes)
@@ -1868,10 +1842,29 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                 const std::uint64_t paged_hard_budget = dev_hard_budget > dev_resident_alloc
                     ? (dev_hard_budget - dev_resident_alloc)
                     : 0;
+                // On Apple Silicon Metal, ggml_metal_op_mul_mat_id_use_mm() requires src0->ne[2] <= 1024
+                // to engage the simdgroup_mm GEMM prefill kernel (kernel_mul_mm_id) instead of falling
+                // back to mul_mv_id. Capping usable slots per bank class to 1023 (+1 guard slot = 1024)
+                // auto-splits large paged classes into balanced sub-classes while keeping full VRAM
+                // pool capacity and 0 ggml/ diff.
+                const bool is_metal_dev =
+                    ds.is_metal_uma ||
+                    ascii_contains_icase(ds.device_info.backend_name, "mtl") ||
+                    ascii_contains_icase(ds.device_info.backend_name, "metal");
+                std::size_t dev_paged_max_top_k = 0;
+                for (const std::size_t il : ds.paged_layers) {
+                    dev_paged_max_top_k = std::max(dev_paged_max_top_k, source_->layer_top_k(il));
+                }
+                const std::size_t metal_max_class_slots =
+                    (is_metal_dev && dev_paged_max_top_k <= 1023)
+                    ? static_cast<std::size_t>(1023)
+                    : static_cast<std::size_t>(0);
                 DeviceSlotPoolConfig dcfg;
                 dcfg.vram_cs_budget_bytes = paged_hard_budget;
                 dcfg.max_chunk_bytes = effective_max_chunk;
                 dcfg.extra_guard_slots = 1;
+                dcfg.max_slots_per_class = metal_max_class_slots;
+                dcfg.active_layers = ds.paged_layers;
                 ds.pool_plan = plan_device_slot_pool(*source_, ds.device_info, dcfg);
 
                 const std::size_t n_classes = ds.pool_plan.classes.size();
@@ -1951,7 +1944,7 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
 
                 auto measure_class = [&](std::size_t c, std::size_t slots_n, bool & fits_chunk) -> std::uint64_t {
                     const auto & cp = ds.pool_plan.classes[c];
-                    fits_chunk = true;
+                    fits_chunk = (metal_max_class_slots == 0 || slots_n <= metal_max_class_slots);
                     std::uint64_t class_total = 0;
                     for (std::size_t r = 0; r < 3; ++r) {
                         if (cp.key.role_bytes[r] == 0) {
@@ -2020,14 +2013,21 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                 };
 
                 std::vector<std::uint64_t> class_total_bytes(n_classes, 0);
+                std::vector<std::size_t> class_max_slots(n_classes, 0);
                 std::uint64_t planned_dev_total = paged_scalar_bytes;
                 for (std::size_t c = 0; c < n_classes; ++c) {
                     if (owned_in_class[c] == 0) {
                         continue;
                     }
                     const auto & cp = ds.pool_plan.classes[c];
-                    std::size_t target_slots = cp.slots;
-                    if (total_class_weight > 0) {
+                    // Prefer plan_device_slot_pool()'s 2-pass redistributed & topped-up slot count
+                    // (which already reflects active_layers = ds.paged_layers, extra_guard_slots = 1,
+                    // and metal_max_class_slots); only fall back to proportional split if a class
+                    // was marked fallback_to_host.
+                    std::size_t target_slots = 0;
+                    if (!cp.fallback_to_host && cp.slots > 0) {
+                        target_slots = std::min(cp.slots, owned_experts_in_class[c]);
+                    } else if (total_class_weight > 0) {
                         const std::uint64_t cw = capacity_mul(owned_in_class[c], cp.stride);
                         const double frac = static_cast<double>(cw) / static_cast<double>(total_class_weight);
                         const std::uint64_t class_bytes = static_cast<std::uint64_t>(
@@ -2047,7 +2047,7 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                                     "GPU " + std::to_string(ds.device_index) +
                                     " VRAM CS budget cannot hold top_k experts for bank class " + std::to_string(c));
                     }
-                    std::size_t usable_slots = target_slots;
+                    std::size_t max_allowed_slots = owned_experts_in_class[c];
                     for (std::size_t r = 0; r < 3; ++r) {
                         const std::uint64_t role_b = cp.key.role_bytes[r];
                         if (role_b == 0) continue;
@@ -2056,8 +2056,13 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                             throw Error(Failure::insufficient_budget,
                                         "role tensor exceeds max_chunk_bytes for class " + std::to_string(c));
                         }
-                        usable_slots = std::min(usable_slots, max_with_guard - 1);
+                        max_allowed_slots = std::min(max_allowed_slots, max_with_guard - 1);
                     }
+                    if (metal_max_class_slots > 0) {
+                        max_allowed_slots = std::min(max_allowed_slots, metal_max_class_slots);
+                    }
+                    class_max_slots[c] = max_allowed_slots;
+                    std::size_t usable_slots = std::min(target_slots, max_allowed_slots);
                     if (usable_slots < cp.max_top_k) {
                         throw Error(Failure::insufficient_budget,
                                     "VRAM chunk cap cannot hold top_k + 1 guard slot for class " + std::to_string(c));
@@ -2108,6 +2113,30 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                     planned_dev_total = (planned_dev_total - prev_c) + next_c;
                 }
 
+                // Greedy top-up pass: reclaim any residual VRAM budget stranded after class caps
+                // or backend-padding adjustments (strictly honoring chunk cap & metal_max_class_slots).
+                while (planned_dev_total < paged_hard_budget) {
+                    bool added = false;
+                    for (std::size_t c = 0; c < n_classes; ++c) {
+                        if (owned_in_class[c] == 0) continue;
+                        if (class_usable_slots[c] >= class_max_slots[c]) continue;
+                        bool fits_chunk = true;
+                        const std::uint64_t prev_c = class_total_bytes[c];
+                        const std::uint64_t next_c = measure_class(c, class_usable_slots[c] + 1, fits_chunk);
+                        if (fits_chunk && (planned_dev_total - prev_c) + next_c <= paged_hard_budget) {
+                            ++class_usable_slots[c];
+                            class_total_bytes[c] = next_c;
+                            planned_dev_total = (planned_dev_total - prev_c) + next_c;
+                            added = true;
+                        } else {
+                            // Restore cached tensor shapes/bytes to class_usable_slots[c].
+                            bool restore_ok = true;
+                            (void) measure_class(c, class_usable_slots[c], restore_ok);
+                        }
+                    }
+                    if (!added) break;
+                }
+
                 // A-P0-1: Same-budget bank-class slot rebalancing to cross whole-layer expert thresholds
                 // or raise the minimum safe_ubatch across heterogeneous bank classes (e.g. GLM-4.5-Air
                 // 125/144 -> 128/141 lifts safe_ubatch from 15 to unrestricted within the same budget).
@@ -2125,6 +2154,9 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                             if (max_with_guard > 1) {
                                 max_s = std::min(max_s, max_with_guard - 1);
                             }
+                        }
+                        if (metal_max_class_slots > 0) {
+                            max_s = std::min(max_s, metal_max_class_slots);
                         }
                         reb_in[c].active = true;
                         reb_in[c].current_slots = class_usable_slots[c];
@@ -3060,11 +3092,12 @@ HeteroExperts::~HeteroExperts() {
                      static_cast<unsigned long long>(sched_skipped_nodes_));
         if (source_ && source_->has_aos_cache()) {
             std::fprintf(stderr,
-                         "[ppr-aos] summary aos_reads=%llu aos_mib=%.1f direct_io=%d "
+                         "[ppr-aos] summary aos_reads=%llu aos_mib=%.1f direct_io_handle=%d direct_io_reads=%llu "
                          "total_preads=%llu coalesced_reads=%llu\n",
                          static_cast<unsigned long long>(source_->aos_reads()),
                          static_cast<double>(source_->aos_bytes()) / (1024.0 * 1024.0),
                          source_->aos_direct_io_active() ? 1 : 0,
+                         static_cast<unsigned long long>(source_->aos_direct_reads()),
                          static_cast<unsigned long long>(source_->pread_calls()),
                          static_cast<unsigned long long>(stats_.nvme_coalesced_reads));
         }

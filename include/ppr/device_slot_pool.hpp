@@ -26,6 +26,12 @@ struct DeviceVramBudgetOptions {
     DesktopVramGuardMode desktop_guard = DesktopVramGuardMode::auto_detect;
     // Optional probe override for deterministic tests; nullptr runs live probe_desktop_environment().
     const DesktopEnvironmentProbe * desktop_probe_override = nullptr;
+    // Optional resolved desktop VRAM cap percentage (<0.0 = fall back to PPR_DESKTOP_VRAM_MAX_PCT env,
+    // 0.0 = explicitly disabled, [50.0, 99.5] = authoritative cap).
+    double desktop_vram_max_pct = -1.0;
+    // Matches HeteroExperts/llama-context multi-GPU rule: only the primary display GPU carries
+    // desktop GUI safety headroom; secondary GPUs reserve kHeadlessVramReserveBytes.
+    bool is_primary_display_device = true;
 };
 
 struct DeviceVramBudgetPlan {
@@ -58,6 +64,15 @@ struct DeviceSlotPoolConfig {
     // Extra sentinel/guard slots per active class (e.g. 1 for HeteroExperts guard_slot).
     // Accounted against both max_chunk_bytes and vram_cs_budget_bytes during planning.
     std::size_t extra_guard_slots = 0;
+    // Optional hard cap on usable slots per bank class (0 = unlimited).
+    // On Metal, ggml_metal_op_mul_mat_id_use_mm() requires src0->ne[2] <= 1024 to engage
+    // simdgroup_mm GEMM (kernel_mul_mm_id); capping usable slots to 1023 (+1 guard slot = 1024)
+    // lets DeviceSlotPool auto-split large classes into sub-classes so every paged layer stays
+    // on the fast GEMM prefill path without shrinking total VRAM pool capacity.
+    std::size_t max_slots_per_class = 0;
+    // Optional subset of layer indices to include in bank classes (empty = all MoE layers).
+    // Allows HeteroExperts to plan paged sub-classes strictly over non-resident paged layers.
+    std::vector<std::size_t> active_layers;
 };
 
 struct DeviceSlotClassPlan {
@@ -65,6 +80,7 @@ struct DeviceSlotClassPlan {
     BankClassKey key;
     std::vector<std::size_t> layers;
     std::size_t experts_per_layer = 0;
+    std::size_t total_experts = 0;
     std::size_t max_top_k = 0;
     std::size_t stride = 0;
     std::size_t slots = 0;
@@ -103,6 +119,37 @@ struct DeviceSlotPoolPlan {
 DeviceSlotPoolPlan plan_device_slot_pool(const ExpertSource & source,
                                          const DeviceInfo & device,
                                          const DeviceSlotPoolConfig & config);
+
+// Pure per-device resident-layer selection planner (P1-02 + P2-09).
+// Accounts for splittable per-layer paged bank capacity (matching DeviceSlotPool multi-bank
+// splitting) and updates per-class resident lock counts dynamically only when a layer locks.
+struct HeteroResidentLayerInput {
+    std::size_t layer_id = 0;
+    std::size_t class_id = 0;
+    std::uint64_t resident_bytes = 0;
+    std::uint64_t max_paged_alloc_bytes = 0;
+    std::size_t virt_ref_count = 1;
+    bool can_be_resident = true;
+};
+
+struct HeteroResidentPlanInput {
+    std::vector<HeteroResidentLayerInput> layers;
+    std::size_t num_classes = 0;
+    std::uint64_t dev_hard_budget = 0;
+    std::uint64_t min_paged_floor = 0;
+    DeviceTopologyClass topology = DeviceTopologyClass::discrete_gpu;
+    bool is_adreno_vulkan = false;
+    std::uint64_t host_usable_for_hs = 0;
+};
+
+struct HeteroResidentPlanResult {
+    std::vector<std::size_t> resident_layers;
+    std::uint64_t resident_bytes = 0;
+    std::uint64_t rem_paged_bytes = 0;
+    std::size_t rem_paged_count = 0;
+};
+
+HeteroResidentPlanResult select_hetero_resident_layers(const HeteroResidentPlanInput & input);
 
 struct DeviceSlotPoolStats {
     std::size_t total_slots = 0;

@@ -10,6 +10,7 @@
 #   cuda:kv_quant_warm -> engine/ggml-ext/backends/cuda/kv-quant-warm.patch   (-DPPR_GGML_EXT_CUDA_KV_QUANT_WARM=ON)
 #   hip:fattn_kv_rows  -> engine/ggml-ext/backends/hip/fattn-kv-rows.patch    (-DPPR_GGML_EXT_HIP_FATTN_KV_ROWS=ON)
 #   hip:rdna3_mmvq     -> engine/ggml-ext/backends/hip/rdna3-mmvq.patch       (-DPPR_GGML_EXT_HIP_RDNA3_MMVQ=ON)
+#   metal:top_k_rows   -> engine/ggml-ext/backends/metal/top-k-rows.patch     (-DPPR_GGML_EXT_METAL_TOP_K_ROWS=ON)
 
 ppr_resolve_ggml_ext() {
     local project=$1
@@ -39,6 +40,7 @@ ppr_resolve_ggml_ext() {
     local seen_cuda_kv_quant_warm=0
     local seen_hip_fattn_kv_rows=0
     local seen_hip_rdna3_mmvq=0
+    local seen_metal_top_k_rows=0
     for tok in $raw; do
         tok=${tok//[[:space:]]/}
         [[ -z $tok ]] && continue
@@ -138,8 +140,19 @@ ppr_resolve_ggml_ext() {
                     seen_hip_rdna3_mmvq=1
                 fi
                 ;;
+            metal:top_k_rows)
+                if [[ $backend != metal ]]; then
+                    echo "PPR_GGML_EXT token '$tok' requires Metal backend (got backend=$backend)." >&2
+                    exit 2
+                fi
+                if [[ $seen_metal_top_k_rows -eq 0 ]]; then
+                    ggml_ext_patches+=("$project/engine/ggml-ext/backends/metal/top-k-rows.patch")
+                    ggml_ext_cmake_flags+=(-DPPR_GGML_EXT_METAL_TOP_K_ROWS=ON)
+                    seen_metal_top_k_rows=1
+                fi
+                ;;
             *)
-                echo "Unsupported PPR_GGML_EXT token '$tok' (supported: common:sched, hip:async_h2d, cuda:async_h2d, vulkan:async_h2d, vulkan:adreno_q4k, hip:kv_quant_warm, cuda:kv_quant_warm, hip:fattn_kv_rows, hip:rdna3_mmvq)." >&2
+                echo "Unsupported PPR_GGML_EXT token '$tok' (supported: common:sched, hip:async_h2d, cuda:async_h2d, vulkan:async_h2d, vulkan:adreno_q4k, hip:kv_quant_warm, cuda:kv_quant_warm, hip:fattn_kv_rows, hip:rdna3_mmvq, metal:top_k_rows)." >&2
                 exit 2
                 ;;
         esac

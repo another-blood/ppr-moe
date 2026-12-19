@@ -105,9 +105,12 @@ DeviceVramBudgetPlan plan_device_vram_budget(const DeviceInfo & device,
         : probe_desktop_environment();
     plan.desktop_guard = resolve_desktop_vram_guard(
         options.desktop_guard, probe, options.safety_headroom_bytes);
-    plan.safety_headroom_bytes = device.discrete_gpu
-        ? compute_effective_desktop_headroom(plan.desktop_guard, device.total_vram_bytes)
-        : plan.desktop_guard.safety_headroom_bytes;
+    const bool apply_desktop_headroom =
+        options.is_primary_display_device &&
+        (device.discrete_gpu || device.topology == DeviceTopologyClass::strong_uma_gpu);
+    plan.safety_headroom_bytes = apply_desktop_headroom
+        ? compute_effective_desktop_headroom(plan.desktop_guard, device.total_vram_bytes, options.desktop_vram_max_pct)
+        : (options.safety_headroom_bytes > 0 ? options.safety_headroom_bytes : kHeadlessVramReserveBytes);
     plan.desktop_guard.safety_headroom_bytes = plan.safety_headroom_bytes;
     plan.max_chunk_bytes = device.max_chunk_bytes ? device.max_chunk_bytes : kDefaultMaxDeviceChunkBytes;
 
@@ -185,6 +188,15 @@ DeviceSlotPoolPlan plan_device_slot_pool(const ExpertSource & source,
     }
 
     // 1. Discover raw BankClasses in deterministic layer order.
+    std::vector<bool> layer_allowed;
+    if (!config.active_layers.empty()) {
+        layer_allowed.assign(source.layers(), false);
+        for (const std::size_t l : config.active_layers) {
+            if (l < source.layers()) {
+                layer_allowed[l] = true;
+            }
+        }
+    }
     struct RawClass {
         BankClassKey key;
         std::vector<std::size_t> layers;
@@ -194,6 +206,9 @@ DeviceSlotPoolPlan plan_device_slot_pool(const ExpertSource & source,
     std::vector<RawClass> raw_classes;
     for (std::size_t layer = 0; layer < source.layers(); ++layer) {
         if (!source.is_moe_layer(layer)) {
+            continue;
+        }
+        if (!layer_allowed.empty() && !layer_allowed[layer]) {
             continue;
         }
         BankClassKey key;
@@ -231,6 +246,11 @@ DeviceSlotPoolPlan plan_device_slot_pool(const ExpertSource & source,
         raw_classes[cid].max_top_k = std::max(raw_classes[cid].max_top_k, l_top_k);
     }
 
+    if (raw_classes.empty()) {
+        throw Error(Failure::invalid_group,
+                    "DeviceSlotPool active_layers contains no valid MoE layers");
+    }
+
     if (!config.class_weights.empty() && config.class_weights.size() != raw_classes.size()) {
         throw Error(Failure::invalid_group,
                     "DeviceSlotPool class_weights count does not match discovered BankClass count");
@@ -239,7 +259,6 @@ DeviceSlotPoolPlan plan_device_slot_pool(const ExpertSource & source,
     // 2. Estimate proportional slot target per raw class, and split any class whose
     // single-role array would exceed max_chunk_bytes into chunk-safe sub-classes.
     std::vector<double> raw_weights(raw_classes.size(), 0.0);
-    double w_total = 0.0;
     for (std::size_t c = 0; c < raw_classes.size(); ++c) {
         if (!config.class_weights.empty()) {
             const double w = config.class_weights[c];
@@ -251,7 +270,6 @@ DeviceSlotPoolPlan plan_device_slot_pool(const ExpertSource & source,
             raw_weights[c] = static_cast<double>(raw_classes[c].layers.size()) *
                              static_cast<double>(raw_classes[c].stride);
         }
-        w_total += raw_weights[c];
     }
 
     DeviceSlotPoolPlan plan;
@@ -262,19 +280,89 @@ DeviceSlotPoolPlan plan_device_slot_pool(const ExpertSource & source,
     }
 
     const std::size_t guard = config.extra_guard_slots;
+    auto effective_max_per_chunk = [&](const BankClassKey & key) -> std::size_t {
+        std::size_t cap = max_slots_within_chunk(key, max_chunk, guard);
+        if (config.max_slots_per_class > 0) {
+            cap = std::min(cap, config.max_slots_per_class);
+        }
+        return cap;
+    };
+
+    // Estimate per-raw-class slot share with cap_full surplus redistribution so splitting
+    // reflects final post-budget slot counts even on asymmetric mixed-quantization models.
+    std::vector<std::size_t> est_slots_vec(raw_classes.size(), 0);
+    {
+        std::vector<std::size_t> cap_full_vec(raw_classes.size(), 0);
+        for (std::size_t c = 0; c < raw_classes.size(); ++c) {
+            std::size_t cf = 0;
+            for (const std::size_t l : raw_classes[c].layers) {
+                cf = capacity_add(cf, source.layer_experts(l));
+            }
+            cap_full_vec[c] = cf;
+        }
+        std::uint64_t rem_budget = config.vram_cs_budget_bytes;
+        std::vector<bool> capped(raw_classes.size(), false);
+        for (std::size_t pass = 0; pass <= raw_classes.size(); ++pass) {
+            double rem_w = 0.0;
+            for (std::size_t c = 0; c < raw_classes.size(); ++c) {
+                if (!capped[c]) rem_w += raw_weights[c];
+            }
+            if (!(rem_w > 0.0) || rem_budget == 0) {
+                if (rem_budget == 0) {
+                    for (std::size_t c = 0; c < raw_classes.size(); ++c) {
+                        if (!capped[c]) est_slots_vec[c] = 0;
+                    }
+                }
+                break;
+            }
+            const std::uint64_t pass_budget = rem_budget;
+            bool newly_capped = false;
+            for (std::size_t c = 0; c < raw_classes.size(); ++c) {
+                if (capped[c]) continue;
+                const double share = static_cast<double>(pass_budget) * (raw_weights[c] / rem_w);
+                const double cap_bytes = static_cast<double>(cap_full_vec[c]) *
+                                         static_cast<double>(raw_classes[c].stride);
+                if (raw_classes[c].stride == 0 || share >= cap_bytes) {
+                    est_slots_vec[c] = cap_full_vec[c];
+                    const std::uint64_t used = capacity_mul(cap_full_vec[c], raw_classes[c].stride);
+                    rem_budget = rem_budget > used ? (rem_budget - used) : 0ULL;
+                    capped[c] = true;
+                    newly_capped = true;
+                } else {
+                    const std::size_t s = static_cast<std::size_t>(
+                        share / static_cast<double>(raw_classes[c].stride));
+                    est_slots_vec[c] = std::min(s, cap_full_vec[c]);
+                }
+            }
+            if (!newly_capped) break;
+        }
+    }
+
     for (std::size_t c = 0; c < raw_classes.size(); ++c) {
         const auto & rc = raw_classes[c];
-        const std::size_t max_per_chunk = max_slots_within_chunk(rc.key, max_chunk, guard);
+        const std::size_t max_per_chunk = effective_max_per_chunk(rc.key);
         if (max_per_chunk < rc.max_top_k) {
             throw Error(Failure::insufficient_budget,
                         "device max_chunk_bytes cannot hold even top_k experts for one role");
         }
-        const std::size_t cap_full = capacity_mul(rc.layers.size(), source.experts());
-        const double share = static_cast<double>(config.vram_cs_budget_bytes) * (raw_weights[c] / w_total);
-        const std::size_t est_slots = std::min(cap_full, static_cast<std::size_t>(share / static_cast<double>(rc.stride)));
+        const std::size_t est_slots = est_slots_vec[c];
         std::size_t splits = 1;
         if (est_slots > max_per_chunk && rc.layers.size() > 1) {
             splits = std::min(rc.layers.size(), (est_slots + max_per_chunk - 1) / max_per_chunk);
+            // Account for uneven sub-class layer counts (ceil(L/splits) layers in the largest
+            // sub-class) so the largest sub-class never gets clamped at max_per_chunk when
+            // splits + 1 <= L still fits cleanly.
+            while (splits < rc.layers.size()) {
+                const std::size_t max_sub_layers = (rc.layers.size() + splits - 1) / splits;
+                const std::uint64_t max_sub_est =
+                    (static_cast<std::uint64_t>(est_slots) * static_cast<std::uint64_t>(max_sub_layers) +
+                     static_cast<std::uint64_t>(rc.layers.size()) - 1ULL) /
+                    static_cast<std::uint64_t>(rc.layers.size());
+                if (max_sub_est <= max_per_chunk) {
+                    break;
+                }
+                ++splits;
+            }
         }
 
         const std::size_t base_layers = rc.layers.size() / splits;
@@ -289,6 +377,7 @@ DeviceSlotPoolPlan plan_device_slot_pool(const ExpertSource & source,
                               rc.layers.begin() + static_cast<std::ptrdiff_t>(offset + count));
             offset += count;
             cls.experts_per_layer = 0;
+            cls.total_experts = 0;
             cls.max_top_k = 0;
             cls.stride = rc.stride;
             cls.effective_weight = raw_weights[c] * (static_cast<double>(count) /
@@ -297,6 +386,7 @@ DeviceSlotPoolPlan plan_device_slot_pool(const ExpertSource & source,
                 const std::size_t le = source.layer_experts(l);
                 const std::size_t lk = source.layer_top_k(l);
                 cls.experts_per_layer = std::max(cls.experts_per_layer, le);
+                cls.total_experts = capacity_add(cls.total_experts, le);
                 cls.max_top_k = std::max(cls.max_top_k, lk);
                 plan.layers[l] = DeviceSlotLayerPlan{
                     l, cls.class_id, le, lk, rc.key.role_bytes
@@ -307,70 +397,170 @@ DeviceSlotPoolPlan plan_device_slot_pool(const ExpertSource & source,
     }
 
     // 3. Allocate slots across all (possibly split) classes under budget and max_chunk_bytes.
+    //    Step 3a: Admit every class whose minimum (max_top_k + guard) fits; if total minimums
+    //             exceed vram_cs_budget_bytes, demote lowest-weight classes until floors fit.
+    //    Step 3b: Multi-pass lower+upper-bounded water-filling over active classes using exact
+    //             cls.total_experts as model_cap so surplus from capped classes redistributes
+    //             cleanly without falsely demoting minority classes.
+    //    Step 3c: Greedy 1-slot top-up in descending weight order for leftover alignment slack.
     const std::size_t n_cls = plan.classes.size();
-    std::vector<bool> active(n_cls, true);
+    std::vector<std::size_t> hard_caps(n_cls, 0);
+    std::vector<std::size_t> min_bytes(n_cls, 0);
+    std::vector<std::size_t> cap_bytes(n_cls, 0);
+    std::vector<bool> active(n_cls, false);
     std::vector<std::size_t> slots(n_cls, 0);
+    std::size_t total_min_bytes = 0;
 
-    for (std::size_t iter = 0; iter <= n_cls; ++iter) {
+    for (std::size_t c = 0; c < n_cls; ++c) {
+        const auto & cls = plan.classes[c];
+        const std::size_t chunk_cap = effective_max_per_chunk(cls.key);
+        const std::size_t model_cap = cls.total_experts;
+        hard_caps[c] = std::min(chunk_cap, model_cap);
+        if (hard_caps[c] < cls.max_top_k) {
+            continue;
+        }
+        (void) role_chunk_sizes_for(cls.key, cls.max_top_k + guard, min_bytes[c]);
+        (void) role_chunk_sizes_for(cls.key, hard_caps[c] + guard, cap_bytes[c]);
+        if (min_bytes[c] <= config.vram_cs_budget_bytes) {
+            active[c] = true;
+            total_min_bytes = capacity_add(total_min_bytes, min_bytes[c]);
+        }
+    }
+
+    while (total_min_bytes > config.vram_cs_budget_bytes) {
+        std::size_t victim = SIZE_MAX;
+        for (std::size_t c = 0; c < n_cls; ++c) {
+            if (!active[c]) continue;
+            if (victim == SIZE_MAX ||
+                plan.classes[c].effective_weight < plan.classes[victim].effective_weight ||
+                (plan.classes[c].effective_weight == plan.classes[victim].effective_weight &&
+                 (min_bytes[c] > min_bytes[victim] ||
+                  (min_bytes[c] == min_bytes[victim] && c > victim)))) {
+                victim = c;
+            }
+        }
+        if (victim == SIZE_MAX) {
+            break;
+        }
+        active[victim] = false;
+        total_min_bytes = total_min_bytes > min_bytes[victim]
+            ? (total_min_bytes - min_bytes[victim])
+            : 0;
+    }
+
+    // Step 3b: Projected water-filling (floor-binding locked before ceiling-binding to preserve
+    // invariant: locked_bytes + sum_{unlocked} min_bytes <= vram_cs_budget_bytes).
+    std::vector<bool> locked(n_cls, false);
+    std::size_t locked_bytes = 0;
+    for (std::size_t c = 0; c < n_cls; ++c) {
+        if (!active[c]) {
+            locked[c] = true;
+            slots[c] = 0;
+        } else {
+            slots[c] = plan.classes[c].max_top_k;
+        }
+    }
+
+    for (std::size_t pass = 0; pass <= n_cls * 2; ++pass) {
         double w_sum = 0.0;
         for (std::size_t c = 0; c < n_cls; ++c) {
-            if (active[c]) {
+            if (!locked[c]) {
                 w_sum += plan.classes[c].effective_weight;
             }
         }
         if (!(w_sum > 0.0)) {
             break;
         }
-        std::size_t used_bytes = 0;
-        bool demoted = false;
+        const std::size_t avail = config.vram_cs_budget_bytes > locked_bytes
+            ? static_cast<std::size_t>(config.vram_cs_budget_bytes - locked_bytes)
+            : 0;
+        bool locked_floor = false;
         for (std::size_t c = 0; c < n_cls; ++c) {
-            slots[c] = 0;
-            if (!active[c]) {
-                continue;
-            }
+            if (locked[c]) continue;
             const auto & cls = plan.classes[c];
-            const std::size_t chunk_cap = max_slots_within_chunk(cls.key, max_chunk, guard);
-            const std::size_t model_cap = capacity_mul(cls.layers.size(), cls.experts_per_layer);
-            const std::size_t hard_cap = std::min(chunk_cap, model_cap);
             const std::size_t share_bytes = static_cast<std::size_t>(
-                static_cast<double>(config.vram_cs_budget_bytes) * (cls.effective_weight / w_sum));
-            const std::size_t n = max_slots_within_budget(cls.key, share_bytes, hard_cap, guard);
-            if (n < cls.max_top_k) {
-                active[c] = false;
-                demoted = true;
-                break;
+                static_cast<double>(avail) * (cls.effective_weight / w_sum));
+            if (share_bytes < min_bytes[c]) {
+                slots[c] = cls.max_top_k;
+                locked[c] = true;
+                locked_bytes = capacity_add(locked_bytes, min_bytes[c]);
+                locked_floor = true;
             }
-            slots[c] = n;
-            std::size_t bytes = 0;
-            (void) role_chunk_sizes_for(cls.key, n + guard, bytes);
-            used_bytes = capacity_add(used_bytes, bytes);
         }
-        if (demoted) {
+        if (locked_floor) {
             continue;
         }
-        // Top up remaining budget greedily by 1 slot at a time in weight order without exceeding chunk_cap.
-        while (used_bytes < config.vram_cs_budget_bytes) {
-            bool added = false;
-            for (std::size_t c = 0; c < n_cls; ++c) {
-                if (!active[c]) continue;
-                const auto & cls = plan.classes[c];
-                const std::size_t hard_cap = std::min(
-                    max_slots_within_chunk(cls.key, max_chunk, guard),
-                    capacity_mul(cls.layers.size(), cls.experts_per_layer));
-                if (slots[c] >= hard_cap) continue;
-                std::size_t cur_b = 0, next_b = 0;
-                (void) role_chunk_sizes_for(cls.key, slots[c] + guard, cur_b);
-                (void) role_chunk_sizes_for(cls.key, slots[c] + 1 + guard, next_b);
-                const std::size_t delta = next_b - cur_b;
-                if (used_bytes + delta <= config.vram_cs_budget_bytes) {
-                    ++slots[c];
-                    used_bytes += delta;
-                    added = true;
-                }
+        bool locked_ceil = false;
+        for (std::size_t c = 0; c < n_cls; ++c) {
+            if (locked[c]) continue;
+            const auto & cls = plan.classes[c];
+            const std::size_t share_bytes = static_cast<std::size_t>(
+                static_cast<double>(avail) * (cls.effective_weight / w_sum));
+            const std::size_t n = max_slots_within_budget(cls.key, share_bytes, hard_caps[c], guard);
+            if (n >= hard_caps[c]) {
+                slots[c] = hard_caps[c];
+                locked[c] = true;
+                locked_bytes = capacity_add(locked_bytes, cap_bytes[c]);
+                locked_ceil = true;
+            } else {
+                slots[c] = std::max(cls.max_top_k, n);
             }
-            if (!added) break;
         }
-        break;
+        if (!locked_ceil) {
+            break;
+        }
+    }
+
+    std::size_t used_bytes = 0;
+    for (std::size_t c = 0; c < n_cls; ++c) {
+        if (!active[c]) continue;
+        std::size_t b = 0;
+        (void) role_chunk_sizes_for(plan.classes[c].key, slots[c] + guard, b);
+        used_bytes = capacity_add(used_bytes, b);
+    }
+    // Guard against IEEE-754 1-ULP sum overshoot on extreme fractional weights.
+    while (used_bytes > config.vram_cs_budget_bytes) {
+        std::size_t victim = SIZE_MAX;
+        for (std::size_t c = 0; c < n_cls; ++c) {
+            if (!active[c] || slots[c] <= plan.classes[c].max_top_k) continue;
+            if (victim == SIZE_MAX ||
+                plan.classes[c].effective_weight < plan.classes[victim].effective_weight) {
+                victim = c;
+            }
+        }
+        if (victim == SIZE_MAX) break;
+        std::size_t cur_b = 0, prev_b = 0;
+        (void) role_chunk_sizes_for(plan.classes[victim].key, slots[victim] + guard, cur_b);
+        --slots[victim];
+        (void) role_chunk_sizes_for(plan.classes[victim].key, slots[victim] + guard, prev_b);
+        used_bytes = used_bytes > (cur_b - prev_b) ? (used_bytes - (cur_b - prev_b)) : 0;
+    }
+
+    // Step 3c: Top up remaining budget greedily by 1 slot at a time in descending weight order.
+    std::vector<std::size_t> topup_order;
+    topup_order.reserve(n_cls);
+    for (std::size_t c = 0; c < n_cls; ++c) {
+        if (active[c]) topup_order.push_back(c);
+    }
+    std::stable_sort(topup_order.begin(), topup_order.end(), [&](std::size_t a, std::size_t b) {
+        return plan.classes[a].effective_weight > plan.classes[b].effective_weight;
+    });
+    while (used_bytes < config.vram_cs_budget_bytes) {
+        bool added = false;
+        for (const std::size_t c : topup_order) {
+            if (slots[c] >= hard_caps[c]) continue;
+            const auto & cls = plan.classes[c];
+            std::size_t cur_b = 0, next_b = 0;
+            (void) role_chunk_sizes_for(cls.key, slots[c] + guard, cur_b);
+            (void) role_chunk_sizes_for(cls.key, slots[c] + 1 + guard, next_b);
+            const std::size_t delta = next_b - cur_b;
+            if (used_bytes + delta <= config.vram_cs_budget_bytes) {
+                ++slots[c];
+                used_bytes += delta;
+                added = true;
+            }
+        }
+        if (!added) break;
     }
 
     for (std::size_t c = 0; c < n_cls; ++c) {
@@ -408,6 +598,138 @@ DeviceSlotPoolPlan plan_device_slot_pool(const ExpertSource & source,
                     "VRAM CS budget cannot fund even one active BankClass (>= top_k slots)");
     }
     return plan;
+}
+
+HeteroResidentPlanResult select_hetero_resident_layers(const HeteroResidentPlanInput & input) {
+    HeteroResidentPlanResult out{};
+    std::uint64_t rem_paged_bytes = 0;
+    std::uint64_t rem_max_alloc_paged = 0;
+    std::size_t rem_paged_count = input.layers.size();
+
+    std::vector<std::size_t> cands;
+    cands.reserve(input.layers.size());
+    std::vector<std::size_t> class_total(input.num_classes, 0);
+    for (std::size_t i = 0; i < input.layers.size(); ++i) {
+        const auto & l = input.layers[i];
+        rem_paged_bytes = capacity_add(rem_paged_bytes, l.resident_bytes);
+        rem_max_alloc_paged = capacity_add(rem_max_alloc_paged, l.max_paged_alloc_bytes);
+        if (l.can_be_resident) {
+            cands.push_back(i);
+            if (l.class_id < input.num_classes) {
+                ++class_total[l.class_id];
+            }
+        }
+    }
+
+    const bool is_discrete = (input.topology == DeviceTopologyClass::discrete_gpu);
+    const bool is_strong_uma = (input.topology == DeviceTopologyClass::strong_uma_gpu);
+
+    std::vector<std::size_t> class_picked(input.num_classes, 0);
+    std::vector<bool> tried(cands.size(), false);
+    std::uint64_t res_used = 0;
+
+    for (std::size_t step = 0; step < cands.size(); ++step) {
+        std::size_t best_ci = SIZE_MAX;
+        for (std::size_t ci = 0; ci < cands.size(); ++ci) {
+            if (tried[ci]) continue;
+            if (best_ci == SIZE_MAX) {
+                best_ci = ci;
+                continue;
+            }
+            const auto & a = input.layers[cands[ci]];
+            const auto & b = input.layers[cands[best_ci]];
+            if (a.virt_ref_count != b.virt_ref_count) {
+                if (a.virt_ref_count > b.virt_ref_count) {
+                    best_ci = ci;
+                }
+                continue;
+            }
+            if (input.num_classes > 1 &&
+                a.class_id < input.num_classes &&
+                b.class_id < input.num_classes &&
+                a.class_id != b.class_id) {
+                const std::uint64_t lhs =
+                    static_cast<std::uint64_t>(class_picked[a.class_id]) *
+                    static_cast<std::uint64_t>(class_total[b.class_id]);
+                const std::uint64_t rhs =
+                    static_cast<std::uint64_t>(class_picked[b.class_id]) *
+                    static_cast<std::uint64_t>(class_total[a.class_id]);
+                if (lhs != rhs) {
+                    if (lhs < rhs) {
+                        best_ci = ci;
+                    }
+                    continue;
+                }
+            }
+            if (a.layer_id < b.layer_id) {
+                best_ci = ci;
+            }
+        }
+        if (best_ci == SIZE_MAX) {
+            break;
+        }
+        tried[best_ci] = true;
+
+        const auto & cand = input.layers[cands[best_ci]];
+        const std::uint64_t lb = cand.resident_bytes;
+        if (res_used + lb > input.dev_hard_budget) {
+            continue;
+        }
+        const std::uint64_t after_res = res_used + lb;
+        const std::uint64_t after_rem_budget = input.dev_hard_budget - after_res;
+        const std::uint64_t after_paged_bytes =
+            rem_paged_bytes > lb ? (rem_paged_bytes - lb) : 0ULL;
+        const std::size_t after_paged_cnt = rem_paged_count > 0 ? (rem_paged_count - 1) : 0;
+        const std::uint64_t after_max_alloc_paged =
+            rem_max_alloc_paged > cand.max_paged_alloc_bytes
+                ? (rem_max_alloc_paged - cand.max_paged_alloc_bytes)
+                : 0ULL;
+
+        if (after_paged_cnt == 0) {
+            out.resident_layers.push_back(cand.layer_id);
+            res_used = after_res;
+            rem_paged_bytes = 0;
+            rem_paged_count = 0;
+            rem_max_alloc_paged = 0;
+            if (cand.class_id < input.num_classes) {
+                ++class_picked[cand.class_id];
+            }
+            break;
+        }
+
+        // Use 60% paged floor on:
+        //   1) non-Adreno discrete GPUs with sufficient Host HS RAM, and
+        //   2) non-Adreno strong UMA GPUs (e.g. Apple Silicon Metal / Strix Halo).
+        const bool use_high_paged_floor =
+            !input.is_adreno_vulkan &&
+            ((is_discrete &&
+              input.host_usable_for_hs > 0ULL &&
+              rem_paged_bytes <= input.host_usable_for_hs) ||
+             is_strong_uma);
+        const std::uint64_t raw_floor = use_high_paged_floor
+            ? ((after_paged_bytes * 3ULL + 4ULL) / 5ULL)
+            : ((after_paged_bytes + 3ULL) / 4ULL);
+        std::uint64_t required_paged_budget = std::max(input.min_paged_floor, raw_floor);
+        if (after_max_alloc_paged > 0ULL && required_paged_budget > after_max_alloc_paged) {
+            required_paged_budget = after_max_alloc_paged;
+        }
+        if (after_rem_budget >= required_paged_budget) {
+            out.resident_layers.push_back(cand.layer_id);
+            res_used = after_res;
+            rem_paged_bytes = after_paged_bytes;
+            rem_paged_count = after_paged_cnt;
+            rem_max_alloc_paged = after_max_alloc_paged;
+            if (cand.class_id < input.num_classes) {
+                ++class_picked[cand.class_id];
+            }
+        }
+    }
+
+    std::sort(out.resident_layers.begin(), out.resident_layers.end());
+    out.resident_bytes = res_used;
+    out.rem_paged_bytes = rem_paged_bytes;
+    out.rem_paged_count = rem_paged_count;
+    return out;
 }
 
 // --- DecodeLease ---

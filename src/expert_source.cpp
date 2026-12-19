@@ -2318,7 +2318,16 @@ void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
         }
 
         int direct_fd = -1;
-        if (allow_direct_probe && hdr.align_bytes >= page_size_ && (hdr.align_bytes % page_size_) == 0) {
+#if defined(__APPLE__) && defined(F_NOCACHE)
+        // macOS F_NOCACHE bypasses the unified buffer cache cleanly at APFS 4 KiB block alignment
+        // even when vm_page_size is 16 KiB on Apple Silicon.
+        const bool aos_direct_align_ok =
+            (hdr.align_bytes >= kAosDefaultAlign && (hdr.align_bytes % kAosDefaultAlign) == 0);
+#else
+        const bool aos_direct_align_ok =
+            (hdr.align_bytes >= page_size_ && (hdr.align_bytes % page_size_) == 0);
+#endif
+        if (allow_direct_probe && aos_direct_align_ok) {
             direct_fd = open_direct_clone(raw_fd, DirectOpenMode::auto_probe);
         }
 
@@ -2392,9 +2401,12 @@ std::array<std::uint8_t, 32> ExpertSource::aos_model_fingerprint() const {
     return compute_aos_model_fingerprint(*this);
 }
 
-void ExpertSource::record_aos_read(std::uint64_t reqs, std::uint64_t bytes) const noexcept {
+void ExpertSource::record_aos_read(std::uint64_t reqs, std::uint64_t bytes, bool direct) const noexcept {
     if (reqs) {
         aos_reads_.fetch_add(reqs, std::memory_order_relaxed);
+        if (direct) {
+            aos_direct_reads_.fetch_add(reqs, std::memory_order_relaxed);
+        }
     }
     if (bytes) {
         aos_bytes_.fetch_add(bytes, std::memory_order_relaxed);
@@ -2453,8 +2465,13 @@ std::size_t ExpertSource::read_aos_expert(std::size_t layer, std::size_t expert,
 
     const bool direct_read = use_direct && aos_direct_fd_ >= 0;
     const int fd = direct_read ? aos_direct_fd_ : aos_fd_;
+#if defined(__APPLE__) && defined(F_NOCACHE)
+    const std::size_t align = std::max<std::size_t>(
+        kAosDefaultAlign, static_cast<std::size_t>(aos_align_bytes_));
+#else
     const std::size_t align = std::max<std::size_t>(
         static_cast<std::size_t>(page_size_), static_cast<std::size_t>(aos_align_bytes_));
+#endif
     const std::size_t aligned_len = static_cast<std::size_t>(ent->total_aligned_bytes);
 
     // Check whether destination pointers form one contiguous [role0 | role1 | role2] region.
@@ -2521,8 +2538,8 @@ std::size_t ExpertSource::read_aos_expert(std::size_t layer, std::size_t expert,
                     res.bytes, res.error, ent->file_offset);
     }
 
-    bytes_read_out = read_len;
-    record_aos_read(1, read_len);
+    bytes_read_out = res.bytes;
+    record_aos_read(1, res.bytes, direct_read);
 
     if (verify_block_identity) {
         verify_aos_identity();

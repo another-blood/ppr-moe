@@ -1,0 +1,786 @@
+diff --git a/ggml/include/ggml-metal.h b/ggml/include/ggml-metal.h
+index 433838f..87050fe 100644
+--- a/ggml/include/ggml-metal.h
++++ b/ggml/include/ggml-metal.h
+@@ -56,6 +56,8 @@ GGML_BACKEND_API void ggml_backend_metal_capture_next_compute(ggml_backend_t bac
+ 
+ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_metal_reg(void);
+ 
++#define GGML_PPR_EXT_METAL_TOP_K_ROWS_ABI 1
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index f5a13f4..8f9dea2 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -563,6 +563,36 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_mask(
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_rows(
++        ggml_metal_library_t lib,
++        const ggml_tensor * op,
++        bool grouped,
++        bool has_score,
++        bool has_blocks,
++        bool has_extra) {
++    GGML_ASSERT(op->op == GGML_OP_CUSTOM);
++
++    char base[256];
++    char name[256];
++
++    snprintf(base, 256, "kernel_top_k_rows_%s_%s",
++            grouped ? "grouped" : "ungrouped", ggml_type_name(op->type));
++    snprintf(name, 256, "%s_sc=%d_bl=%d_ex=%d",
++            base, has_score ? 1 : 0, has_blocks ? 1 : 0, has_extra ? 1 : 0);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        ggml_metal_cv_t cv = ggml_metal_cv_init();
++        ggml_metal_cv_set_bool(cv, has_score,  FC_TOP_K_ROWS + 0);
++        ggml_metal_cv_set_bool(cv, has_blocks, FC_TOP_K_ROWS + 1);
++        ggml_metal_cv_set_bool(cv, has_extra,  FC_TOP_K_ROWS + 2);
++        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
++        ggml_metal_cv_free(cv);
++    }
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc(ggml_metal_library_t lib, const ggml_tensor * op) {
+     char name[256];
+     const char * base = nullptr;
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 32ac36e..30144be 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -128,6 +128,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_tri
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_soft_max          (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexer (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_mask        (ggml_metal_library_t lib, const struct ggml_tensor * op, bool fill, bool has_score, bool has_blocks, bool has_extra, bool vec);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_rows        (ggml_metal_library_t lib, const struct ggml_tensor * op, bool grouped, bool has_score, bool has_blocks, bool has_extra);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc           (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv          (ggml_metal_library_t lib, const struct ggml_tensor * op, int32_t nc, bool use_silu);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_batched  (ggml_metal_library_t lib, const struct ggml_tensor * op, int ssm_conv_bs, int32_t nc, bool use_silu);
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index 4d4426a..e0ef6a7 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -1873,6 +1873,14 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+                     return false;
+                 }
+ 
++                // Guard kernel threadgroup/slice index width (16-bit iq1/iq2, slice pad/output bounds)
++                if (op->src[0]->ne[1] <= 0 || op->src[0]->ne[1] >= 65536 ||
++                    op->src[0]->ne[2] <= 0 || op->src[0]->ne[2] >= 65536 ||
++                    op->src[0]->ne[3] <= 0 || op->src[0]->ne[3] >= 65536 ||
++                    op->ne[1] * op->ne[2] * op->ne[3] > INT32_MAX) {
++                    return false;
++                }
++
+                 // the non-vec kernels attend over a contiguous copy of the referenced rows:
+                 // - F16/BF16/F8_E4M3 K/V is gathered directly in the K/V cache type
+                 // - quantized K/V is first dequantized with kernel_flash_attn_ext_kv_*_f16
+@@ -2114,6 +2122,98 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+         case GGML_OP_OPT_STEP_ADAMW:
+         case GGML_OP_OPT_STEP_SGD:
+             return has_simdgroup_reduction;
++        case GGML_OP_CUSTOM:
++            {
++                const char * id = ggml_internal_op_id(op);
++                if (id != NULL && strcmp(id, "ggml_internal_top_k_rows") == 0) {
++                    const struct ggml_tensor * top_k  = op->src[0];
++                    const struct ggml_tensor * score  = op->src[1];
++                    const struct ggml_tensor * blocks = op->src[2];
++                    const struct ggml_tensor * extra  = op->src[3];
++                    const int32_t n_kv    = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 0);
++                    const int32_t n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
++                    if (!has_simdgroup_reduction ||
++                        top_k == NULL || top_k->type != GGML_TYPE_I32 ||
++                        !(op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) ||
++                        op->nb[0] != ggml_type_size(op->type) ||
++                        (score  != NULL && score->type  != GGML_TYPE_F32) ||
++                        (blocks != NULL && blocks->type != GGML_TYPE_I32) ||
++                        (extra  != NULL && extra->type  != GGML_TYPE_I32) ||
++                        n_kv <= 0 || n_group < 1 || n_group > 32) {
++                        return false;
++                    }
++                    // Match qsa_top_k_rows / ggml-cpu outer-dim and index-bound contracts.
++                    if (top_k->ne[1] <= 0 || top_k->ne[1] > INT32_MAX ||
++                        top_k->ne[2] <= 0 || top_k->ne[2] > INT32_MAX ||
++                        top_k->ne[3] <= 0 || top_k->ne[3] > INT32_MAX) {
++                        return false;
++                    }
++                    if (score != NULL &&
++                        (score->ne[1] != top_k->ne[1] || score->ne[2] != top_k->ne[2] || score->ne[3] != top_k->ne[3])) {
++                        return false;
++                    }
++                    if (blocks != NULL && (blocks->ne[2] != 1 || blocks->ne[3] != 1)) {
++                        return false;
++                    }
++                    if (extra != NULL &&
++                        (extra->ne[1] != top_k->ne[1] || extra->ne[2] != top_k->ne[2] || extra->ne[3] != top_k->ne[3])) {
++                        return false;
++                    }
++                    const int64_t n_top   = top_k->ne[0];
++                    const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
++                    const int64_t n_pick  = blocks ? blocks->ne[1] : (score ? score->ne[0] : (int64_t) n_kv);
++                    const int64_t n_extra = extra  ? extra->ne[0]  : 0;
++                    const int64_t n_grp1  = (top_k->ne[1] + n_group - 1) / n_group;
++                    const int64_t exp_ne1 = (op->type == GGML_TYPE_I32) ? n_grp1 : n_grp1 * n_group;
++                    if (op->ne[0] < 0 || op->ne[0] > (int64_t) INT32_MAX - 256 ||
++                        n_grp1 <= 0 || n_grp1 * (int64_t) n_group > INT32_MAX ||
++                        op->ne[1] != exp_ne1 || op->ne[2] != top_k->ne[2] || op->ne[3] != top_k->ne[3] ||
++                        n_top < 0 || n_top > INT32_MAX ||
++                        n_blk <= 0 || n_blk > INT32_MAX ||
++                        n_pick <= 0 || n_pick > INT32_MAX ||
++                        n_extra < 0 || n_extra > INT32_MAX) {
++                        return false;
++                    }
++                    if (score != NULL && score->ne[0] < n_pick) {
++                        return false;
++                    }
++                    if (n_group > 1) {
++                        if (top_k->ne[2] > INT32_MAX / n_grp1) {
++                            return false;
++                        }
++                        const int64_t g12 = n_grp1 * top_k->ne[2];
++                        if (top_k->ne[3] > INT32_MAX / g12) {
++                            return false;
++                        }
++                        const int64_t max_listed = ((int64_t) n_group * n_top < n_pick) ? ((int64_t) n_group * n_top) : n_pick;
++                        if (max_listed > ((int64_t) INT32_MAX - 256) / n_blk) {
++                            return false;
++                        }
++                        const int64_t extra_cells = (int64_t) n_group * n_extra;
++                        if (extra_cells > (int64_t) INT32_MAX - 256 ||
++                            max_listed * n_blk + extra_cells > op->ne[0]) {
++                            return false;
++                        }
++                        const size_t smem_req = 128u + GGML_PAD((size_t) n_pick * sizeof(uint32_t), 16u);
++                        return n_pick <= 8160 &&
++                            smem_req <= dev->props.max_theadgroup_memory_size;
++                    }
++                    if (top_k->ne[2] > INT32_MAX / top_k->ne[1]) {
++                        return false;
++                    }
++                    const int64_t r12 = top_k->ne[1] * top_k->ne[2];
++                    if (top_k->ne[3] > INT32_MAX / r12) {
++                        return false;
++                    }
++                    if (n_top > 4096 || n_top > ((int64_t) INT32_MAX - 256) / n_blk ||
++                        n_top * n_blk + n_extra > op->ne[0]) {
++                        return false;
++                    }
++                    const size_t smem_req = GGML_PAD((size_t) (n_top > 0 ? n_top : 1) * sizeof(int32_t), 16u);
++                    return smem_req <= dev->props.max_theadgroup_memory_size;
++                }
++                return false;
++            }
+         default:
+             return false;
+     }
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 79c0c49..9739725 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -136,6 +136,7 @@
+ #define FC_MUL_MV_MMA                  2300
+ #define FC_TOP_K_MASK                  2400
+ #define FC_GROUP_NORM                  2500
++#define FC_TOP_K_ROWS                  2600
+ 
+ // op-specific constants
+ #define OP_FLASH_ATTN_EXT_NQPSG 8
+@@ -1387,6 +1388,36 @@ typedef struct {
+     uint64_t nbe3;
+ } ggml_metal_kargs_top_k_mask;
+ 
++typedef struct {
++    int32_t  n_res;
++    int32_t  n_kv;
++    int32_t  n_group;
++    int32_t  n_top;
++    int32_t  n_pick;
++    int32_t  n_blk;
++    int32_t  n_extra;
++    int32_t  ne1;
++    int32_t  ne2;
++    int32_t  n_grp1;
++    uint64_t nb1;
++    uint64_t nb2;
++    uint64_t nb3;
++    uint64_t nbk0;
++    uint64_t nbk1;
++    uint64_t nbk2;
++    uint64_t nbk3;
++    uint64_t nbs0;
++    uint64_t nbs1;
++    uint64_t nbs2;
++    uint64_t nbs3;
++    uint64_t nbb0;
++    uint64_t nbb1;
++    uint64_t nbe0;
++    uint64_t nbe1;
++    uint64_t nbe2;
++    uint64_t nbe3;
++} ggml_metal_kargs_top_k_rows;
++
+ typedef struct {
+     int32_t  n_tokens;
+     int32_t  n_iter;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 23405cf..7fdd0fd 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -11,6 +11,7 @@
+ #include "ggml-metal-tuning.h"
+ 
+ #include <cassert>
++#include <cstring>
+ #include <algorithm>
+ #include <limits>
+ #include <cmath>
+@@ -525,6 +526,17 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
+             {
+                 n_fuse = ggml_metal_op_count_equal(ctx, idx);
+             } break;
++        case GGML_OP_CUSTOM:
++            {
++                const char * id = ggml_internal_op_id(node);
++                if (id != nullptr && strcmp(id, "ggml_internal_top_k_rows") == 0) {
++                    n_fuse = ggml_metal_op_top_k_rows(ctx, idx);
++                } else {
++                    GGML_LOG_ERROR("%s: error: node %3d, unsupported custom op '%s'\n",
++                                   __func__, idx, id ? id : "<callback>");
++                    GGML_ABORT("fatal error");
++                }
++            } break;
+         default:
+             {
+                 GGML_LOG_ERROR("%s: error: node %3d, op = %8s not implemented\n", __func__, idx, ggml_op_name(node->op));
+@@ -1574,6 +1586,108 @@ int ggml_metal_op_top_k_mask(ggml_metal_op_t ctx, int idx) {
+     return 1;
+ }
+ 
++int ggml_metal_op_top_k_rows(ggml_metal_op_t ctx, int idx) {
++    ggml_tensor * op = ctx->node(idx);
++
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    const ggml_tensor * top_k  = op->src[0];
++    const ggml_tensor * score  = op->src[1];
++    const ggml_tensor * blocks = op->src[2];
++    const ggml_tensor * extra  = op->src[3];
++
++    GGML_ASSERT(op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
++    GGML_ASSERT(top_k != nullptr && top_k->type == GGML_TYPE_I32);
++    GGML_ASSERT(!score  || score->type  == GGML_TYPE_F32);
++    GGML_ASSERT(!blocks || blocks->type == GGML_TYPE_I32);
++    GGML_ASSERT(!extra  || extra->type  == GGML_TYPE_I32);
++
++    const int32_t n_kv    = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 0);
++    const int32_t n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
++    const int32_t n_res   = (int32_t) op->ne[0];
++    const int32_t n_top   = (int32_t) top_k->ne[0];
++    const int32_t ne1     = (int32_t) top_k->ne[1];
++    const int32_t ne2     = (int32_t) top_k->ne[2];
++    const int32_t ne3     = (int32_t) top_k->ne[3];
++    const int32_t n_grp1  = (int32_t) (((int64_t) ne1 + n_group - 1) / n_group);
++    const int32_t n_blk   = blocks ? (int32_t) blocks->ne[0] : 1;
++    const int32_t n_pick  = blocks ? (int32_t) blocks->ne[1] : (score ? (int32_t) score->ne[0] : n_kv);
++    const int32_t n_extra = extra  ? (int32_t) extra->ne[0]  : 0;
++
++    const bool has_score  = score  != nullptr;
++    const bool has_blocks = blocks != nullptr;
++    const bool has_extra  = extra  != nullptr;
++    const bool grouped    = n_group > 1;
++
++    ggml_metal_kargs_top_k_rows args = {
++        /*.n_res   =*/ n_res,
++        /*.n_kv    =*/ n_kv,
++        /*.n_group =*/ n_group,
++        /*.n_top   =*/ n_top,
++        /*.n_pick  =*/ n_pick,
++        /*.n_blk   =*/ n_blk,
++        /*.n_extra =*/ n_extra,
++        /*.ne1     =*/ ne1,
++        /*.ne2     =*/ ne2,
++        /*.n_grp1  =*/ n_grp1,
++        /*.nb1     =*/ op->nb[1],
++        /*.nb2     =*/ op->nb[2],
++        /*.nb3     =*/ op->nb[3],
++        /*.nbk0    =*/ top_k->nb[0],
++        /*.nbk1    =*/ top_k->nb[1],
++        /*.nbk2    =*/ top_k->nb[2],
++        /*.nbk3    =*/ top_k->nb[3],
++        /*.nbs0    =*/ score  ? score->nb[0]  : 0,
++        /*.nbs1    =*/ score  ? score->nb[1]  : 0,
++        /*.nbs2    =*/ score  ? score->nb[2]  : 0,
++        /*.nbs3    =*/ score  ? score->nb[3]  : 0,
++        /*.nbb0    =*/ blocks ? blocks->nb[0] : 0,
++        /*.nbb1    =*/ blocks ? blocks->nb[1] : 0,
++        /*.nbe0    =*/ extra  ? extra->nb[0]  : 0,
++        /*.nbe1    =*/ extra  ? extra->nb[1]  : 0,
++        /*.nbe2    =*/ extra  ? extra->nb[2]  : 0,
++        /*.nbe3    =*/ extra  ? extra->nb[3]  : 0,
++    };
++
++    const ggml_metal_buffer_id bid_top_k = ggml_metal_get_buffer_id(top_k);
++    const ggml_metal_buffer_id bid_dst   = ggml_metal_get_buffer_id(op);
++
++    auto pipeline = ggml_metal_library_get_pipeline_top_k_rows(lib, op, grouped, has_score, has_blocks, has_extra);
++    const int32_t nth_limit = std::min<int32_t>(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
++    int nth = 1;
++    while (nth * 2 <= nth_limit) {
++        nth *= 2;
++    }
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer(enc, bid_top_k, 1);
++    ggml_metal_encoder_set_buffer(enc, has_score  ? ggml_metal_get_buffer_id(score)  : bid_top_k, 2);
++    ggml_metal_encoder_set_buffer(enc, has_blocks ? ggml_metal_get_buffer_id(blocks) : bid_top_k, 3);
++    ggml_metal_encoder_set_buffer(enc, has_extra  ? ggml_metal_get_buffer_id(extra)  : bid_top_k, 4);
++    ggml_metal_encoder_set_buffer(enc, bid_dst, 5);
++
++    if (grouped) {
++        const size_t smem = 128u + GGML_PAD((size_t) std::max<int32_t>(n_pick, 1) * sizeof(uint32_t), 16u);
++        ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
++        const int64_t n_groups = (int64_t) n_grp1 * (int64_t) ne2 * (int64_t) ne3;
++        if (n_groups > 0 && n_res > 0) {
++            ggml_metal_encoder_dispatch_threadgroups(enc, n_groups, 1, 1, nth, 1, 1);
++        }
++    } else {
++        const size_t smem = GGML_PAD((size_t) std::max<int32_t>(n_top, 1) * sizeof(int32_t), 16);
++        ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
++        const int64_t n_rows   = (int64_t) ne1 * (int64_t) ne2 * (int64_t) ne3;
++        const int64_t n_chunks = ((int64_t) n_res + nth - 1) / nth;
++        if (n_rows > 0 && n_chunks > 0) {
++            ggml_metal_encoder_dispatch_threadgroups(enc, n_rows, n_chunks, 1, nth, 1, 1);
++        }
++    }
++
++    return 1;
++}
++
+ int ggml_metal_op_dsv4_hc(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
+@@ -3633,12 +3747,17 @@ size_t ggml_metal_op_flash_attn_ext_extra_tmp(const ggml_tensor * op) {
+     // note: always reserve the temp buffer to avoid graph reallocations
+     if (true) {
+         const int64_t nwg = 32;
+-        const int64_t ne01_max = std::min(ne01, 32);
++        // For kv_rows (src[5] != nullptr), queries are folded across (ne01, ne03) and fa_vec
++        // switches to nwg=1 whenever ne01*ne03 > 32, so the tmp buffer never needs > 32 total
++        // query slices (matching the dense/sparse single-stream cap and preventing ne03-fold bloat).
++        const int64_t nq_tmp = (op->src[5] != nullptr)
++            ? std::min<int64_t>((int64_t) ne01 * (int64_t) ne03, 32)
++            : (int64_t) std::min(ne01, 32) * (int64_t) ne03;
+ 
+         // temp buffer for writing the results from each workgroup
+         // - ne20: the size of the Value head
+         // -  + 2: the S and M values for each intermediate result
+-        res += ggml_type_size(GGML_TYPE_F32)*(ne01_max*ne02*ne03*nwg*(ne20 + 2));
++        res += ggml_type_size(GGML_TYPE_F32)*((size_t) nq_tmp*ne02*nwg*(ne20 + 2));
+     }
+ 
+     return res;
+@@ -3656,6 +3775,11 @@ size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const ggml_tensor * op) {
+         return 0;
+     }
+ 
++    // the kv_rows + vec path also dequantizes KV inline (ne01 < 20 -> dequant_kv is always false)
++    if (op->src[5] != nullptr && ggml_metal_op_flash_attn_ext_use_vec(op)) {
++        return 0;
++    }
++
+     // note: always reserve the temp buffer for quantized KV on the dense path to avoid graph reallocations
+ 
+     GGML_TENSOR_LOCALS( int32_t, ne2, op->src[2], ne);
+@@ -4405,6 +4529,14 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+                     nsg *= 2;
+                 }
+             }
++        } else if (has_rows && (int64_t) ne01 * (int64_t) ne03 > 32) {
++            // large grouped kv_rows batch already exposes abundant (ne01/Q)*ne02*ne03 parallelism;
++            // match the sparse >32 threshold with nwg=1 to skip tmp writeback and vec_reduce.
++            nwg = 1;
++            nsg = 1;
++            while (2*nwg*nsg*ncpsg < ne11_attn && nsg < 4) {
++                nsg *= 2;
++            }
+         } else {
+             nwg = 32;
+             nsg = 1;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
+index 2330bff..ff34892 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -114,6 +114,7 @@ int ggml_metal_op_tri               (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_opt_step_adamw    (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_opt_step_sgd      (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_count_equal       (ggml_metal_op_t ctx, int idx);
++int ggml_metal_op_top_k_rows        (ggml_metal_op_t ctx, int idx);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/ggml/src/ggml-metal/kernels/fa_vec_common.metal b/ggml/src/ggml-metal/kernels/fa_vec_common.metal
+index a47d0f9..0f3eb94 100644
+--- a/ggml/src/ggml-metal/kernels/fa_vec_common.metal
++++ b/ggml/src/ggml-metal/kernels/fa_vec_common.metal
+@@ -81,7 +81,7 @@ kernel void kernel_flash_attn_ext_vec(
+ 
+     const short iwg = tgpig[2]%NWG;
+ 
+-    const ushort iq3 = tgpig[2]/NWG;
++    const uint   iq3 = tgpig[2]/NWG;
+     const ushort iq2 = tgpig[1];
+     const ushort iq1 = tgpig[0];
+ 
+@@ -129,13 +129,13 @@ kernel void kernel_flash_attn_ext_vec(
+     so4 += tiisg;
+ 
+     {
+-        q += iq1*Q*args.nb01 + iq2*args.nb02 + iq3*args.nb03;
++        q += (int64_t)iq1*Q*args.nb01 + (int64_t)iq2*args.nb02 + (int64_t)iq3*args.nb03;
+ 
+         const short ikv2 = iq2/(args.ne02/args.ne_12_2);
+-        const short ikv3 = iq3/(args.ne03/args.ne_12_3);
++        const int   ikv3 = (int)(iq3/(args.ne03/args.ne_12_3));
+ 
+-        k += ikv2*args.nb12 + ikv3*args.nb13;
+-        v += ikv2*args.nb22 + ikv3*args.nb23;
++        k += (int64_t)ikv2*args.nb12 + (int64_t)ikv3*args.nb13;
++        v += (int64_t)ikv2*args.nb22 + (int64_t)ikv3*args.nb23;
+     }
+ 
+     // load Q query rows to shared memory
+@@ -206,9 +206,10 @@ kernel void kernel_flash_attn_ext_vec(
+ 
+         // K/V row list of the current slice (ggml_flash_attn_ext_rows)
+         // with kv_rows, the loop below runs over the mask columns (args.ne11) and the K/V cache rows
+-        // are read indirectly through the list. negative entries are padding, their mask is -INF
++        // are read indirectly through the list. negative entries are padding, their mask is -INF.
++        // Note: kv_rows has one list per query slice (ne[1] == ne03), even when mask broadcasts ne33 < ne03.
+         device const int * rows_list = FC_flash_attn_ext_vec_has_rows ?
+-            (device const int *) idx + (int64_t)(iq3%args.ne33)*args.ne11 : nullptr;
++            (device const int *) idx + (int64_t)iq3*args.ne11 : nullptr;
+ 
+         float slope = 1.0f;
+ 
+@@ -246,10 +247,10 @@ kernel void kernel_flash_attn_ext_vec(
+                 mask = v + args.nb21*C*args.ne_12_2*args.ne_12_3;
+ 
+                 const short ikv2 = iq2/(args.ne02/args.ne_12_2);
+-                const short ikv3 = iq3/(args.ne03/args.ne_12_3);
++                const int   ikv3 = (int)(iq3/(args.ne03/args.ne_12_3));
+ 
+-                k += (ikv2 + ikv3*args.ne_12_2)*args.nb11*C;
+-                v += (ikv2 + ikv3*args.ne_12_2)*args.nb21*C;
++                k += ((int64_t)ikv2 + (int64_t)ikv3*args.ne_12_2)*args.nb11*C;
++                v += ((int64_t)ikv2 + (int64_t)ikv3*args.ne_12_2)*args.nb21*C;
+ 
+                 if (!FC_flash_attn_ext_vec_has_mask) {
+                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
+@@ -260,9 +261,9 @@ kernel void kernel_flash_attn_ext_vec(
+                 } else {
+                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
+                         pm[qq] = (device const half *) (mask) +
+-                            (iq1*Q + qq)*C +
+-                            (iq2%args.ne32)*(C*args.ne31) +
+-                            (iq3%args.ne33)*(C*args.ne31*args.ne32);
++                            (int64_t)(iq1*Q + qq)*C +
++                            (int64_t)(iq2%args.ne32)*(C*(int64_t)args.ne31) +
++                            (int64_t)(iq3%args.ne33)*(C*(int64_t)args.ne31*args.ne32);
+                     }
+                 }
+ 
+@@ -670,7 +671,7 @@ kernel void kernel_flash_attn_ext_vec(
+ 
+     // final rescale with 1/S and store to global memory
+     if (sgitg == 0) {
+-        const int64_t nrows = args.ne3*args.ne2*args.ne1;
++        const int64_t nrows = (int64_t)args.ne3*args.ne2*args.ne1;
+ 
+         device float4 * dst4 = (device float4 *) dst;
+         device float  * dst1 = (device float  *) dst + nrows*DV*NWG; // the S and M are stored after the results
+@@ -681,7 +682,7 @@ kernel void kernel_flash_attn_ext_vec(
+                 continue;
+             }
+ 
+-            const int64_t rid = iq3*args.ne2*args.ne1 + iq2 + iq1_q*args.ne1;
++            const int64_t rid = (int64_t)iq3*args.ne2*args.ne1 + iq2 + (int64_t)iq1_q*args.ne1;
+ 
+             const float Sval = NWG == 1 ? (ss[2*qq + 0] == 0.0f ? 0.0f : 1.0f/ss[2*qq + 0]) : 1.0f;
+ 
+diff --git a/ggml/src/ggml-metal/kernels/misc.metal b/ggml/src/ggml-metal/kernels/misc.metal
+index 8687a22..04e7d60 100644
+--- a/ggml/src/ggml-metal/kernels/misc.metal
++++ b/ggml/src/ggml-metal/kernels/misc.metal
+@@ -1008,3 +1008,261 @@ typedef decltype(kernel_top_k_mask<float>) kernel_top_k_mask_f_t;
+ 
+ template [[host_name("kernel_top_k_mask_f16")]] kernel kernel_top_k_mask_h_t kernel_top_k_mask<half>;
+ template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_f_t kernel_top_k_mask<float>;
++
++constant bool FC_top_k_rows_has_score  [[function_constant(FC_TOP_K_ROWS + 0)]];
++constant bool FC_top_k_rows_has_blocks [[function_constant(FC_TOP_K_ROWS + 1)]];
++constant bool FC_top_k_rows_has_extra  [[function_constant(FC_TOP_K_ROWS + 2)]];
++
++// IEEE-754 bit-exact (s > -INFINITY) liveness check, immune to Metal fast-math (-ffinite-math-only):
++// live iff not -inf (0xFF800000) and not NaN ((bits & 0x7FFFFFFF) > 0x7F800000).
++static inline bool top_k_rows_score_live(uint32_t bits) {
++    return bits != 0xFF800000u && (bits & 0x7FFFFFFFu) <= 0x7F800000u;
++}
++
++template <typename T, bool IS_LIST>
++struct top_k_rows_writer {
++    static inline void store(device char * dst_row, int idx, int32_t c, bool keep) {
++        ((device T *) dst_row)[idx] = keep ? T(0.0f) : T(-INFINITY);
++    }
++
++    static inline void emit_grouped(
++            device char * dst,
++            constant ggml_metal_kargs_top_k_rows & args,
++            int g, int i2, int i3,
++            int e, int32_t c, uint rows) {
++        if (e < 0 || e >= args.n_res) {
++            return;
++        }
++        c = (c >= 0 && c < args.n_kv) ? c : -1;
++        const uint64_t u2 = (uint64_t) i2;
++        const uint64_t u3 = (uint64_t) i3;
++        for (int j = 0; j < args.n_group; ++j) {
++            device char * dst_row = dst + (uint64_t)(g * args.n_group + j) * args.nb1 + u2*args.nb2 + u3*args.nb3;
++            const bool keep = (c >= 0) && (((rows >> (uint) j) & 1u) != 0u);
++            ((device T *) dst_row)[e] = keep ? T(0.0f) : T(-INFINITY);
++        }
++    }
++};
++
++template <typename T>
++struct top_k_rows_writer<T, true> {
++    static inline void store(device char * dst_row, int idx, int32_t c, bool /*keep*/) {
++        ((device int32_t *) dst_row)[idx] = c;
++    }
++
++    static inline void emit_grouped(
++            device char * dst,
++            constant ggml_metal_kargs_top_k_rows & args,
++            int g, int i2, int i3,
++            int e, int32_t c, uint /*rows*/) {
++        if (e < 0 || e >= args.n_res) {
++            return;
++        }
++        c = (c >= 0 && c < args.n_kv) ? c : -1;
++        const uint64_t u2 = (uint64_t) i2;
++        const uint64_t u3 = (uint64_t) i3;
++        device char * dst_row = dst + (uint64_t) g * args.nb1 + u2*args.nb2 + u3*args.nb3;
++        ((device int32_t *) dst_row)[e] = c;
++    }
++};
++
++template <typename T, bool IS_LIST>
++kernel void kernel_top_k_rows_ungrouped(
++        constant ggml_metal_kargs_top_k_rows & args,
++        device const char * top_k,
++        device const char * score,
++        device const char * blocks,
++        device const char * extra,
++        device       char * dst,
++        threadgroup int32_t * sh_p [[threadgroup(0)]],
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        uint3   tpitg[[thread_position_in_threadgroup]],
++        uint3 ntg_max[[threads_per_threadgroup]]) {
++    const int tiitg = (int) tpitg.x;
++    const int ntg   = (int) ntg_max.x;
++
++    const int ir = (int) tgpig.x;
++    const int i1 = ir % args.ne1;
++    const int i2 = (ir / args.ne1) % args.ne2;
++    const int i3 = ir / (args.ne1 * args.ne2);
++
++    const uint64_t u1 = (uint64_t) i1;
++    const uint64_t u2 = (uint64_t) i2;
++    const uint64_t u3 = (uint64_t) i3;
++
++    device const char * top_k_row = top_k + u1*args.nbk1 + u2*args.nbk2 + u3*args.nbk3;
++
++    for (int j = tiitg; j < args.n_top; j += ntg) {
++        sh_p[j] = *(device const int32_t *) (top_k_row + (uint64_t) j * args.nbk0);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    const uint64_t e64 = (uint64_t) tgpig.y * (uint64_t) ntg + (uint64_t) tiitg;
++    if (e64 >= (uint64_t) args.n_res) {
++        return;
++    }
++    const int e = (int) e64;
++
++    int32_t c = -1;
++    int     d = e;
++
++    const int top_cells = args.n_top * args.n_blk;
++    if (e < top_cells) {
++        const int     k = e / args.n_blk;
++        const int32_t p = sh_p[k];
++        const bool in_range = (p >= 0 && p < args.n_pick);
++        if (in_range) {
++            c = FC_top_k_rows_has_blocks
++                ? *(device const int32_t *) (blocks + (uint64_t)(e % args.n_blk)*args.nbb0 + (uint64_t) p * args.nbb1)
++                : p;
++            if (FC_top_k_rows_has_score) {
++                const uint32_t s_bits = *(device const uint32_t *) (score + (uint64_t) p * args.nbs0 + u1*args.nbs1 + u2*args.nbs2 + u3*args.nbs3);
++                if (!top_k_rows_score_live(s_bits)) {
++                    c = -1;
++                }
++            }
++        }
++        int r = 0;
++        for (int j = 0; j < args.n_top; ++j) {
++            const int32_t pj = sh_p[j];
++            r += (pj < p || (pj == p && j < k)) ? 1 : 0;
++        }
++        d = r * args.n_blk + (e % args.n_blk);
++    } else if (FC_top_k_rows_has_extra && e < top_cells + args.n_extra) {
++        const int ie = e - top_cells;
++        c = *(device const int32_t *) (extra + (uint64_t) ie * args.nbe0 + u1*args.nbe1 + u2*args.nbe2 + u3*args.nbe3);
++    }
++
++    c = (c >= 0 && c < args.n_kv) ? c : -1;
++
++    if (d >= 0 && d < args.n_res) {
++        device char * dst_row = dst + u1*args.nb1 + u2*args.nb2 + u3*args.nb3;
++        top_k_rows_writer<T, IS_LIST>::store(dst_row, d, c, c >= 0);
++    }
++}
++
++template <typename T, bool IS_LIST>
++kernel void kernel_top_k_rows_grouped(
++        constant ggml_metal_kargs_top_k_rows & args,
++        device const char * top_k,
++        device const char * score,
++        device const char * blocks,
++        device const char * extra,
++        device       char * dst,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        uint3   tpitg[[thread_position_in_threadgroup]],
++        uint3 ntg_max[[threads_per_threadgroup]],
++        ushort  sgitg[[simdgroup_index_in_threadgroup]],
++        ushort  tiisg[[thread_index_in_simdgroup]],
++        ushort    nsg[[simdgroups_per_threadgroup]]) {
++    const int tiitg = (int) tpitg.x;
++    const int ntg   = (int) ntg_max.x;
++
++    const int ig = (int) tgpig.x;
++    const int g  = ig % args.n_grp1;
++    const int i2 = (ig / args.n_grp1) % args.ne2;
++    const int i3 = ig / (args.n_grp1 * args.ne2);
++
++    const uint64_t u2 = (uint64_t) i2;
++    const uint64_t u3 = (uint64_t) i3;
++
++    threadgroup uint        * sh_count = (threadgroup uint *) shmem;
++    threadgroup atomic_uint * rows_buf = (threadgroup atomic_uint *) (shmem + 128);
++
++    for (int p = tiitg; p < args.n_pick; p += ntg) {
++        atomic_store_explicit(&rows_buf[p], 0u, memory_order_relaxed);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    for (int j = 0; j < args.n_group && g * args.n_group + j < args.ne1; ++j) {
++        const int i1 = g * args.n_group + j;
++        const uint64_t u1 = (uint64_t) i1;
++        device const char * top_k_row = top_k + u1*args.nbk1 + u2*args.nbk2 + u3*args.nbk3;
++        for (int k = tiitg; k < args.n_top; k += ntg) {
++            const int32_t p = *(device const int32_t *) (top_k_row + (uint64_t) k * args.nbk0);
++            if (p < 0 || p >= args.n_pick) {
++                continue;
++            }
++            if (FC_top_k_rows_has_score) {
++                const uint32_t s_bits = *(device const uint32_t *) (score + (uint64_t) p * args.nbs0 + u1*args.nbs1 + u2*args.nbs2 + u3*args.nbs3);
++                if (!top_k_rows_score_live(s_bits)) {
++                    continue;
++                }
++            }
++            atomic_fetch_or_explicit(&rows_buf[p], 1u << (uint) j, memory_order_relaxed);
++        }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    uint n_listed = 0;
++    const int sg_stride = ntg;
++    const int sg_lane   = tiitg;
++
++    for (int p0 = 0; p0 < args.n_pick; p0 += sg_stride) {
++        const int  p      = p0 + sg_lane;
++        const uint rows   = (p < args.n_pick) ? atomic_load_explicit(&rows_buf[p], memory_order_relaxed) : 0u;
++        const uint active = (rows != 0u) ? 1u : 0u;
++
++        const uint sg_excl = simd_prefix_exclusive_sum(active);
++        const uint sg_tot  = simd_sum(active);
++
++        if (tiisg == 0) {
++            sh_count[sgitg] = sg_tot;
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        uint before = 0;
++        uint total  = 0;
++        for (ushort w = 0; w < nsg; ++w) {
++            before += (w < sgitg) ? sh_count[w] : 0u;
++            total  += sh_count[w];
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        if (rows != 0u) {
++            const int e0 = (int)(n_listed + before + sg_excl) * args.n_blk;
++            for (int i = 0; i < args.n_blk; ++i) {
++                const int32_t c = FC_top_k_rows_has_blocks
++                    ? *(device const int32_t *) (blocks + (uint64_t) i * args.nbb0 + (uint64_t) p * args.nbb1)
++                    : p;
++                top_k_rows_writer<T, IS_LIST>::emit_grouped(dst, args, g, i2, i3, e0 + i, c, rows);
++            }
++        }
++        n_listed += total;
++    }
++
++    const int e_extra = (int) n_listed * args.n_blk;
++    if (FC_top_k_rows_has_extra && args.n_extra > 0) {
++        const int tot_extra = args.n_group * args.n_extra;
++        for (int k = tiitg; k < tot_extra; k += ntg) {
++            const int j  = k / args.n_extra;
++            const int ie = k % args.n_extra;
++            const int i1 = g * args.n_group + j;
++            const int32_t c = (i1 < args.ne1)
++                ? *(device const int32_t *) (extra + (uint64_t) ie * args.nbe0 + (uint64_t) i1 * args.nbe1 + u2*args.nbe2 + u3*args.nbe3)
++                : -1;
++            top_k_rows_writer<T, IS_LIST>::emit_grouped(dst, args, g, i2, i3, e_extra + k, c, 1u << (uint) j);
++        }
++    }
++    const int e_pad = e_extra + (FC_top_k_rows_has_extra ? args.n_group * args.n_extra : 0);
++    for (int e = e_pad + tiitg; e < args.n_res; e += ntg) {
++        top_k_rows_writer<T, IS_LIST>::emit_grouped(dst, args, g, i2, i3, e, -1, 0u);
++    }
++}
++
++typedef decltype(kernel_top_k_rows_ungrouped<int32_t, true>)  kernel_top_k_rows_ungrouped_i32_t;
++typedef decltype(kernel_top_k_rows_ungrouped<half,    false>) kernel_top_k_rows_ungrouped_f16_t;
++typedef decltype(kernel_top_k_rows_ungrouped<float,   false>) kernel_top_k_rows_ungrouped_f32_t;
++
++template [[host_name("kernel_top_k_rows_ungrouped_i32")]] kernel kernel_top_k_rows_ungrouped_i32_t kernel_top_k_rows_ungrouped<int32_t, true>;
++template [[host_name("kernel_top_k_rows_ungrouped_f16")]] kernel kernel_top_k_rows_ungrouped_f16_t kernel_top_k_rows_ungrouped<half,    false>;
++template [[host_name("kernel_top_k_rows_ungrouped_f32")]] kernel kernel_top_k_rows_ungrouped_f32_t kernel_top_k_rows_ungrouped<float,   false>;
++
++typedef decltype(kernel_top_k_rows_grouped<int32_t, true>)  kernel_top_k_rows_grouped_i32_t;
++typedef decltype(kernel_top_k_rows_grouped<half,    false>) kernel_top_k_rows_grouped_f16_t;
++typedef decltype(kernel_top_k_rows_grouped<float,   false>) kernel_top_k_rows_grouped_f32_t;
++
++template [[host_name("kernel_top_k_rows_grouped_i32")]] kernel kernel_top_k_rows_grouped_i32_t kernel_top_k_rows_grouped<int32_t, true>;
++template [[host_name("kernel_top_k_rows_grouped_f16")]] kernel kernel_top_k_rows_grouped_f16_t kernel_top_k_rows_grouped<half,    false>;
++template [[host_name("kernel_top_k_rows_grouped_f32")]] kernel kernel_top_k_rows_grouped_f32_t kernel_top_k_rows_grouped<float,   false>;

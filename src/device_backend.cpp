@@ -231,11 +231,17 @@ DesktopEnvironmentProbe probe_desktop_environment() noexcept {
     p.compositor_socket_present = true;
     p.reason = "android_surfaceflinger_lmkd";
     return p;
-#elif defined(__APPLE__)
-    // macOS desktop always runs WindowServer on shared unified memory; reserve safe UMA headroom.
+#elif defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
+    // Apple Silicon macOS desktop runs WindowServer on shared unified memory; reserve calibrated UMA headroom.
     p.desktop_active = true;
     p.compositor_socket_present = true;
     p.reason = "macos_windowserver_uma";
+    return p;
+#elif defined(__APPLE__)
+    // Intel/non-arm64 macOS desktop (may use discrete GPU); keep full 1536 MiB desktop compositor headroom.
+    p.desktop_active = true;
+    p.compositor_socket_present = true;
+    p.reason = "macos_windowserver_desktop";
     return p;
 #endif
     try {
@@ -308,9 +314,12 @@ ResolvedDesktopVramGuard resolve_desktop_vram_guard(DesktopVramGuardMode mode,
             break;
     }
     if (r.guard_active) {
+        const std::uint64_t default_headroom = (probe.reason == "macos_windowserver_uma")
+            ? kMacosUmaVramSafetyHeadroomBytes
+            : kDefaultVramSafetyHeadroomBytes;
         const std::uint64_t base = custom_headroom_bytes > 0
             ? custom_headroom_bytes
-            : kDefaultVramSafetyHeadroomBytes;
+            : default_headroom;
         r.safety_headroom_bytes = std::max(base, kDesktopMinFreeVramGuardBytes);
         r.min_free_vram_guard_bytes = kDesktopMinFreeVramGuardBytes;
     } else {

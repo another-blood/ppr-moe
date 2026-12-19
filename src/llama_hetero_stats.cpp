@@ -118,6 +118,7 @@ HeteroExpertStats HeteroExperts::stats() const noexcept {
         out.aos_cache_active = source_->has_aos_cache();
         out.aos_direct_io_active = source_->aos_direct_io_active();
         out.aos_reads = source_->aos_reads();
+        out.aos_direct_reads = source_->aos_direct_reads();
         out.aos_bytes = source_->aos_bytes();
     }
     out.prefill_direct_reads = prefill_direct_reads_.load(std::memory_order_relaxed);
@@ -266,6 +267,7 @@ std::string HeteroExperts::summary_json() const {
         << ",\"aos_cache_active\":" << ((source_ && source_->has_aos_cache()) ? "true" : "false")
         << ",\"aos_direct_io_active\":" << ((source_ && source_->aos_direct_io_active()) ? "true" : "false")
         << ",\"aos_reads\":" << (source_ ? source_->aos_reads() : 0ULL)
+        << ",\"aos_direct_reads\":" << (source_ ? source_->aos_direct_reads() : 0ULL)
         << ",\"aos_bytes\":" << (source_ ? source_->aos_bytes() : 0ULL)
         << ",\"direct_io_mode\":\"" << io_direct_mode_name(direct_io_mode_) << "\""
         << ",\"prefill_direct_reads\":" << prefill_direct_reads_.load(std::memory_order_relaxed)
