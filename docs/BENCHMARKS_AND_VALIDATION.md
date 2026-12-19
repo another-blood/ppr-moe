@@ -1,6 +1,6 @@
 # 测试与验证结果
 
-本文档汇总当前主线 `v0.6.14`（基于 `llama.cpp b13362`，默认主线严格 `0 ggml/` diff；标注可选 `ggml-ext` 扩展处共 10 份均严守 `0 ggml/include/ggml.h` diff 并配编译期 ABI 守卫）在多平台硬件配置上的数值一致性、长上下文召回（NIAH）、并发稳定性与吞吐实测结果。说明中仅保留无品牌的硬件芯片型号、内存/显存容量及操作系统类型与版本，已剥离整机/厂商/平台品牌、设备标识、网络地址与本地路径。
+本文档汇总当前主线 `v0.6.15`（基于 `llama.cpp b13362`，默认主线严格 `0 ggml/` diff；标注可选 `ggml-ext` 扩展处共 10 份均严守 `0 ggml/include/ggml.h` diff 并配编译期 ABI 守卫）在多平台硬件配置上的数值一致性、长上下文召回（NIAH）、并发稳定性与吞吐实测结果。说明中仅保留无品牌的硬件芯片型号、内存/显存容量及操作系统类型与版本，已剥离整机/厂商/平台品牌、设备标识、网络地址与本地路径。
 
 ---
 
@@ -42,7 +42,7 @@
 
 ---
 
-## 4. `v0.6.6`–`v0.6.14` 跨平台实测吞吐与功能基线
+## 4. `v0.6.6`–`v0.6.15` 跨平台实测吞吐与功能基线
 
 ### 4.0 `v0.6.9`–`v0.6.12` 原生块稀疏 `Streaming KV`、`hip:fattn_kv_rows`、`hip:rdna3_mmvq` 与独显上限调优实测增益
 
@@ -113,7 +113,7 @@
 | **Adreno 735 Vulkan**（`vulkan:adreno_q4k`，`4K balanced`） | `22` (`2×8+6`) / `183` (`22×8+7`) | `2.09` / **`2.53`** | **`0.78`** / **`1.02`** | **`auto ngram-mod 12/12 (100%)`**（较无投机 `+70%`），`30.0–32.0 °C`，0 LMK |
 | **Adreno 735 Vulkan**（`vulkan:adreno_q4k`，`16K balanced`） | **`773 tok`**（`96×8+5`） | **`2.19`** | **`0.63`** | **NIAH 精确召回**，`37.0 °C`，0 LMK |
 
-### 4.6 `v0.6.14` EAGLE-3 轻量 `--spec-auto` 四平台功能与显存核验
+### 4.6 `v0.6.14`–`v0.6.15` EAGLE-3 轻量 `--spec-auto`、显式/自动优先级与三阶退让四平台核验
 
 > **验证口径**：采用严格对齐上游 `b13362` 规范的合成 EAGLE-3 GGUF（微型 4 层正负矩阵 + 匹配真实 30B `qwen3moe` 的 `109.69 MiB` 头与匹配真实 30B `nemotron_h_moe` 的 `148.63 MiB` 头）完成功能、门禁、生命周期与显存估算核验；**不声称合成权重的接受率或吞吐提速**。
 
@@ -122,7 +122,7 @@
 | **Env-1 CPU**（`core-0diff`） | `T1–T16`（含 `T3b` 词表优先、`T4` 剪枝无用 `-md`、`T8` 11 项负例门禁、`T12` 强制 `D=0`、`T15` `-np 4 -b 16`、`T16` `--context-shift` + `prompt_cache`） | 全套 **PASS**：11/11 负测 fail-closed 零 `GGML_ABORT`，`draft-eagle3` `#gen tokens > 0`，全用例 100% 原始 token ID 一致 |
 | **Env-1 Vulkan UMA**（Radeon 8060S，`core-0diff`） | `T1–T16` + 真实 30B `T10` + **`T11a/b` `-ngld 0/1/2/99` 放置校准** | 全套 **PASS**：`T10`（`e3_gen=120`）100% 原始 token 一致；`T11a -ngld 0` 实证共享输出 GPU-0 增长 `790.5 MiB`；`T11b 128K -ngld 1 → 2` 实测增幅 `+327.9 MiB` vs 预测 `+310.8 MiB`（`status=ok`） |
 | **Env-4 Metal UMA**（M2 16 GiB，`core-0diff`） | `T1–T16` + 真实 30B `T10`（`4K balanced`） | 全套 **PASS**：`T10`（`e3_gen=21`，`growth=718.4 vs planned=962.5 MiB`，`status=ok`）100% 原始 token 一致，`SIGTERM rc=0` |
-| **Env-2 HIP 独显**（RX 7900 XT 20 GiB，`core-0diff` + 洁净 `b13362 reference`） | 微型 `T1–T16` + `T10`（4K 洁净对照 / 32K / 128K）+ `T10b` 真实 30B Mamba-2 Hybrid + `T13` 68G 跳回 MTP + **`T14b/c` 两阶段退让** | 微型全通；`T10` 4K `code` 24/24 与洁净 `b13362` 100% 一致（`prose` 17/24 受 `core-0diff gfx1100 Q4_K B=2..4` 已知上游竞争影响）；`32K / 128K` 100ms 采样 DRM 峰值 **`18,944.63 / 18,475.36 MiB < 19,200 MiB`**（`status=ok`）；`T10b` `nemotron_h_moe` `ckpt_fired=True` 且 code/prose **100% 原始 token 一致**；`T13` 自动回落 `ngram-mod,draft-mtp`；`T14c`（`pct=50, 48K F16`）触发 Stage 1 `drop_model_draft_keep_ngram`，`T14b`（`pct=50, 128K F16`）触发 Stage 2 `disable_all_spec` → `L2_m3_1_q3k`（`status=ok`） |
+| **Env-2 HIP 独显**（RX 7900 XT 20 GiB，`core-0diff` + 洁净 `b13362 reference`） | 微型 `T1–T16` + `T10`（4K 洁净对照 / 32K / 128K）+ `T10b` 真实 30B Mamba-2 Hybrid + `T13` 68G 跳回 MTP + `T14b/c` 两阶段退让 + **`v0.6.15` 真实 68G NextN 模型 `C1–C6`** | 微型全通；`T10` 4K `code` 24/24 与洁净 `b13362` 100% 一致（`prose` 17/24 受 `core-0diff gfx1100 Q4_K B=2..4` 已知上游竞争影响）；`32K / 128K` 100ms 采样 DRM 峰值 **`18,944.63 / 18,475.36 MiB < 19,200 MiB`**（`status=ok`）；`T10b` `nemotron_h_moe` `ckpt_fired=True` 且 code/prose **100% 原始 token 一致**；`T13` 自动回落 `ngram-mod,draft-mtp`；`T14c/b` 触发 Stage 1/2 退让；**`v0.6.15` 68G NextN 模型 `C1–C6` 6/6 原始 token 一致且 `[ppr-vram-audit]` 全 `status=ok`**：`C1` 显式 `-md` 走 EAGLE-3（`draft_explicit=1`）、`C2` 实时 `--models-dir` 自动发现 sidecar 让位内置 MTP（`prefer_builtin_mtp_over_autodraft`、`draft_explicit=0`）、`C3` `--models-dir` + 路由 `-md` 覆盖走 EAGLE-3、`C4` Stage 1a（`40K F16` 重型外挂头 → 内置 `ngram-mod,draft-mtp`）、`C5` Stage 1b（`48K F16` 试 MTP 失败 → `release_mtp=1` 恢复 `ngram-mod`）、`C6` Stage 2（`64K F16` 跳过 MTP 直落 `disable_all_spec` → `L3_m3_2_q3`） |
 
 ---
 

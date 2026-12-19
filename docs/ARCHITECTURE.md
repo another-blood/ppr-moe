@@ -1,6 +1,6 @@
 # 系统架构说明
 
-PPR-MoE 是面向稀疏混合专家（MoE）大模型的按需专家分页、分级/弹性/原生稀疏 KV 管理及异构协同推理引擎。本文档描述当前稳定基线（`v0.6.14`，基于上游 `llama.cpp b13362`）的最终架构设计。
+PPR-MoE 是面向稀疏混合专家（MoE）大模型的按需专家分页、分级/弹性/原生稀疏 KV 管理及异构协同推理引擎。本文档描述当前稳定基线（`v0.6.15`，基于上游 `llama.cpp b13362`）的最终架构设计。
 
 ---
 
@@ -95,10 +95,11 @@ flowchart TB
 
 ## 5. 自动投机串联、两阶段退让与异构性能优化
 
-1. **投机自动选择、轻量 EAGLE-3 接入与两阶段 KV 退让（`PPR_SPEC_AUTO=auto`）**：
+1. **投机自动选择、轻量 EAGLE-3 接入与三阶 KV 退让（`PPR_SPEC_AUTO=auto`）**：
    - 按模型能力自动组合 `ngram-mod`（0 VRAM）、`ngram-mod,draft-mtp`（内置 NextN，经架构门控）、**`ngram-mod,draft-eagle3`**（传入兼容 EAGLE-3 头 `-md <eagle3.gguf>`）或 `ngram-mod,draft-simple`（常规外挂 `-md`），按提供者维护独立自适应投机桶，并在显式 `--spec-type` 无需外部模型时早期剪枝无用 `-md`；
+   - **显式 `-md` 与隐式自动发现区分**：用户显式传入 `-md`/`-hfd`/INI `model-draft` 时外部 Draft 优先于内置 MTP；隐式自动发现（`-hf` 仓库或 `--models-dir` 本地目录扫描，经 `common_preset::ppr_auto_discovered_draft` 与子进程受控 `PPR_INTERNAL_AUTO_DRAFT=1` 透传）在目标自带 NextN 时自动让位内置 MTP 以节省显存，且 `--models-dir` 多 sidecar 按 `mtp- > dspark- > dflash- > eagle3-`、同级首分片 `-00001-of-`、字典序对齐上游优先级；
    - **EAGLE-3 前后置双层门禁与元数据驱动显存估算**：`validate_eagle3_draft_compat()`、`llama_ppr_arch_supports_eagle3()`（46 个 `t_layer_inp` + 22 个 `t_h_nextn` 架构）与加载后无条件 `llama_ppr_validate_loaded_eagle3()`（校验 `LLM_ARCH_EAGLE3`、几何、逻辑层数、张量形状与 `d2t` 后端值域 `[0, n_vocab)`）覆盖全路径（含 `--spec-auto off`/`exact`/显式 `draft-eagle3`），不兼容时 `auto` 优雅退化至内置 MTP 或 `ngram-mod` 并回收滞留预留，`on` 严格 fail-closed；`estimate_external_draft_vram()` 按 `layers + 1` 槽位口径核算真实权重/KV、未裁剪 `lm_head` logits 与目标 GPU-0 次级预留（`llama_ppr_set_next_context_spec_target_vram_reserve()`）；同步加固 `accept()` 被拒槽清理、`common_speculative_on_seq_{rm,cp,shift}` 状态同步、混合架构 `spec_ckpt` `data_spec` 回放与多并发共享 `n_batch` 公平限额；
-   - 当精确 KV 无法在预算内与投机共存时，执行两阶段自动退让（Stage 1 卸重型 Draft 模型保留 `ngram-mod` 重规划，仍超限再 Stage 2 退让全部投机并自动切入 `L2/L3/L4`）；显式 `--spec-type` 仍保持 fail-closed。
+   - 当精确 KV 无法在预算内与重型外挂 Draft 共存时，执行三阶自动退让（Stage 1a：若目标自带已验证内置 NextN 先尝试退让至更轻量的 `ngram-mod,draft-mtp`；Stage 1b：仍不足则卸载 NextN/外挂 Draft 保留 0-VRAM `ngram-mod`；Stage 2：连 `ngram-mod` 亦超限时跳过 MTP 直接退让全部投机并自动切入 `L2/L3/L4`）；显式 `--spec-type` 仍保持 fail-closed。
    - 配合分页感知自适应投机步长 `D`（`rel_acc`）与逐 slot 3 状态 `D=0` 休眠/唤醒，避免低接受率场景放大冷专家 I/O。
 2. **专家缓存与 I/O 管线优化**：
    - **$O(1)$ S3-FIFO 防乒乓、跨类槽位重排与 `PPRHOT01` 热启**：`freq`（`2q`）槽池以 `weakest_prot` $O(1)$ 缓存 + `prob_slots` $O(1)$ 交换删除消除大池全表扫描，按单层局部 `max_f` 在显著 Prefill→Decode 边界归一化避免压碎中层或连续批处理热点；同预算混量化模型启动时自动通过 `rebalance_bank_class_slots_for_ubatch()` 跨类微调槽数防少数类触发 `safe_ubatch` 断崖；可选 10 KiB `PPRHOT01` 热点画像显著压低冷启首请求 TTFT。

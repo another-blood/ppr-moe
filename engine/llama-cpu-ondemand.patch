@@ -1,5 +1,5 @@
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 84c4138..8668bb5 100644
+index 84c4138..35fb049 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -341,7 +341,8 @@ std::string common_get_default_local_path(const std::string & url) {
@@ -28,7 +28,17 @@ index 84c4138..8668bb5 100644
          }
      ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
      add_opt(common_arg(
-@@ -4246,6 +4249,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4078,6 +4081,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+         "Same as --hf-repo, but for the draft model (default: unused)",
+         [](common_params & params, const std::string & value) {
+             params.speculative.draft.mparams.hf_repo = value;
++            if (!value.empty()) {
++                params.speculative.ppr_draft_explicit = true;
++            }
+         }
+     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_HF_REPO"));
+     add_opt(common_arg(
+@@ -4246,6 +4252,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                  throw std::invalid_argument("invalid value");
              }
              params.speculative.draft.n_max = value;
@@ -36,7 +46,17 @@ index 84c4138..8668bb5 100644
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
      add_opt(common_arg(
-@@ -4380,6 +4384,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4370,6 +4377,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+         [](common_params & params, const std::string & value) {
+             params.speculative.draft.mparams.path = value;
+             params.speculative.draft.mparams.hf_file = value; // will be used if --spec-draft-hf is set
++            if (!value.empty()) {
++                params.speculative.ppr_draft_explicit = true;
++            }
+         }
+     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_IMATRIX}).set_env("LLAMA_ARG_SPEC_DRAFT_MODEL"));
+     add_opt(common_arg(
+@@ -4380,6 +4390,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              const auto types_str = string_split<std::string>(value, ',');
              auto types = common_speculative_types_from_names(types_str);
              params.speculative.types.insert(params.speculative.types.end(), types.begin(), types.end());
@@ -44,7 +64,7 @@ index 84c4138..8668bb5 100644
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TYPE"));
      add_opt(common_arg(
-@@ -4390,6 +4395,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4390,6 +4401,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                  throw std::invalid_argument("ngram n-min must be between 0 and 1024 inclusive");
              }
              params.speculative.ngram_mod.n_min = value;
@@ -52,7 +72,7 @@ index 84c4138..8668bb5 100644
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
      add_opt(common_arg(
-@@ -4400,6 +4406,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4400,6 +4412,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                  throw std::invalid_argument("ngram n-max must be between 0 and 1024 inclusive");
              }
              params.speculative.ngram_mod.n_max = value;
@@ -60,7 +80,23 @@ index 84c4138..8668bb5 100644
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
      add_opt(common_arg(
-@@ -4870,6 +4877,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4765,6 +4778,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.model.hf_file = "qwen2.5-coder-7b-q8_0.gguf";
+             params.speculative.draft.mparams.hf_repo = "ggml-org/Qwen2.5-Coder-0.5B-Q8_0-GGUF";
+             params.speculative.draft.mparams.hf_file = "qwen2.5-coder-0.5b-q8_0.gguf";
++            params.speculative.ppr_draft_explicit = true;
+             params.port = 8012;
+             params.n_ubatch = 1024;
+             params.n_batch = 1024;
+@@ -4781,6 +4795,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.model.hf_file = "qwen2.5-coder-14b-q8_0.gguf";
+             params.speculative.draft.mparams.hf_repo = "ggml-org/Qwen2.5-Coder-0.5B-Q8_0-GGUF";
+             params.speculative.draft.mparams.hf_file = "qwen2.5-coder-0.5b-q8_0.gguf";
++            params.speculative.ppr_draft_explicit = true;
+             params.port = 8012;
+             params.n_ubatch = 1024;
+             params.n_batch = 1024;
+@@ -4870,6 +4885,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.speculative.ngram_mod.n_match = 24;
              params.speculative.ngram_mod.n_min = 48;
              params.speculative.ngram_mod.n_max = 64;
@@ -83,7 +119,7 @@ index 5cd1fcb..bc95155 100644
      cparams.moe_cache_size      = params.moe_cache_size;
      cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 diff --git a/common/common.h b/common/common.h
-index 84b507d..06fefaf 100644
+index 84b507d..ae5df0e 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -369,6 +369,7 @@ struct common_params_speculative_draft {
@@ -94,18 +130,19 @@ index 84b507d..06fefaf 100644
  
      common_cpu_params cpuparams;
      common_cpu_params cpuparams_batch;
-@@ -398,6 +399,10 @@ struct common_params_speculative_ngram_cache {
+@@ -398,6 +399,11 @@ struct common_params_speculative_ngram_cache {
  
  struct common_params_speculative {
      std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 +    bool ppr_types_explicit = false;       // v0.6.6: true when --spec-type (incl. none) explicitly supplied
++    bool ppr_draft_explicit = false;       // v0.6.15: true when -md/--spec-draft-model/-hfd explicitly supplied
 +    bool ppr_ngram_n_min_explicit = false; // v0.6.6 Round 2 P1-A: true when --spec-ngram-mod-n-min / --spec-default supplied
 +    bool ppr_ngram_n_max_explicit = false; // v0.6.6: true when --spec-ngram-mod-n-max explicitly supplied
 +    bool ppr_draft_n_max_explicit = false; // v0.6.6: true when --spec-draft-n-max explicitly supplied
  
      double synth_len = -1.0;
      std::vector<double> synth_rates;
-@@ -621,6 +626,7 @@ struct common_params {
+@@ -621,6 +627,7 @@ struct common_params {
  
      ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
      ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
@@ -114,10 +151,49 @@ index 84b507d..06fefaf 100644
      size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
      float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
 diff --git a/common/preset.cpp b/common/preset.cpp
-index 3d90c24..e2d75cf 100644
+index 3d90c24..6a50cd9 100644
 --- a/common/preset.cpp
 +++ b/common/preset.cpp
-@@ -368,8 +368,7 @@ struct local_model {
+@@ -4,6 +4,7 @@
+ #include "log.h"
+ #include "download.h"
+ 
++#include <cstring>
+ #include <fstream>
+ #include <sstream>
+ #include <filesystem>
+@@ -94,6 +95,9 @@ std::string common_preset::to_ini() const {
+ }
+ 
+ void common_preset::set_option(const common_preset_context & ctx, const std::string & env, const std::string & value) {
++    if (env == "LLAMA_ARG_SPEC_DRAFT_MODEL" || env == "LLAMA_ARG_SPEC_DRAFT_HF_REPO") {
++        ppr_auto_discovered_draft = false;
++    }
+     // try if option exists, update it
+     for (auto & [opt, val] : options) {
+         if (opt.env && env == opt.env) {
+@@ -112,6 +116,9 @@ void common_preset::set_option(const common_preset_context & ctx, const std::str
+ }
+ 
+ void common_preset::unset_option(const std::string & env) {
++    if (env == "LLAMA_ARG_SPEC_DRAFT_MODEL" || env == "LLAMA_ARG_SPEC_DRAFT_HF_REPO") {
++        ppr_auto_discovered_draft = false;
++    }
+     for (auto it = options.begin(); it != options.end(); ) {
+         const common_arg & opt = it->first;
+         if (opt.env && env == opt.env) {
+@@ -136,6 +143,10 @@ bool common_preset::get_option(const std::string & env, std::string & value) con
+ void common_preset::merge(const common_preset & other) {
+     for (const auto & [opt, val] : other.options) {
+         options[opt] = val; // overwrite existing options
++        if (opt.env && (std::strcmp(opt.env, "LLAMA_ARG_SPEC_DRAFT_MODEL") == 0 ||
++                        std::strcmp(opt.env, "LLAMA_ARG_SPEC_DRAFT_HF_REPO") == 0)) {
++            ppr_auto_discovered_draft = other.ppr_auto_discovered_draft;
++        }
+     }
+ }
+ 
+@@ -368,20 +379,23 @@ struct local_model {
      std::string path_draft;
  };
  
@@ -127,44 +203,86 @@ index 3d90c24..e2d75cf 100644
  
  static bool is_mmproj_file(const std::string & fname) {
      return fname.find("mmproj") != std::string::npos;
-@@ -396,6 +395,7 @@ common_presets common_preset_context::load_from_models_dir(const std::string & m
+ }
+ 
+-static bool is_draft_file(const std::string & fname) {
+-    for (const auto & prefix : draft_prefixes) {
+-        if (fname.rfind(prefix, 0) == 0) {
+-            return true;
++static int draft_prefix_rank(const std::string & fname) {
++    for (size_t i = 0; i < sizeof(draft_prefixes) / sizeof(draft_prefixes[0]); ++i) {
++        if (fname.rfind(draft_prefixes[i], 0) == 0) {
++            return static_cast<int>(i);
+         }
+     }
+-    return false;
++    return -1;
++}
++
++static bool is_draft_file(const std::string & fname) {
++    return draft_prefix_rank(fname) >= 0;
+ }
+ 
+ common_presets common_preset_context::load_from_models_dir(const std::string & models_dir) const {
+@@ -396,6 +410,8 @@ common_presets common_preset_context::load_from_models_dir(const std::string & m
          std::filesystem::path first_shard_file;
          std::filesystem::path mmproj_file;
          std::filesystem::path draft_file;
-+        std::filesystem::path draft_first_shard;
++        int  draft_rank = -1;
++        bool draft_is_first_shard = false;
          std::error_code ec;
          for (const auto & entry : std::filesystem::directory_iterator(subdir_path)) {
              if (!entry.is_regular_file(ec)) {
-@@ -408,8 +408,12 @@ common_presets common_preset_context::load_from_models_dir(const std::string & m
+@@ -407,9 +423,24 @@ common_presets common_preset_context::load_from_models_dir(const std::string & m
+             }
              if (is_mmproj_file(fname)) {
                  mmproj_file = entry.path();
-             } else if (is_draft_file(fname)) {
+-            } else if (is_draft_file(fname)) {
 -                if (draft_file.empty()) {
 -                    draft_file = entry.path(); // first sidecar found wins
-+                if (fname.find("-00001-of-") != std::string::npos) {
-+                    if (draft_first_shard.empty() || fname < draft_first_shard.filename().string()) {
-+                        draft_first_shard = entry.path();
++            } else if (const int rank = draft_prefix_rank(fname); rank >= 0) {
++                // v0.6.15: Align multi-sidecar selection with arg.cpp priority (mtp > dspark > dflash > eagle3),
++                // then prefer shard 0 (-00001-of-) within the same prefix rank, then lexicographical tiebreak.
++                const bool is_first = (fname.find("-00001-of-") != std::string::npos);
++                bool better = draft_file.empty();
++                if (!better) {
++                    if (rank != draft_rank) {
++                        better = (rank < draft_rank);
++                    } else if (is_first != draft_is_first_shard) {
++                        better = is_first;
++                    } else {
++                        better = (fname < draft_file.filename().string());
 +                    }
-+                } else if (draft_file.empty() || fname < draft_file.filename().string()) {
++                }
++                if (better) {
 +                    draft_file = entry.path();
++                    draft_rank = rank;
++                    draft_is_first_shard = is_first;
                  }
              } else if (fname.find("-00001-of-") != std::string::npos) {
                  first_shard_file = entry.path();
-@@ -419,12 +423,13 @@ common_presets common_preset_context::load_from_models_dir(const std::string & m
+@@ -467,6 +498,7 @@ common_presets common_preset_context::load_from_models_dir(const std::string & m
          }
-         // single file model
-         const std::filesystem::path & path = first_shard_file.empty() ? model_file : first_shard_file;
-+        const std::filesystem::path & dpath = draft_first_shard.empty() ? draft_file : draft_first_shard;
-         if (!path.empty()) {
-             models.push_back({
-                 /* name        */ name,
-                 /* path        */ path.string(),
-                 /* path_mmproj */ mmproj_file.string(), // can be empty
--                /* path_draft  */ draft_file.string()   // can be empty
-+                /* path_draft  */ dpath.string()        // can be empty
-             });
+         if (!model.path_draft.empty()) {
+             preset.set_option(*this, "LLAMA_ARG_SPEC_DRAFT_MODEL", model.path_draft);
++            preset.ppr_auto_discovered_draft = true;
          }
-     };
+         out[preset.name] = preset;
+     }
+diff --git a/common/preset.h b/common/preset.h
+index e03d186..ffb0616 100644
+--- a/common/preset.h
++++ b/common/preset.h
+@@ -22,6 +22,9 @@ struct common_preset {
+     // options are stored as common_arg to string mapping, representing CLI arg and its value
+     std::map<common_arg, std::string> options;
+ 
++    // v0.6.15: true when LLAMA_ARG_SPEC_DRAFT_MODEL came from --models-dir sidecar auto-discovery
++    bool ppr_auto_discovered_draft = false;
++
+     // convert preset to CLI argument list
+     std::vector<std::string> to_args(const std::string & bin_path = "") const;
+ 
 diff --git a/common/speculative.cpp b/common/speculative.cpp
 index 6c35362..25db8e0 100644
 --- a/common/speculative.cpp
@@ -13623,7 +13741,7 @@ index 92c8661..550bca2 100644
  
      params.verbosity = LOG_LEVEL_ERROR; // by default, less verbose logs
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 5fddbbf..2ba2446 100644
+index 5fddbbf..3da2004 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -1,4 +1,12 @@
@@ -13805,7 +13923,7 @@ index 5fddbbf..2ba2446 100644
  
          if (callback_state) {
              std::vector<std::string> stages = {"text_model"};
-@@ -1343,17 +1438,1004 @@ private:
+@@ -1343,17 +1438,1098 @@ private:
              params_base.load_progress_callback_user_data = &load_progress_text;
          }
  
@@ -13839,6 +13957,7 @@ index 5fddbbf..2ba2446 100644
 +        bool ppr_spec_auto_strict_on = false;
 +        bool ppr_had_ext_vram_reserve = false;
 +        bool ppr_active_eagle3 = false;
++        uint32_t ppr_auto_builtin_mtp_fallback_nextn = 0u;
 +        const bool ppr_user_explicit_load_mtp = params_base.load_mtp;
 +        {
 +            // v0.6.14: Hardened GGUF header probes (no_alloc = true) shared by --spec-auto / off / explicit
@@ -14394,6 +14513,31 @@ index 5fddbbf..2ba2446 100644
 +                    sel_reason = "blocked_exact_or_explicit_b2";
 +                } else {
 +                    ppr_spec_auto_strict_on = (ppr_rt.spec_auto == "on");
++                    const char * ppr_auto_draft_env = std::getenv("PPR_INTERNAL_AUTO_DRAFT");
++                    const bool ppr_draft_is_auto_discovered =
++                        !params_base.speculative.ppr_draft_explicit ||
++                        (ppr_auto_draft_env != nullptr && std::strcmp(ppr_auto_draft_env, "1") == 0);
++                    const bool ppr_draft_is_explicit = has_draft && !ppr_draft_is_auto_discovered;
++
++                    // v0.6.15: Explicit -md / INI model-draft takes precedence over built-in MTP
++                    // (honoring CLI/config intent); implicit auto-discovered sidecars (-hf / --models-dir)
++                    // yield to built-in MTP so models with NextN layers save ~0.7-1.3 GiB VRAM.
++                    if (has_draft && !ppr_draft_is_explicit && detected_nextn > 0u) {
++                        std::fprintf(
++                            stderr,
++                            "[ppr-spec-auto] prefer_builtin_mtp_over_autodraft target_arch=%s nextn=%u dropped_draft=%s\n",
++                            ppr_tgt_meta.arch.c_str(),
++                            detected_nextn,
++                            params_base.speculative.draft.mparams.path.c_str());
++                        clear_abandoned_external_draft();
++                        has_draft = false;
++                        has_spec  = spec_mtp;
++                        ppr_dft_meta = {};
++                        ppr_dft_file_bytes = 0ULL;
++                        ppr_eagle3_distinct_layers = 0u;
++                        params_base.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE };
++                    }
++
 +                    const bool draft_is_eagle3_candidate = has_draft &&
 +                        (ppr_dft_meta.is_eagle3 ||
 +                         ppr_dft_meta.metadata_invalid ||
@@ -14444,6 +14588,7 @@ index 5fddbbf..2ba2446 100644
 +                        };
 +                        ppr_auto_eagle3 = true;
 +                        ppr_spec_auto_yield_allowed = (ppr_rt.spec_auto == "auto");
++                        ppr_auto_builtin_mtp_fallback_nextn = ppr_spec_auto_yield_allowed ? detected_nextn : 0u;
 +                        sel_reason = "auto_chain_ngram_and_eagle3";
 +                    } else if (has_draft) {
 +                        // Chain ngram-mod ahead of external draft model (-md)
@@ -14466,6 +14611,7 @@ index 5fddbbf..2ba2446 100644
 +                        }
 +                        params_base.speculative.types = std::move(chained);
 +                        ppr_spec_auto_yield_allowed = (ppr_rt.spec_auto == "auto");
++                        ppr_auto_builtin_mtp_fallback_nextn = ppr_spec_auto_yield_allowed ? detected_nextn : 0u;
 +                        sel_reason = "auto_chain_ngram_and_external_draft";
 +                    } else if (detected_nextn > 0u) {
 +                        // Built-in NextN MTP: chain ngram-mod (n_max=8, n_min=1) -> draft-mtp (n_max=2)
@@ -14506,9 +14652,13 @@ index 5fddbbf..2ba2446 100644
 +                params_base.n_outputs_max = new_limits.total;
 +                params_base.n_outputs_max_per_seq = new_limits.per_seq;
 +
++                const char * ppr_auto_draft_env_log = std::getenv("PPR_INTERNAL_AUTO_DRAFT");
++                const bool ppr_draft_explicit_log = has_draft &&
++                    params_base.speculative.ppr_draft_explicit &&
++                    !(ppr_auto_draft_env_log != nullptr && std::strcmp(ppr_auto_draft_env_log, "1") == 0);
 +                std::fprintf(
 +                    stderr,
-+                    "[ppr-spec-auto] mode=%s selected=%s nextn=%u has_draft=%d eagle3=%d ngram_n_min=%d ngram_n_max=%d draft_n_max=%d yield_allowed=%d reason=%s\n",
++                    "[ppr-spec-auto] mode=%s selected=%s nextn=%u has_draft=%d eagle3=%d ngram_n_min=%d ngram_n_max=%d draft_n_max=%d yield_allowed=%d reason=%s draft_explicit=%d\n",
 +                    ppr_rt.spec_auto.c_str(),
 +                    common_speculative_type_name_str(params_base.speculative.types).c_str(),
 +                    detected_nextn,
@@ -14518,7 +14668,8 @@ index 5fddbbf..2ba2446 100644
 +                    params_base.speculative.ngram_mod.n_max,
 +                    params_base.speculative.draft.n_max,
 +                    ppr_spec_auto_yield_allowed ? 1 : 0,
-+                    sel_reason);
++                    sel_reason,
++                    ppr_draft_explicit_log ? 1 : 0);
 +            }
 +
 +            // P1-06: Enforce the EAGLE-3 safety gate on EVERY active EAGLE-3 route (including --spec-auto off,
@@ -14668,12 +14819,73 @@ index 5fddbbf..2ba2446 100644
 +            const int32_t prev_n_outputs_max_per_seq = params_base.n_outputs_max_per_seq;
 +            llama_init = common_init_from_params(params_base);
 +
-+            // Review P2-1 + Option A + Round 2 P2-A / P2-B + v0.6.14 P2-06:
-+            // If plan_kv_auto yielded auto-selected spec (stage 1: drop model draft & keep ngram-mod;
-+            // stage 2: disable all spec), update params_base, clear any abandoned external draft mparams,
-+            // and reload whenever auto-loaded NextN weights were released OR output limits (total or per_seq) changed.
++            // Review P2-1 + Option A + Round 2 P2-A / P2-B + v0.6.14 P2-06 + v0.6.15 MTP intermediate yield:
++            // If plan_kv_auto yielded auto-selected spec:
++            //   - Stage 1a (v0.6.15): When an explicit external draft (-md eagle3 / draft-simple) yielded
++            //     stage 1 on a model with verified built-in NextN MTP, first try lighter built-in MTP
++            //     (~200-350 MiB) before falling down to zero-VRAM ngram-mod.
++            //   - Stage 1b: drop model draft & keep zero-VRAM ngram-mod on Exact KV.
++            //   - Stage 2: disable all spec to allow Paged Tiered KV.
 +            if (llama_init && llama_init->context() != nullptr) {
-+                const int32_t yield_state = llama_ppr_get_spec_auto_yield_state(llama_init->context());
++                int32_t yield_state = llama_ppr_get_spec_auto_yield_state(llama_init->context());
++                int32_t cur_n_outputs_max = prev_n_outputs_max;
++                int32_t cur_n_outputs_max_per_seq = prev_n_outputs_max_per_seq;
++
++                if (yield_state == 1 && has_draft && ppr_auto_builtin_mtp_fallback_nextn > 0u) {
++                    clear_abandoned_external_draft();
++                    has_draft = false;
++                    ppr_auto_eagle3 = false;
++                    ppr_active_eagle3 = false;
++                    ppr_had_ext_vram_reserve = false;
++                    if (!params_base.speculative.ppr_draft_n_max_explicit) {
++                        params_base.speculative.draft.n_max = 2;
++                    }
++                    params_base.speculative.types = {
++                        COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
++                        COMMON_SPECULATIVE_TYPE_DRAFT_MTP,
++                    };
++                    spec_mtp = true;
++                    has_spec = true;
++                    ppr_auto_added_mtp = !ppr_user_explicit_load_mtp;
++                    const auto mtp_limits = server_output_limits(params_base);
++                    params_base.n_outputs_max = mtp_limits.total;
++                    params_base.n_outputs_max_per_seq = mtp_limits.per_seq;
++                    std::fprintf(
++                        stderr,
++                        "[ppr-spec-auto] reload_after_yield stage=drop_external_draft_try_builtin_mtp nextn=%u n_outputs_max=%d->%d per_seq=%d->%d\n",
++                        ppr_auto_builtin_mtp_fallback_nextn,
++                        cur_n_outputs_max, params_base.n_outputs_max,
++                        cur_n_outputs_max_per_seq, params_base.n_outputs_max_per_seq);
++                    cur_n_outputs_max = params_base.n_outputs_max;
++                    cur_n_outputs_max_per_seq = params_base.n_outputs_max_per_seq;
++                    llama_init.reset();
++                    if (ppr_host_budget_broker) {
++                        ppr_host_budget_broker->reset();
++                    }
++                    const int32_t mtp_n_max = common_speculative_n_max(&params_base.speculative);
++                    {
++                        ScopedPprSpecHints mtp_hints(
++                            mtp_n_max > 0 ? std::min<uint32_t>(15U, static_cast<uint32_t>(mtp_n_max)) : 0U,
++                            0ULL, 0ULL, -2,
++                            params_base.speculative.draft.cache_type_k,
++                            params_base.speculative.draft.cache_type_v,
++                            /*allow_yield=*/true);
++                        llama_init = common_init_from_params(params_base);
++                    }
++                    if (llama_init && llama_init->context() != nullptr) {
++                        yield_state = llama_ppr_get_spec_auto_yield_state(llama_init->context());
++                        if (yield_state == 0) {
++                            std::fprintf(
++                                stderr,
++                                "[ppr-spec-auto] yielded_spec stage=drop_external_draft_keep_builtin_mtp selected=%s draft_n_max=%d\n",
++                                common_speculative_type_name_str(params_base.speculative.types).c_str(),
++                                params_base.speculative.draft.n_max);
++                        }
++                    } else {
++                        yield_state = 0; // fall through to null-context error check below
++                    }
++                }
++
 +                if (yield_state == 1) {
 +                    clear_abandoned_external_draft();
 +                    params_base.speculative.types = { COMMON_SPECULATIVE_TYPE_NGRAM_MOD };
@@ -14687,13 +14899,13 @@ index 5fddbbf..2ba2446 100644
 +                    params_base.n_outputs_max = new_limits.total;
 +                    params_base.n_outputs_max_per_seq = new_limits.per_seq;
 +                    if (ppr_auto_added_mtp ||
-+                        params_base.n_outputs_max != prev_n_outputs_max ||
-+                        params_base.n_outputs_max_per_seq != prev_n_outputs_max_per_seq) {
++                        params_base.n_outputs_max != cur_n_outputs_max ||
++                        params_base.n_outputs_max_per_seq != cur_n_outputs_max_per_seq) {
 +                        std::fprintf(
 +                            stderr,
 +                            "[ppr-spec-auto] reload_after_yield stage=drop_model_draft_keep_ngram release_mtp=%d n_outputs_max=%d->%d per_seq=%d->%d\n",
-+                            ppr_auto_added_mtp ? 1 : 0, prev_n_outputs_max, params_base.n_outputs_max,
-+                            prev_n_outputs_max_per_seq, params_base.n_outputs_max_per_seq);
++                            ppr_auto_added_mtp ? 1 : 0, cur_n_outputs_max, params_base.n_outputs_max,
++                            cur_n_outputs_max_per_seq, params_base.n_outputs_max_per_seq);
 +                        llama_init.reset();
 +                        if (ppr_host_budget_broker) {
 +                            ppr_host_budget_broker->reset();
@@ -14723,7 +14935,7 @@ index 5fddbbf..2ba2446 100644
 +                        std::fprintf(
 +                            stderr,
 +                            "[ppr-spec-auto] reload_after_yield stage=release_mtp_replan_ngram release_mtp=1 n_outputs_max=%d->%d per_seq=%d->%d\n",
-+                            prev_n_outputs_max, ng_outputs_max, prev_n_outputs_max_per_seq, ng_outputs_per_seq);
++                            cur_n_outputs_max, ng_outputs_max, cur_n_outputs_max_per_seq, ng_outputs_per_seq);
 +                        llama_init.reset();
 +                        if (ppr_host_budget_broker) {
 +                            ppr_host_budget_broker->reset();
@@ -14763,13 +14975,13 @@ index 5fddbbf..2ba2446 100644
 +                        const auto new_limits = server_output_limits(params_base);
 +                        params_base.n_outputs_max = new_limits.total;
 +                        params_base.n_outputs_max_per_seq = new_limits.per_seq;
-+                        if (params_base.n_outputs_max != prev_n_outputs_max ||
-+                            params_base.n_outputs_max_per_seq != prev_n_outputs_max_per_seq) {
++                        if (params_base.n_outputs_max != cur_n_outputs_max ||
++                            params_base.n_outputs_max_per_seq != cur_n_outputs_max_per_seq) {
 +                            std::fprintf(
 +                                stderr,
 +                                "[ppr-spec-auto] reload_after_yield stage=disable_all_spec release_mtp=0 n_outputs_max=%d->%d per_seq=%d->%d\n",
-+                                prev_n_outputs_max, params_base.n_outputs_max,
-+                                prev_n_outputs_max_per_seq, params_base.n_outputs_max_per_seq);
++                                cur_n_outputs_max, params_base.n_outputs_max,
++                                cur_n_outputs_max_per_seq, params_base.n_outputs_max_per_seq);
 +                            llama_init.reset();
 +                            if (ppr_host_budget_broker) {
 +                                ppr_host_budget_broker->reset();
@@ -14810,7 +15022,7 @@ index 5fddbbf..2ba2446 100644
              SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
              return false;
          }
-@@ -1378,6 +2460,112 @@ private:
+@@ -1378,6 +2554,112 @@ private:
  
          add_bos_token = llama_vocab_get_add_bos(vocab);
  
@@ -14923,7 +15135,7 @@ index 5fddbbf..2ba2446 100644
          if (has_spec) {
              // spec_mtp doesn't use load a model internally, so we report 0.0 and 1.0 manually
              load_progress_callback(0.0f, &load_progress_spec);
-@@ -1390,22 +2578,151 @@ private:
+@@ -1390,22 +2672,151 @@ private:
                  params_dft.load_progress_callback           = load_progress_callback;
                  params_dft.load_progress_callback_user_data = &load_progress_spec;
  
@@ -15083,7 +15295,7 @@ index 5fddbbf..2ba2446 100644
              }
  
              load_progress_callback(1.0f, &load_progress_spec);
-@@ -1545,16 +2862,87 @@ private:
+@@ -1545,16 +2956,87 @@ private:
                  if (params_base.speculative.has_synth()) {
                      return false;
                  }
@@ -15171,7 +15383,7 @@ index 5fddbbf..2ba2446 100644
              spec_init.reset();
              ctx_dft   = nullptr;
              model_dft = nullptr;
-@@ -1644,6 +3032,47 @@ private:
+@@ -1644,6 +3126,47 @@ private:
              params_base.cache_idle_slots = false;
          }
  
@@ -15219,7 +15431,7 @@ index 5fddbbf..2ba2446 100644
          if (params_base.cache_ram_mib != 0) {
              if (params_base.cache_ram_mib < 0) {
                  SRV_TRC("prompt cache is enabled, size limit: %s\n", "no limit");
-@@ -1653,6 +3082,55 @@ private:
+@@ -1653,6 +3176,55 @@ private:
              SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
  
              prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
@@ -15275,7 +15487,7 @@ index 5fddbbf..2ba2446 100644
          } else {
              SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
          }
-@@ -2137,12 +3615,22 @@ private:
+@@ -2137,12 +3709,22 @@ private:
  
          // reset server kill-switch counter
          n_empty_consecutive = 0;
@@ -15298,7 +15510,7 @@ index 5fddbbf..2ba2446 100644
          // remember which tokens were sampled - used for repetition penalties during sampling
          const std::string token_str = result.text_to_send;
          slot.sampled = result.tok;
-@@ -3039,6 +4527,20 @@ private:
+@@ -3039,6 +4621,20 @@ private:
                          break;
                      }
  
@@ -15319,7 +15531,7 @@ index 5fddbbf..2ba2446 100644
                      // special case: if input is provided via CLI, tokenize it first
                      // otherwise, no need to tokenize as it's already done inside the HTTP thread
                      if (task.cli) {
-@@ -3254,7 +4756,108 @@ private:
+@@ -3254,7 +4850,108 @@ private:
                      }
  
                      GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
@@ -15429,7 +15641,7 @@ index 5fddbbf..2ba2446 100644
                          ctx_tgt, filepath.c_str(), slot->id,
                          reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
                      if (nwrite == 0) {
-@@ -3262,17 +4865,16 @@ private:
+@@ -3262,17 +4959,16 @@ private:
                          break;
                      }
  
@@ -15448,7 +15660,7 @@ index 5fddbbf..2ba2446 100644
  
                      const int64_t t_end = ggml_time_us();
                      const double t_save_ms = (t_end - t_start) / 1000.0;
-@@ -3308,7 +4910,146 @@ private:
+@@ -3308,7 +5004,146 @@ private:
                      std::string filepath = task.slot_action.filepath;
  
                      size_t nread = 0;
@@ -15595,7 +15807,7 @@ index 5fddbbf..2ba2446 100644
                          size_t n_packed = 0;
                          llama_tokens packed;
                          nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, nullptr, 0, &n_packed);
-@@ -3333,16 +5074,17 @@ private:
+@@ -3333,16 +5168,17 @@ private:
  
                          slot->prompt.clear();
                          slot->prompt.tokens = std::move(restored);
@@ -15617,7 +15829,7 @@ index 5fddbbf..2ba2446 100644
                      const int64_t t_end = ggml_time_us();
                      const double t_restore_ms = (t_end - t_start) / 1000.0;
  
-@@ -3829,6 +5571,8 @@ private:
+@@ -3829,6 +5665,8 @@ private:
  
                  slot.mem.seq_rm (slot.id, n_keep            , n_keep + n_discard);
                  slot.mem.seq_add(slot.id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard);
@@ -15626,7 +15838,7 @@ index 5fddbbf..2ba2446 100644
  
                  // add generated tokens to cache
                  // ref: https://github.com/ggml-org/llama.cpp/pull/16818#discussion_r2473269481
-@@ -3859,8 +5603,128 @@ private:
+@@ -3859,8 +5697,128 @@ private:
          std::vector<server_slot *> generating;
          std::vector<server_slot *> drafting;
  
@@ -15756,7 +15968,7 @@ index 5fddbbf..2ba2446 100644
              if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                  return;
              }
-@@ -3884,7 +5748,64 @@ private:
+@@ -3884,7 +5842,64 @@ private:
                  const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                  const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
  
@@ -15822,7 +16034,7 @@ index 5fddbbf..2ba2446 100644
  
                  if (n_draft_max > 0) {
                      GGML_ASSERT(slot.can_speculate());
-@@ -3899,6 +5820,7 @@ private:
+@@ -3899,6 +5914,7 @@ private:
                          }
                      } else {
                          GGML_ASSERT(slot.spec_i_batch.empty());
@@ -15830,7 +16042,7 @@ index 5fddbbf..2ba2446 100644
  
                          slot.spec_ckpt.update_pos(
                                  slot.prompt.n_tokens(),
-@@ -3913,7 +5835,8 @@ private:
+@@ -3913,7 +5929,8 @@ private:
  
                          const bool spec_reject = slot.use_spec_rejection();
  
@@ -15840,7 +16052,7 @@ index 5fddbbf..2ba2446 100644
                              /* .drafting = */ true,
                              /* .n_max    = */ n_draft_max,
                              /* .pos0     = */ slot.prompt.tokens.pos_next(),
-@@ -3924,12 +5847,29 @@ private:
+@@ -3924,12 +5941,29 @@ private:
                              /* .temp     = */ slot.task->params.sampling.temp,
                              /* .seed     = */ slot.task->params.sampling.seed,
                          };
@@ -15871,7 +16083,7 @@ index 5fddbbf..2ba2446 100644
  
          // generate the actual drafts (if any)
          if (!drafting.empty()) {
-@@ -3943,6 +5883,31 @@ private:
+@@ -3943,6 +5977,31 @@ private:
              auto & draft = slot.spec_draft;
              auto & ckpt  = slot.spec_ckpt;
  
@@ -15903,7 +16115,7 @@ index 5fddbbf..2ba2446 100644
              slot.stats.n_draft_tokens += draft.size();
  
              // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
-@@ -3970,6 +5935,8 @@ private:
+@@ -3970,6 +6029,8 @@ private:
                      //const int64_t t_start = ggml_time_us();
  
                      ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
@@ -15912,7 +16124,7 @@ index 5fddbbf..2ba2446 100644
  
                      //const int64_t t_total = ggml_time_us() - t_start;
                      //printf("checkpoint total: %f ms\n", t_total / 1000.0);
-@@ -3987,8 +5954,22 @@ private:
+@@ -3987,8 +6048,22 @@ private:
          });
  
          // update the batch with the sampled/drafted tokens
@@ -15935,7 +16147,7 @@ index 5fddbbf..2ba2446 100644
          });
  
          // process in chunks of params.n_batch
-@@ -3999,10 +5980,15 @@ private:
+@@ -3999,10 +6074,15 @@ private:
          auto & alora_disabled_id = batch.alora_disabled_id;
  
          // next, batch any pending prompts without exceeding n_batch
@@ -15952,7 +16164,7 @@ index 5fddbbf..2ba2446 100644
                  if (!add_ok || batch.size() >= n_batch) {
                      return; // batch is full, skip remaining slots
                  }
-@@ -4591,13 +6577,32 @@ private:
+@@ -4591,13 +6671,32 @@ private:
                      if (do_checkpoint) {
                          create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
                      }
@@ -15986,7 +16198,7 @@ index 5fddbbf..2ba2446 100644
      }
  
      // see https://github.com/ggml-org/llama.cpp/pull/29969
-@@ -4675,10 +6680,21 @@ private:
+@@ -4675,10 +6774,21 @@ private:
              n_empty_consecutive = 0;
          }
  
@@ -16012,7 +16224,7 @@ index 5fddbbf..2ba2446 100644
                  SRV_ERR("%s", "unsupported batch.has_embd + spec case\n");
                  throw std::runtime_error("unsupported batch.has_embd + spec case");
              }
-@@ -4693,6 +6709,50 @@ private:
+@@ -4693,6 +6803,50 @@ private:
          // note: the sync is done here too, so that the wait is also covered by the yield
          int ret = 0;
          queue_tasks.yield_to_queue([&]() {
@@ -16063,7 +16275,7 @@ index 5fddbbf..2ba2446 100644
              ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
              if (ret == 0 && has_output) {
                  llama_synchronize(ctx_tgt);
-@@ -4986,6 +7046,9 @@ private:
+@@ -4986,6 +7140,9 @@ private:
                          if (slot.ctx_dft) {
                              GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                          }
@@ -16073,7 +16285,7 @@ index 5fddbbf..2ba2446 100644
  
                          slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
  
-@@ -5018,6 +7081,31 @@ private:
+@@ -5018,6 +7175,31 @@ private:
              // update how many tokens out of those tested were accepted
              slot.stats.n_draft_accepted += n_accepted;
              slot.stats.n_draft_verif_steps += 1;
@@ -16106,7 +16318,7 @@ index 5fddbbf..2ba2446 100644
              auto & n_accepted_per_pos = slot.n_accepted_per_pos;
              if (n_accepted_per_pos.empty()) {
 diff --git a/tools/server/server-models.cpp b/tools/server/server-models.cpp
-index e2228b9..2c47627 100644
+index e2228b9..8154d25 100644
 --- a/tools/server/server-models.cpp
 +++ b/tools/server/server-models.cpp
 @@ -1,6 +1,20 @@
@@ -16143,6 +16355,39 @@ index e2228b9..2c47627 100644
  }
  
  void server_model_meta::update_caps(const common_params & base) {
+@@ -959,7 +979,8 @@ void server_models::load_models() {
+             auto it = final_presets.find(name);
+             if (it == final_presets.end()) {
+                 to_unload.push_back(name); // removed from source
+-            } else if (preset_options_for_compare(inst.meta.preset) != preset_options_for_compare(it->second)) {
++            } else if (preset_options_for_compare(inst.meta.preset) != preset_options_for_compare(it->second) ||
++                       inst.meta.preset.ppr_auto_discovered_draft != it->second.ppr_auto_discovered_draft) {
+                 to_unload.push_back(name); // preset changed
+             }
+         }
+@@ -1272,6 +1293,22 @@ void server_models::load(const std::string & name, const load_options & opts) {
+             const size_t eq = kv.find('=');
+             set_child_env(child_env, kv.substr(0, eq), eq == std::string::npos ? "" : kv.substr(eq + 1));
+         }
++#ifdef PPR_ON_DEMAND
++        {
++            std::string draft_opt;
++            const bool is_auto_draft =
++                inst.meta.preset.ppr_auto_discovered_draft &&
++                inst.meta.preset.get_option("LLAMA_ARG_SPEC_DRAFT_MODEL", draft_opt) &&
++                !draft_opt.empty();
++            if (is_auto_draft) {
++                set_child_env(child_env, "PPR_INTERNAL_AUTO_DRAFT", "1");
++            } else {
++                child_env.erase(std::remove_if(child_env.begin(), child_env.end(), [](const std::string & e) {
++                    return e.rfind("PPR_INTERNAL_AUTO_DRAFT=", 0) == 0;
++                }), child_env.end());
++            }
++        }
++#endif
+         child_env.push_back(std::string(SERVER_ENV_ROUTER_PORT) + "=" + std::to_string(base_params.port));
+ 
+         if (opts.role == SERVER_ROLE_DOWNLOAD) {
 diff --git a/tools/server/server-models.h b/tools/server/server-models.h
 index 07fa620..8b47555 100644
 --- a/tools/server/server-models.h

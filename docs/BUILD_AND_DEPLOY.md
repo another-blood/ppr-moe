@@ -1,6 +1,6 @@
 # 编译与部署说明
 
-本文档说明如何从源码构建 PPR-MoE（`v0.6.14`），并部署运行 `llama-server` 与 `llama-cli`。  
+本文档说明如何从源码构建 PPR-MoE（`v0.6.15`），并部署运行 `llama-server` 与 `llama-cli`。  
 当前引擎固定上游基线为 `llama.cpp b13362`（见 [scripts/llama-pin.env](../scripts/llama-pin.env)），默认主线严格维持 **`0 ggml/` diff**（全部 10 份可选编译期 `PPR_GGML_EXT` 扩展严守 `0 ggml/include/ggml.h` diff 并配编译期 ABI 守卫），全平台零 SQLite3 / OpenSSL 外部依赖。
 
 ---
@@ -155,7 +155,7 @@ PPR_EXPERTS=1 PPR_AUTO_OPT=on \
   --host 127.0.0.1 --port 8080
 ```
 
-- `--ppr-preset balanced`（默认 `--spec-auto auto`）自动探测 `eagle3` 头元数据并串联 `ngram-mod,draft-eagle3`；不兼容目标模型时 `auto` 自动跳过并顺延至内置 `draft-mtp` 或 `ngram-mod`（显式 `--spec-auto on` 严格 fail-closed 报错退出）；预算不足时按两阶段退让（Stage 1 卸 EAGLE-3 保 `ngram-mod`，Stage 2 退让全部投机切入分级 KV）。
+- `--ppr-preset balanced`（默认 `--spec-auto auto`）自动探测 `eagle3` 头元数据并串联 `ngram-mod,draft-eagle3`（显式 `-md` 优先外挂头，而 `-hf`/`--models-dir` 自动发现的 sidecar 在目标自带 NextN 时优先让位内置 MTP；`--models-dir` 多 sidecar 按 `mtp- > dspark- > dflash- > eagle3-` 排序）；不兼容目标模型时 `auto` 自动跳过并顺延至内置 `draft-mtp` 或 `ngram-mod`（显式 `--spec-auto on` 严格 fail-closed 报错退出）；预算不足时按三阶退让（外挂 Draft → 轻量内置 `draft-mtp` → 0-VRAM `ngram-mod` → 退让全部投机切入分级 KV）。
 - 仅在传入与目标模型架构/隐藏维/词表匹配的 EAGLE-3 权重时启用；`-ngld 0` 可将 EAGLE-3 主体放在 CPU（共享目标 `output.weight` 的 GPU-0 logits 缓冲已纳入次级显存预留）。
 
 ### 3.5 Android 移动端（Adreno Vulkan / ARM64 CPU）
@@ -232,7 +232,7 @@ PPR_EXPERTS=1 PPR_AUTO_OPT=on PPR_PRESET=balanced \
 | `PPR_KV_SPILL_DIRECT_IO` | `kv-spill-direct-io` | `off \| on \| auto`（兼容 `0 \| 1`） | `off` | 可选 4 KiB 对齐 `O_DIRECT` + `FS_NOCOW_FL` 冷 KV 换页（贯通 Prompt Cache 与 M3-2 B3 Arena；不支持时自动回退缓冲 I/O） |
 | `PPR_KV_B3_WARM_DTYPE` / `PPR_KV_PINNED_SCRATCH` | `kv-b3-warm-dtype` / — | `auto\|f16\|q8_0\|quant_ext` / `1\|0` | `auto` / `1`（独显） | M3-2 GPU Warm Cache 存储精度（编入 `{hip,cuda}:kv_quant_warm` 时 `auto` 优选 `quant_ext` `-78.1%` VRAM + 融合 Gather；`q8_0` 0-diff 省 `-46.9%` VRAM）与独显 `<= 16 MiB` 锁页暂存开关 |
 | `PPR_AOS_CACHE` / `PPR_AOS_VERIFY` | `aos-cache` / `aos-verify` | `auto \| off \| <path>` / `auto \| full` | `auto` / `auto` | 离线 4 KiB 对齐 AoS 只读侧车（`PPRAOS01 v2`）；`auto` 自动探测同路径 `.ppr-aos` 并校验头/分片纳秒身份/目录尾部 SHA-256 与运行期逐角色 64-bit XXH64，任意损坏或源 GGUF 篡改透明回退源 GGUF；纯 CPU `-ngl 0` 自动跳过 |
-| `PPR_SPEC_AUTO` | `spec-auto`（`llama-server` CLI：`--spec-auto`） | `off \| auto \| on` | `off`（`balanced` 下 `auto`） | 自动投机选型/串联（`ngram-mod` / `draft-mtp` / 兼容 EAGLE-3 头时的 `draft-eagle3` / `draft-simple`），含前后置兼容性门禁、元数据驱动显存估算、多并发 `n_batch` 限额、`seq_rm/cp/shift` 同步与两阶段 KV 退让 |
+| `PPR_SPEC_AUTO` | `spec-auto`（`llama-server` CLI：`--spec-auto`） | `off \| auto \| on` | `off`（`balanced` 下 `auto`） | 自动投机选型/串联（`ngram-mod` / `draft-mtp` / 兼容 EAGLE-3 头时的 `draft-eagle3` / `draft-simple`）：显式 `-md` 优先外挂 Draft、隐式自动发现让位内置 MTP，含前后置兼容性门禁、元数据驱动显存估算、多并发 `n_batch` 限额、`seq_rm/cp/shift` 同步与三阶 KV 退让 |
 | `PPR_SPEC_ADAPTIVE_D` / `PPR_SPEC_SLEEP_MODE` | `spec-adaptive-d` / —（`SLEEP_MODE` 仅环境变量） | `auto \| on \| off` | `auto` | MoE 分页自适应投机步长 `D` 与逐 slot `D=0` 休眠/唤醒控制 |
 | `PPR_HETERO_VRAM_POLICY` | `hetero-vram-policy` | `auto \| lru \| freq`（别名 `2q`） | `auto`（`auto-opt off` 时 `lru`） | VRAM 专家槽替换策略（`auto`：`>= 20%` 驻留走 $O(1)$ S3-FIFO `freq` + 分层 Prefill→Decode 频次归一化，`< 20%` 走 `lru`） |
 | `PPR_HETERO_COLD_CPU` | `hetero-cold-cpu` | `auto \| on \| off` | `auto`（`auto-opt off` 时 `off`） | Type C 独显小批量 3-Role `SILU` 冷专家 CPU 协作（设 `off` 仅关 Cold-CPU 协作；整体无损精确请用 `--ppr-preset exact` 并核对 `[ppr-numeric]`） |
