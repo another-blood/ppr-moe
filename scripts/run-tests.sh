@@ -22,6 +22,8 @@ if [[ -z "$build_dir" ]]; then
         "$project/build/vulkan/ondemand/cmake" \
         "$project/build/hip/ondemand/cmake" \
         "$project/build/b13362-vulkan/ondemand/cmake" \
+        "$project/build/b13362-macos-metal/ondemand/cmake" \
+        "$project/build/macos-metal/ondemand/cmake" \
         "$project/build/b13362-cpu-v0617-clean/ondemand/cmake"; do
         if [[ -f "$cand/CMakeCache.txt" ]]; then
             cand_commit=$(awk -F= '/^PPR_ENGINE_COMMIT:/{print $2; exit}' "$cand/CMakeCache.txt")
@@ -39,18 +41,53 @@ if [[ -z "$build_dir" || ! -f "$build_dir/CMakeCache.txt" ]]; then
     exit 2
 fi
 
+ppr_nproc() {
+    if command -v nproc >/dev/null 2>&1; then
+        nproc
+    elif command -v sysctl >/dev/null 2>&1; then
+        sysctl -n hw.ncpu
+    else
+        echo 4
+    fi
+}
+
+cmake_bin=${CMAKE_EXECUTABLE:-}
+if [[ -z "$cmake_bin" ]]; then
+    for cand in "$(command -v cmake 2>/dev/null || true)" \
+                /opt/homebrew/bin/cmake /usr/local/bin/cmake \
+                "$HOME/tools/cmake/CMake.app/Contents/bin/cmake" \
+                /Applications/CMake.app/Contents/bin/cmake; do
+        if [[ -n "$cand" && -x "$cand" ]]; then
+            cmake_bin=$cand
+            break
+        fi
+    done
+fi
+if [[ -z "$cmake_bin" ]]; then
+    echo "cmake not found; install CMake or set CMAKE_EXECUTABLE" >&2
+    exit 2
+fi
+ctest_bin="$(dirname -- "$cmake_bin")/ctest"
+if [[ ! -x "$ctest_bin" ]]; then
+    ctest_bin=$(command -v ctest 2>/dev/null || true)
+fi
+if [[ -z "$ctest_bin" || ! -x "$ctest_bin" ]]; then
+    echo "ctest not found next to $cmake_bin or in PATH" >&2
+    exit 2
+fi
+
 run_ctest_normal() {
     echo "=== [normal] Configuring & running PPR CTest suite in $build_dir ==="
-    cmake -S "$project" -B "$build_dir" -DPPR_BUILD_TESTS=ON
-    cmake --build "$build_dir" --target \
+    "$cmake_bin" -S "$project" -B "$build_dir" -DPPR_BUILD_TESTS=ON
+    "$cmake_bin" --build "$build_dir" --target \
         ppr_test_runtime_config \
         ppr_test_spec_and_batch_controls \
         ppr_test_kv_budget_and_elastic \
         ppr_test_kv_b3_and_spill \
         ppr_test_streaming_kv \
         ppr_test_aos_and_hotspot \
-        --parallel "$(nproc)"
-    ctest --test-dir "$build_dir" --output-on-failure
+        --parallel "$(ppr_nproc)"
+    "$ctest_bin" --test-dir "$build_dir" --output-on-failure
 }
 
 run_sanitizer_mode() {
@@ -116,16 +153,16 @@ run_sanitizer_mode() {
         bn=$(basename "$s" .cpp)
         local extra=()
         [[ "$bn" == "kv_b3_codec" ]] && extra=(-O3)
-        c++ -std=c++17 -Wall -Wextra -Wpedantic $flags "${extra[@]}" "${inc[@]}" -c "$s" -o "$out_dir/${bn}.o" &
+        c++ -std=c++17 -Wall -Wextra -Wpedantic $flags ${extra[@]+"${extra[@]}"} "${inc[@]}" -c "$s" -o "$out_dir/${bn}.o" &
         pids+=($!)
         objs+=("$out_dir/${bn}.o")
-        if [[ ${#pids[@]} -ge $(nproc) ]]; then
+        if [[ ${#pids[@]} -ge $(ppr_nproc) ]]; then
             wait "${pids[0]}"
             pids=("${pids[@]:1}")
         fi
     done
     local pid
-    for pid in "${pids[@]}"; do
+    for pid in ${pids[@]+"${pids[@]}"}; do
         wait "$pid"
     done
     local lib="$out_dir/libppr_san.a"
@@ -144,7 +181,11 @@ run_sanitizer_mode() {
             "$ggml_base_lib" -Wl,-rpath,"$lib_dir" -lpthread -ldl \
             -o "$out_dir/$bn"
         if [[ "$tag" == "asan" ]]; then
-            ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 "$out_dir/$bn"
+            if [[ "$(uname -s)" == "Darwin" ]]; then
+                ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 "$out_dir/$bn"
+            else
+                ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 "$out_dir/$bn"
+            fi
         else
             TSAN_OPTIONS=halt_on_error=1 "$out_dir/$bn"
         fi
