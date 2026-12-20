@@ -920,4 +920,139 @@ ExternalDraftVramEstimate estimate_external_draft_vram(
     return out;
 }
 
+SpecConcurrencyGateMode parse_spec_concurrency_gate_mode(
+    const char * s,
+    SpecConcurrencyGateMode fallback) noexcept {
+    if (!s || s[0] == '\0') {
+        return fallback;
+    }
+    if (std::strcmp(s, "auto") == 0 || std::strcmp(s, "AUTO") == 0) {
+        return SpecConcurrencyGateMode::auto_select;
+    }
+    if (std::strcmp(s, "on") == 0 || std::strcmp(s, "ON") == 0 ||
+        std::strcmp(s, "1") == 0 || std::strcmp(s, "true") == 0) {
+        return SpecConcurrencyGateMode::on;
+    }
+    if (std::strcmp(s, "off") == 0 || std::strcmp(s, "OFF") == 0 ||
+        std::strcmp(s, "0") == 0 || std::strcmp(s, "false") == 0) {
+        return SpecConcurrencyGateMode::off;
+    }
+    return fallback;
+}
+
+SpecConcurrencyGateDecision evaluate_spec_concurrency_gate(
+    const SpecConcurrencyGateInput & in) noexcept {
+    SpecConcurrencyGateDecision out{};
+    out.n_max = in.user_n_max;
+    out.n_max_ngram = in.user_n_max_ngram;
+    out.n_max_model = in.user_n_max_model;
+
+    if (in.mode == SpecConcurrencyGateMode::off || in.user_n_max <= 0 || in.active_gen_slots <= 1U) {
+        return out;
+    }
+    if (in.mode == SpecConcurrencyGateMode::auto_select && in.n_expert < 32U) {
+        // Dense models and tiny-expert MoEs reuse weights cleanly across small batches.
+        return out;
+    }
+
+    auto cap_bucket = [](std::int32_t cur, std::int32_t lim) noexcept -> std::int32_t {
+        if (cur == 0 || lim <= 0) {
+            return 0;
+        }
+        return (cur > 0) ? std::min(cur, lim) : lim;
+    };
+
+    // High concurrency (S >= 3 on sparse MoE): bypass new speculative drafts completely so
+    // verify batch stays at S tokens instead of S*(1+D) expert-fanout saturation.
+    if (in.active_gen_slots >= 3U) {
+        out.gated = true;
+        out.skipped = true;
+        out.n_max = 0;
+        out.n_max_ngram = 0;
+        out.n_max_model = 0;
+        return out;
+    }
+
+    // Medium concurrency (S == 2 on sparse MoE):
+    // Keep verify batch modest (<= 2*(1+2) = 6 tokens) while still amortizing any active
+    // draft-mtp / draft-model catch-up cost instead of paying catch-up with 0 draft return.
+    if (in.has_ngram && in.has_model_draft) {
+        const std::int32_t eff_user_ng = (in.user_n_max_ngram >= 0) ? in.user_n_max_ngram : in.user_n_max;
+        const std::int32_t eff_user_md = (in.user_n_max_model >= 0) ? in.user_n_max_model : in.user_n_max;
+        const std::int32_t ng_lim = cap_bucket(eff_user_ng, 2);
+        const std::int32_t md_lim = cap_bucket(eff_user_md, 2);
+        const std::int32_t eff_lim = std::max(ng_lim, md_lim);
+        const std::int32_t new_max = (eff_lim == 0) ? 0 : std::min(in.user_n_max, eff_lim);
+        out.n_max_model = md_lim;
+        out.n_max_ngram = ng_lim;
+        out.n_max = new_max;
+        out.gated = (out.n_max < in.user_n_max) ||
+                    (out.n_max_model < eff_user_md) ||
+                    (out.n_max_ngram < eff_user_ng);
+        out.skipped = (out.n_max == 0);
+        return out;
+    }
+
+    if (in.has_model_draft) {
+        const std::int32_t eff_user_md = (in.user_n_max_model >= 0) ? in.user_n_max_model : in.user_n_max;
+        const std::int32_t md_lim = cap_bucket(eff_user_md, 2);
+        const std::int32_t new_max = (md_lim == 0) ? 0 : std::min(in.user_n_max, md_lim);
+        out.n_max_model = md_lim;
+        out.n_max = new_max;
+        out.gated = (out.n_max < in.user_n_max) || (out.n_max_model < eff_user_md);
+        out.skipped = (out.n_max == 0);
+        return out;
+    }
+
+    // Zero-cost ngram only (or fallback non-model drafter).
+    const std::int32_t eff_user_ng = (in.user_n_max_ngram >= 0) ? in.user_n_max_ngram : in.user_n_max;
+    const std::int32_t ng_lim = cap_bucket(eff_user_ng, 2);
+    const std::int32_t new_max = (ng_lim == 0) ? 0 : std::min(in.user_n_max, ng_lim);
+    out.n_max_ngram = ng_lim;
+    out.n_max = new_max;
+    out.gated = (out.n_max < in.user_n_max) || (out.n_max_ngram < eff_user_ng);
+    out.skipped = (out.n_max == 0);
+    return out;
+}
+
+std::int32_t compute_mixed_batch_prefill_limit(
+    const char * mode_str,
+    std::int32_t n_batch,
+    std::int32_t n_ubatch,
+    std::int32_t current_batch_size,
+    bool         has_active_decode) noexcept {
+    if (n_batch <= 0) {
+        return n_batch;
+    }
+    if (!has_active_decode || current_batch_size <= 0) {
+        // Pure prefill iteration: preserve full n_batch.
+        return n_batch;
+    }
+    if (!mode_str || mode_str[0] == '\0' ||
+        std::strcmp(mode_str, "auto") == 0 || std::strcmp(mode_str, "AUTO") == 0) {
+        if (n_ubatch > 0 && n_batch > n_ubatch) {
+            if (current_batch_size < n_ubatch) {
+                return n_ubatch;
+            }
+            const long long next_ub = static_cast<long long>(current_batch_size) + static_cast<long long>(n_ubatch);
+            return (next_ub >= static_cast<long long>(n_batch)) ? n_batch : static_cast<std::int32_t>(next_ub);
+        }
+        return n_batch;
+    }
+    if (std::strcmp(mode_str, "off") == 0 || std::strcmp(mode_str, "OFF") == 0 ||
+        std::strcmp(mode_str, "0") == 0 || std::strcmp(mode_str, "false") == 0) {
+        return n_batch;
+    }
+    char * end = nullptr;
+    const long long parsed = std::strtoll(mode_str, &end, 10);
+    if (end == mode_str || *end != '\0' || parsed <= 0) {
+        return n_batch;
+    }
+    const long long limit = static_cast<long long>(current_batch_size) + parsed;
+    if (limit >= static_cast<long long>(n_batch)) {
+        return n_batch;
+    }
+    return static_cast<std::int32_t>(limit);
+}
+
 } // namespace ppr

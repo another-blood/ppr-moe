@@ -601,7 +601,7 @@ HeteroExperts::HeteroExperts(std::shared_ptr<const ExpertSource> source,
         normalize_pinned_sync_env(rt);
 
         // Enforce explicit GPU backend preference (e.g. PPR_BACKEND=metal / cuda / hip / vulkan)
-        // consistently across llama-server, llama-cli, and ppr-replay before allocating any resources.
+        // consistently across llama-server and llama-cli before allocating any resources.
         if (rt.backend != BackendPreference::auto_select && rt.backend != BackendPreference::cpu) {
             auto backend_matches = [](BackendPreference want, const std::string & bname) -> bool {
                 switch (want) {
@@ -2572,7 +2572,7 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
 
             // Authoritative EnvClass resolution from final measured per-device VRAM budget,
             // cgroup-aware host memory availability, and explicit HS budget (shared across
-            // ppr-replay and native llama-cli/llama-server).
+            // native llama-cli and llama-server).
             // When PprHostBudgetBroker is bound, use its single pre-init available RAM sample
             // rather than re-reading live MemAvailable (immune to pretouch=false unfaulted pages).
             const std::optional<std::uint64_t> mem_avail_opt = host_budget_broker_
@@ -2606,6 +2606,30 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                 } else {
                     env_policy_reason_ = "cpu_fallback";
                 }
+            }
+            {
+                ProfileValidationContext pm_ctx;
+                pm_ctx.arch = source_->architecture();
+                pm_ctx.layers = source_->layers();
+                pm_ctx.experts = source_->experts();
+                pm_ctx.top_k = source_->top_k();
+                pm_ctx.env_class = env_class_;
+                pm_ctx.topology = all_strong_uma_
+                    ? DeviceTopologyClass::strong_uma_gpu
+                    : DeviceTopologyClass::discrete_gpu;
+                if (!devices_.empty()) {
+                    const std::string & bname = devices_[0].device_info.backend_name;
+                    if (ascii_contains_icase(bname, "vulkan")) {
+                        pm_ctx.backend = BackendPreference::vulkan;
+                    } else if (ascii_contains_icase(bname, "rocm") || ascii_contains_icase(bname, "hip")) {
+                        pm_ctx.backend = BackendPreference::hip;
+                    } else if (ascii_contains_icase(bname, "cuda")) {
+                        pm_ctx.backend = BackendPreference::cuda;
+                    } else if (ascii_contains_icase(bname, "mtl") || ascii_contains_icase(bname, "metal")) {
+                        pm_ctx.backend = BackendPreference::metal;
+                    }
+                }
+                validate_server_profile_matches(pm_ctx);
             }
 
             const bool allow_hs = !all_strong_uma_ || uma_host_hs_override_;

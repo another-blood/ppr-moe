@@ -1,6 +1,6 @@
 # 测试与验证结果
 
-本文档汇总当前主线 `v0.6.15`（基于 `llama.cpp b13362`，默认主线严格 `0 ggml/` diff；标注可选 `ggml-ext` 扩展处共 10 份均严守 `0 ggml/include/ggml.h` diff 并配编译期 ABI 守卫）在多平台硬件配置上的数值一致性、长上下文召回（NIAH）、并发稳定性与吞吐实测结果。说明中仅保留无品牌的硬件芯片型号、内存/显存容量及操作系统类型与版本，已剥离整机/厂商/平台品牌、设备标识、网络地址与本地路径。
+本文档汇总当前主线 `v0.6.17`（基于 `llama.cpp b13362`，默认主线严格 `0 ggml/` diff；标注可选 `ggml-ext` 扩展处共 14 份均严守 `0 ggml/include/ggml.h` diff 并配编译期 ABI 守卫）在多平台硬件配置上的数值一致性、长上下文召回（NIAH）、并发稳定性与吞吐实测结果。说明中仅保留无品牌的硬件芯片型号、内存/显存容量及操作系统类型与版本，已剥离整机/厂商/平台品牌、设备标识、网络地址与本地路径。
 
 ---
 
@@ -20,7 +20,7 @@
 
 1. **构建、差异与内存安全门禁**：
    - 默认构建在全部平台均通过 `reference_tree:ggml == tree:ggml` 校验（严格 **`0 ggml/` diff**）；全部可选 `ggml-ext` 扩展均通过 **`0 ggml/include/ggml.h` diff** 校验。
-   - 核心单元、并发、满盘/慢盘换页、4K `O_DIRECT`、AoS 侧车、弹性 KV、原生稀疏 `Streaming KV`（含中断排空与 `NOW/AHEAD` 故障注入）、ARM64 UMA 头寸/拆槽、轻量 EAGLE-3 `--spec-auto` 门禁/显存核算及跨矩阵安全回归在 `Ubuntu 26.04.1 LTS`（4 KiB 页）与 `macOS 15.8`（16 KiB 页）通过 **Normal**、**ASan + UBSan (+ LSan)** 与 **TSan** 三档检查（`v0.6.12` **57/57** + `v0.6.13` **12/12** + `v0.6.14` **15/15** 三模回归 + `-Wl,--wrap=pwritev` 故障注入 + 521/521 编解码几何黄金单测全绿，`-Wall -Wextra -Werror` 零告警），零数据竞争、零越界访问、零内存泄漏。
+   - 核心单元、并发、满盘/慢盘换页、4K `O_DIRECT`、AoS 侧车、弹性 KV、原生稀疏 `Streaming KV`（含多槽 `-np > 1 --kv-unified`、中断排空与 `NOW/AHEAD` 故障注入）、Stage 2A 并发共享 Exact-LRU、ARM64 UMA 头寸/拆槽、轻量 EAGLE-3 `--spec-auto` 门禁/显存核算、并发投机门控与混批封顶在 `Ubuntu 26.04.1 LTS`（4 KiB 页）与 `macOS 15.8`（16 KiB 页）通过 **Normal**、**ASan + UBSan (+ LSan)** 与 **TSan** 三档检查（含 `v0.6.17` 随仓 6 套零模型 CTest 套件 `scripts/run-tests.sh --all-sanitizers` **18/18**、`v0.6.12` **57/57**、`v0.6.13` **12/12**、`v0.6.14` **15/15** 三模回归 + `-Wl,--wrap=pwritev` 故障注入 + 521/521 编解码几何黄金单测全绿，`-Wall -Wextra -Werror` 零告警），零数据竞争、零越界访问、零内存泄漏。
 2. **可审计数值合同（`[ppr-numeric]`）**：
    - **同后端精确档**（`--ppr-preset exact` / `PPR_PRESET=exact`，`kv_exact=1`、`cold_cpu=0`）：在**同后端、相同有效 KV 类型、微批、线程及 token 轨迹**的已验证配置下（纯 CPU 需同时加 `--no-repack`），全词表原始 logits 与原生 `llama.cpp` 参考基线达成 **100% 原始 SHA-256 逐字节一致**（`bit_diffs = 0`, `max_abs_diff = 0.0`, `cos = 1.0`）。
    - **Type C 低覆盖 Cold-CPU 协作档**：不做舍入后“达标”表述，直接如实报告未舍入 `min_cosine`、argmax 一致数与非有限值计数（`0 non-finite`）。
@@ -42,7 +42,23 @@
 
 ---
 
-## 4. `v0.6.6`–`v0.6.15` 跨平台实测吞吐与功能基线
+## 4. `v0.6.6`–`v0.6.17` 跨平台实测吞吐与功能基线
+
+### 4.0a `v0.6.16`–`v0.6.17` 高并发治理、Stage 2A/延迟追赶、多槽 Streaming KV 与 4 项 GPU 扩展实测增益
+
+在 Env-1（Ryzen AI Max+ 395 / Radeon 8060S 128 GiB UMA，Vulkan + ROCm 7.1 `gfx1151` HIP）与 Env-2（RX 7900 XT 20 GiB VRAM + 96 GiB RAM，ROCm 7.1 `gfx1100` HIP，全 11/11 轮 100ms 采样 DRM 严格 `< 19,200 MiB`）完成同口径实机对照：
+
+| 平台与项目 | 模型与场景 | 基线表现 | 最新实测表现 | 收益与一致性核验 |
+|---|---|---|---|---|
+| **Env-1 HIP `hip:fattn_kv_rows` WMMA `MMA_F16` Prefill** | `35B-A3B QSA` `16K Q8_0` | `core-0diff`: `612.08 pp / 28.49 tg`（旧扩展 `445.5 pp`） | **`698.87 pp / 37.63 tg`** | **`PP +14.2%`**（较旧 **`+56.9%`**）、**`TG +32.1%`**，`use_kv_rows=false` 常规核零改动 |
+| **Env-1 Vulkan 并发投机门控 + `S>=3` `draft-mtp` 延迟追赶 + 混批封顶** | `35B-A3B QSA` `S=4` 并发 / `4→1` 长尾 / 混批 `ITL MAX` | `S=4` 无延迟追赶 `76.27 agg`（`off`: `71.8`）；混批 `ITL MAX 3.27 s` | **`S=4 94.00 agg`**（墙钟 `7.745s → 6.133s`）；混批 `ITL MAX 0.99 s` | **`S=4 +23.2%`**（较 `off +34.6%`），`4→1` 恢复 MTP Draft `47/72 = 65.3%`；`prompt_cache` `data_spec` 命中 `pcache_match=(True, True)`；`ITL MAX` **`-69.8%`** |
+| **Env-1 Vulkan `vulkan:inkling2_fusion`（`VEC4`/`MAX_T=8`）& `vulkan:mmid_small_batch`** | `Inkling-2-Mini` B1 & B4 / `35B-A3B` B1 & B4 | `Inkling-2`: `B1 279.25 pp / 29.36 tg`，`B4 60.43 agg`；`35B`: `B4 101.40 agg` | `Inkling-2`: **`B1 330.46 pp / 35.55 tg`**、**`B4 69.42 agg`**；`35B`: **`B4 103.69 agg`** | `Inkling-2` **`B1 TG +21.1% / PP +18.3% / B4 +14.9%`**（`0/0` 图重分配，B1 精确一致）；`35B` B4 **`+2.3%`**（B1 精确一致） |
+| **Env-1 Vulkan `vulkan:kv_quant_warm`（纯 Vulkan 1.1）** | `30B-A3B` 16K `M3-2 q3_ppr`（`W=16`） | `F16` Warm：`132.00 MiB`，`64/128-tok`: `32.85 / 35.59 tg` | **`quant_ext`**：**`28.88 MiB (-78.1% / 4.57×)`**，**`39.43 / 45.39 tg`** | 48/48 层全命中，64/128-tok TG **`+20.0% / +27.5%`** |
+| **Env-1 Vulkan Stage 2A 并发共享 Exact-LRU + Prefill 末尾预热** | `30B-A3B` 16K `M3-2 q3_ppr`（`W=0 vs 24 vs 32`） | `W=0`: `19.60 tg` | `W=24`: **`21.25 tg (+8.4%)`**；`W=32`: **`22.07 tg (+12.6%)`** | `std::shared_mutex` 并发读者 + 原子 Exact-LRU + 批量 `memcpy`，**100% 逐位一致** |
+| **Env-1 HIP `hip:fattn_bias_scan_mask` & `hip:rdna3_mmvq` 外提** | `Inkling-2-Mini` 非均衡 4 并发 Q8 / F16 KV | `Q8: 47.10` / `F16: 45.78`；旧 `mmvq`: `54.04 agg` | **`Q8: 52.38 (+11.2%)`** / **`F16: 52.05 (+13.7%)`**；外提后 **`62.66 agg (+16.0%)`** | 100% 精确一致，`0/0` 图重分配；HIP 混批 `ITL MAX` 降 **`-73.7%`** |
+| **Env-2 HIP `hip:rdna3_mmvq` & 多槽 Streaming KV & `Inkling-2` 4 并发** | `30B-A3B` B1/B4；`35B-A3B` `-np 2 --kv-unified` 8K×2；`Inkling-2` 非均衡 4 并发 | `30B core-0diff`: `B1 105.14 / B4 183.99 agg` | `30B`: **`B1 117.93 (+12.2%) / B4 215.68 (+17.2%)`**；`35B` `-np 2` 双 8K 并发零溢出（释放后单路 `316.99 pp / 55.84 tg`）；`Inkling-2`: **`90.42 agg`（0 重分配）** | 全 11/11 轮 DRM 峰值 **`18,508.8–19,189 MiB < 19,200 MiB`**；`30B` B1 精确一致、`35B` 释放后单路 100% 逐字一致 |
+
+> **未测硬件如实说明**：`v0.6.17` 本轮验证在 Env-1 与 Env-2 真机完成；Env-3（CUDA `2 × T4`）、Env-4（M2 16 GiB Metal）、Env-5（Adreno 735）及真实社区 EAGLE-3 权重因设备离线/无实权，维持既有 `v0.6.13`–`v0.6.15` 验证基线并留待在线后补验。
 
 ### 4.0 `v0.6.9`–`v0.6.12` 原生块稀疏 `Streaming KV`、`hip:fattn_kv_rows`、`hip:rdna3_mmvq` 与独显上限调优实测增益
 
@@ -133,4 +149,4 @@
   - 需保持默认 `safe_ubatch = 8` 与 `-fa auto` F16 FA 护栏（`n_tokens > 8` 会切入含 22 处 `unpack8` 的 `mul_mm_funcs.glsl` 及易编译失败的 `mul_mm.comp`）；
   - 默认 `core-0diff` 下 `Q4_0` / `IQ4_NL` / `F16` / `F32` 可直跑 Vulkan；启用可选 `PPR_GGML_EXT=vulkan:adreno_q4k`（`v0.6.7` 升级至 `ABI 2`）可统一修复 `Q4_K` / `Q6_K` / `Q8_0` / `Q2_K` / `Q3_K` / `Q5_K` / `IQ4_XS` 与 `Q8_0` FA 并闭合 `NUM_COLS=1..8`；未启用该扩展时启动会按最终设备放置显式告警受影响张量，建议启用扩展或改用 `-ngl 0` ARM64 CPU。
 - **并行与覆盖限制**：多卡支持按层切分（`-sm layer`）；`-sm tensor` / `-sm row`、自定义 `-ot` 与 `--override-kv` 会显式 fail-closed 拒绝。
-- **上游 `b13362` EAGLE-3 边界**：`-fit on` 无分配阶段跳过共享权重 EAGLE-3（由 PPR `plan_kv_auto` 负责显存预留）；多卡 `-sm layer` 拆分外挂头为保守估算；纯注意力 `prompt_cache` 不持久化 EAGLE-3 延迟边界 `data_spec`（`prompt_load` 自动安全失效）；`gfx1100` 默认 `core-0diff`（未启 `hip:rdna3_mmvq`）下 `Q4_K B=2..4` 存在上游 LLVM 21 非确定性竞争。
+- **上游 `b13362` EAGLE-3 边界**：`-fit on` 无分配阶段跳过共享权重 EAGLE-3（由 PPR `plan_kv_auto` 负责显存预留）；多卡 `-sm layer` 拆分外挂头为保守估算（`v0.6.17` 已支持 `prompt_cache` `data_spec` 内存与 Tier-3 `"PSPC"` 持久化）；`gfx1100` 默认 `core-0diff`（未启 `hip:rdna3_mmvq`）下 `Q4_K B=2..4` 存在上游 LLVM 21 非确定性竞争。

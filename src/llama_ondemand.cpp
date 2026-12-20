@@ -114,6 +114,17 @@ CpuExperts::CpuExperts(std::shared_ptr<const ExpertSource> source, CpuExpertConf
     merge_opt(direct_opts.slot_pool.stats_out, config.slot_pool.stats_out);
     const RuntimeOptions merged_opts = merge_runtime_options(scoped_opts, direct_opts);
     const auto resolved = resolve_runtime_config(merged_opts, /*resolve_io_backend=*/true);
+    {
+        ProfileValidationContext pm_ctx;
+        pm_ctx.arch = source_->architecture();
+        pm_ctx.layers = source_->layers();
+        pm_ctx.experts = source_->experts();
+        pm_ctx.top_k = source_->top_k();
+        pm_ctx.env_class = EnvClass::cpu_fallback;
+        pm_ctx.backend = BackendPreference::cpu;
+        pm_ctx.topology = DeviceTopologyClass::cpu_only;
+        validate_server_profile_matches(pm_ctx);
+    }
 
     prefill_cs_retain_ = resolved.prefill_cs_retain;
     prefill_double_buffer_ = resolved.prefill_double_buffer;

@@ -26,7 +26,7 @@ struct HostBudgetPlanInput {
     std::uint64_t uma_shared_vram_bytes = 0;     // On Type B UMA: GPU CS allocated from shared physical RAM
 
     bool ppr_active = false;
-    bool has_prompt_cache = true;                // false for llama-cli / ppr-replay / decision model
+    bool has_prompt_cache = true;                // false for llama-cli / decision model
     KvOffloadMode kv_mode = KvOffloadMode::tier_a;
 
     std::int32_t requested_cache_ram_mib = 8192; // llama-server --cache-ram (-1 = unlimited, 0 = off)

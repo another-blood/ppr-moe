@@ -1,0 +1,27 @@
+diff --git a/ggml/include/ggml-cuda.h b/ggml/include/ggml-cuda.h
+index 1cd81ee..4c67b7b 100644
+--- a/ggml/include/ggml-cuda.h
++++ b/ggml/include/ggml-cuda.h
+@@ -3,6 +3,9 @@
+ #include "ggml.h"
+ #include "ggml-backend.h"
+ 
++// PPR optional HIP FlashAttention bias_indexed multi-stream scan_mask extension (ggml-ext/backends/hip/fattn-bias-scan-mask.patch)
++#define GGML_PPR_EXT_HIP_FATTN_BIAS_SCAN_MASK_ABI 1
++
+ #ifdef  __cplusplus
+ extern "C" {
+ #endif
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index a4f7d86..f7b72d1 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -916,7 +916,7 @@ void launch_fattn(
+     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
+     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
+     // The scan reads ncols1 mask rows per tile, including the last tile.
+-    const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
++    const bool scan_mask = (!bias_indexed || Q->ne[3] > 1) && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
+         n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
+     if (scan_mask) {
+         const int64_t s31 = mask->nb[1] / sizeof(half2);

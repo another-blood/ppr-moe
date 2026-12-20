@@ -394,6 +394,8 @@ struct RuntimeOptions {
     std::optional<bool> l1l2_antipingpong;
     std::optional<std::string> spec_adaptive_d;         // "auto" | "on" | "off"
     std::optional<std::string> spec_auto;               // v0.6.6: "off" | "auto" | "on" (startup auto speculative selection/chaining)
+    std::optional<std::string> spec_concurrency_gate;   // v0.6.16: "auto" | "on" | "off" (multi-slot MoE speculative gating)
+    std::optional<std::string> mixed_batch_prefill_cap; // v0.6.16: "auto" | "off" | "<positive_int>" (decode-priority mixed-batch prefill cap)
     std::optional<std::string> slot_sched_expert_aware; // "auto" | "on" | "off"
     std::optional<bool> pinned_sync;                    // HIP / verified CUDA ABI 3 pinned epoch sync
 
@@ -416,6 +418,7 @@ struct RuntimeConfigLayers {
     LayeredRuntimeOptions config_dir; // Layer 4: --config-dir files (ASCII lexicographical order)
     std::string config_dir_path;
     std::vector<std::string> loaded_files;
+    std::vector<ProfileMatchSpec> profile_matches;
 };
 
 struct EnvClassificationInput {
@@ -574,7 +577,9 @@ struct ResolvedRuntimeConfig {
     bool l1l2_antipingpong = true;                                  // Step 1: L1<->L2 S3-FIFO anti-pingpong
     std::string spec_adaptive_d = "auto";                           // Step 4: auto | on | off
     std::string spec_auto = "off";                                  // v0.6.6: off | auto | on (balanced/throughput -> auto; exact -> off)
-    std::string slot_sched_expert_aware = "auto";                   // Step 5c: auto | on | off
+    std::string spec_concurrency_gate = "auto";                     // v0.6.16: auto | on | off (sparse MoE multi-slot spec gating)
+    std::string mixed_batch_prefill_cap = "auto";                   // v0.6.16: auto | off | <N> (decode-priority mixed-batch prefill cap)
+    std::string slot_sched_expert_aware = "off";                    // Step 5c: off | auto | on (default off)
     bool pinned_sync = false;                                       // HIP / CUDA ABI 3 pinned epoch sync
 
     // Provenance source per logical key (for O09 effective_config audit output).
@@ -669,6 +674,8 @@ struct ResolvedRuntimeConfig {
         ConfigSource l1l2_antipingpong = ConfigSource::default_value;
         ConfigSource spec_adaptive_d = ConfigSource::default_value;
         ConfigSource spec_auto = ConfigSource::default_value;
+        ConfigSource spec_concurrency_gate = ConfigSource::default_value;
+        ConfigSource mixed_batch_prefill_cap = ConfigSource::default_value;
         ConfigSource slot_sched_expert_aware = ConfigSource::default_value;
         ConfigSource pinned_sync = ConfigSource::default_value;
     } sources;
@@ -716,14 +723,34 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeOptions & cli_opts,
 ResolvedRuntimeConfig resolve_runtime_config(const RuntimeOptions & explicit_opts,
                                              bool resolve_io_backend = true);
 
-// P2-3 (Option A): Process-level runtime config layers populated by llama-server CLI pre-parser
-// so server-context.cpp resolves the exact same 6-layer precedence:
+// P2-3 (Option A): Process-level runtime config layers populated by llama-server / llama-cli
+// CLI pre-parser so server-context.cpp and libllama resolve the exact same 6-layer precedence:
 //   CLI > --config > --config-dir > env > --ppr-preset > default.
 void set_server_runtime_layers(const RuntimeConfigLayers & layers);
 void clear_server_runtime_layers();
 ResolvedRuntimeConfig resolve_server_runtime_config(bool resolve_io_backend = false);
 ResolvedRuntimeConfig resolve_server_runtime_config(const AutoPresetContext & auto_ctx,
                                                     bool resolve_io_backend = true);
+
+// Validates any profile-match-* specs recorded in active server runtime layers against ctx.
+// Fails closed with ppr::Error on mismatch; no-op when no profile-match-* specs are loaded.
+void validate_server_profile_matches(const ProfileValidationContext & ctx);
+
+// Shared CLI pre-parser for llama-server and llama-cli (extracts PPR CLI flags before
+// common_params_parse, respects `--` and upstream separate-value flags, skips config loading
+// on `-h`/`--help`, collects profile-match-* specs, and builds router passthrough args).
+struct PprCliPreprocessResult {
+    std::vector<char *> filtered_argv;
+    std::vector<std::string> router_passthrough;
+    RuntimeConfigLayers layers;
+    ResolvedRuntimeConfig boot_config;
+    bool help_requested = false;
+    bool has_ppr_cli_or_config = false;
+};
+
+PprCliPreprocessResult preprocess_ppr_cli_args(int argc, char ** argv, bool apply_server_layers = true);
+const char * ppr_cli_usage_text() noexcept;
+std::string format_ppr_boot_summary(const ResolvedRuntimeConfig & rt);
 
 // P2-4 (Option A): Canonicalize PPR_HIP_PINNED_SYNC / PPR_CUDA_PINNED_SYNC to "1" / "0"
 // from a resolved config before backend initialization so optional ggml-ext HIP/CUDA

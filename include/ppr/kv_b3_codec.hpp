@@ -129,6 +129,8 @@ struct KvB3CodecStats {
     std::uint64_t peak_reload_workspace_bytes = 0;// A2: peak single-page transient reload workspace observed
     std::uint64_t warm_hits_total = 0;
     std::uint64_t warm_misses_total = 0;
+    std::uint64_t warm_prefill_warmups = 0;
+    bool          warm_shared_pool = false;
     double        compression_ratio = 1.0;
 };
 
@@ -205,8 +207,21 @@ public:
                            std::uint64_t staging_cap_bytes = 0);
 
     // Route 2 Stage 2A (Opt-in): Host-side decoded F16 Warm LRU cache (exact Step-t Top-K).
+    // Automatically uses a single Cross-Layer Shared Exact-LRU pool (capacity = n_layers * warm_pages_per_layer)
+    // when all registered layers share identical (n_embd_k_gqa, n_embd_v_gqa), falling back seamlessly to
+    // per-layer pools if layer geometries differ.
     void enable_host_warm_cache(std::uint32_t warm_pages_per_layer);
     std::uint32_t host_warm_pages() const noexcept { return host_warm_pages_; }
+    bool host_warm_enabled() const noexcept { return host_warm_enabled_.load(std::memory_order_acquire); }
+    bool host_warm_is_shared() const noexcept { return shared_warm_active_.load(std::memory_order_acquire); }
+    std::uint32_t host_warm_total_capacity() const noexcept;
+    std::uint32_t host_warm_resident_count() const noexcept;
+
+    // Prefill tail warmup: decodes valid non-resident cold pages of layer `il` via the exact
+    // compressed codec path and installs them into the Stage 2A Host Warm LRU before Decode Step 1.
+    // Returns the number of newly installed warm pages (0 if host warm cache is disabled).
+    std::uint32_t warmup_host_warm_pages(std::int32_t il,
+                                         const std::vector<std::uint32_t> & cold_slots) const;
 
     // Route 2 Stage 2B helper: Decodes an entire cold page (page_tokens rows) directly to contiguous F16 K & V.
     bool decode_page_kv_f16(std::int32_t il,
@@ -315,6 +330,28 @@ public:
 
     KvB3CodecStats stats() const noexcept;
 
+    // Concurrent-reader Exact-LRU tracker keyed by uint64_t (either (il<<32)|cold_slot for
+    // cross-layer shared pools or cold_slot for per-layer fallback pools).
+    // Hit path runs under shared_lock with atomic per-slot timestamps (zero reader serialization);
+    // miss path selects the exact minimum timestamp slot under unique_lock.
+    struct SharedWarmLru {
+        static constexpr std::uint64_t kInvalidKey = 0xFFFFFFFFFFFFFFFFULL;
+        std::uint32_t capacity_ = 0;
+        std::vector<std::uint64_t> warm_to_key_;
+        std::unordered_map<std::uint64_t, std::uint32_t> key_to_warm_;
+        std::unique_ptr<std::atomic<std::uint64_t>[]> slot_ticks_;
+        mutable std::atomic<std::uint64_t> lru_clock_{0};
+
+        void reset(std::uint32_t cap);
+        void clear();
+        std::uint32_t capacity() const noexcept { return capacity_; }
+        std::uint32_t resident_count() const noexcept { return static_cast<std::uint32_t>(key_to_warm_.size()); }
+        bool lookup(std::uint64_t key, std::uint32_t & warm_slot_out) const noexcept;
+        bool lookup_and_touch_concurrent(std::uint64_t key, std::uint32_t & warm_slot_out) const noexcept;
+        void invalidate(std::uint64_t key);
+        bool touch_or_allocate(std::uint64_t key, std::uint32_t & warm_slot_out, bool & was_hit_out);
+    };
+
     struct LayerStore {
         std::int32_t il = 0;
         std::uint32_t n_embd_k_gqa = 0;
@@ -335,9 +372,9 @@ public:
         std::vector<std::uint64_t> disk_handle;        // >0 if submitted/committed in KvSpillArena
         std::vector<std::uint64_t> slot_gen;           // Opt 1b: monotonic generation counter per slot (guards reuse)
 
-        // Optional Stage 2A Host F16 Warm LRU storage (allocated only when host_warm_pages_ > 0)
-        mutable std::mutex warm_mu;
-        mutable KvB3WarmLruLayer warm_lru;
+        // Optional Stage 2A Host F16 Warm LRU storage (per-layer fallback when layer geometries differ)
+        mutable std::shared_mutex warm_mu;
+        mutable SharedWarmLru warm_lru;
         mutable std::vector<std::uint16_t> warm_k_f16; // [W * page_tokens * n_embd_k_gqa]
         mutable std::vector<std::uint16_t> warm_v_f16; // [W * page_tokens * n_embd_v_gqa]
     };
@@ -405,11 +442,27 @@ private:
     mutable std::uint64_t peak_reload_workspace_bytes_ = 0;
     mutable double evict_sync_wait_ms_ = 0.0;
 
+    static constexpr std::uint64_t make_shared_warm_key(std::int32_t il, std::uint32_t cold_slot) noexcept {
+        return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(il)) << 32) |
+               static_cast<std::uint64_t>(cold_slot);
+    }
+
+    void rebuild_host_warm_locked();
+    void invalidate_host_warm_slot_locked(LayerStore & ls, std::uint32_t cold_slot);
+
     // Route 2 Stage 2A opt-in Host Warm LRU config & counters
     std::uint32_t host_warm_pages_ = 0;
     std::atomic<bool> host_warm_enabled_{false};
+    std::atomic<bool> shared_warm_active_{false};
+    mutable std::shared_mutex shared_warm_mu_;
+    mutable SharedWarmLru shared_warm_lru_;
+    std::uint32_t shared_warm_embd_k_ = 0;
+    std::uint32_t shared_warm_embd_v_ = 0;
+    mutable std::vector<std::uint16_t> shared_warm_k_f16_;
+    mutable std::vector<std::uint16_t> shared_warm_v_f16_;
     mutable std::atomic<std::uint64_t> warm_hits_total_{0};
     mutable std::atomic<std::uint64_t> warm_misses_total_{0};
+    mutable std::atomic<std::uint64_t> warm_prefill_warmups_{0};
     mutable std::atomic<std::uint64_t> decode_io_errors_{0};
 };
 

@@ -5,11 +5,14 @@
 #include <cstring>
 #include <string>
 
-#if PPR_GGML_EXT_HIP_ASYNC_H2D || PPR_GGML_EXT_CUDA_ASYNC_H2D || PPR_GGML_EXT_HIP_KV_QUANT_WARM || PPR_GGML_EXT_CUDA_KV_QUANT_WARM || PPR_GGML_EXT_HIP_FATTN_KV_ROWS || PPR_GGML_EXT_HIP_RDNA3_MMVQ
+#if PPR_GGML_EXT_HIP_ASYNC_H2D || PPR_GGML_EXT_CUDA_ASYNC_H2D || PPR_GGML_EXT_HIP_KV_QUANT_WARM || PPR_GGML_EXT_CUDA_KV_QUANT_WARM || PPR_GGML_EXT_HIP_FATTN_KV_ROWS || PPR_GGML_EXT_HIP_FATTN_BIAS_SCAN_MASK || PPR_GGML_EXT_HIP_RDNA3_MMVQ
 #include "ggml-cuda.h"
 #endif
-#if PPR_GGML_EXT_VULKAN_ASYNC_H2D || PPR_GGML_EXT_VULKAN_ADRENO_Q4K
+#if PPR_GGML_EXT_VULKAN_ASYNC_H2D || PPR_GGML_EXT_VULKAN_ADRENO_Q4K || PPR_GGML_EXT_VULKAN_INKLING2_FUSION || PPR_GGML_EXT_VULKAN_KV_QUANT_WARM
 #include "ggml-vulkan.h"
+#endif
+#if PPR_GGML_EXT_VULKAN_MMID_SMALL_BATCH
+#include "ggml-vulkan-ppr-mmid.h"
 #endif
 #if PPR_GGML_EXT_METAL_TOP_K_ROWS
 #include "ggml-metal.h"
@@ -46,21 +49,27 @@
 #endif
 #endif
 
-#if PPR_GGML_EXT_METAL_SHARED_MEM
-#ifndef GGML_PPR_EXT_METAL_SHARED_MEM_ABI
-#error "PPR_GGML_EXT_METAL_SHARED_MEM=ON requires the matching ggml-ext/backends/metal patch applied to ggml/"
-#endif
-#endif
-
-#if PPR_GGML_EXT_METAL_F8_MMID
-#ifndef GGML_PPR_EXT_METAL_F8_MMID_ABI
-#error "PPR_GGML_EXT_METAL_F8_MMID=ON requires the matching ggml-ext/backends/metal patch applied to ggml/"
-#endif
-#endif
-
 #if PPR_GGML_EXT_VULKAN_ADRENO_Q4K
 #if !defined(GGML_PPR_EXT_VULKAN_ADRENO_Q4K_ABI) || (GGML_PPR_EXT_VULKAN_ADRENO_Q4K_ABI < 2)
 #error "PPR_GGML_EXT_VULKAN_ADRENO_Q4K=ON requires ABI >= 2 ggml-ext/backends/vulkan/adreno-q4k.patch applied to ggml/"
+#endif
+#endif
+
+#if PPR_GGML_EXT_VULKAN_INKLING2_FUSION
+#if !defined(GGML_PPR_EXT_VULKAN_INKLING2_FUSION_ABI) || (GGML_PPR_EXT_VULKAN_INKLING2_FUSION_ABI < 1)
+#error "PPR_GGML_EXT_VULKAN_INKLING2_FUSION=ON requires ABI >= 1 ggml-ext/backends/vulkan/inkling2-fusion.patch applied to ggml/"
+#endif
+#endif
+
+#if PPR_GGML_EXT_VULKAN_KV_QUANT_WARM
+#if !defined(GGML_PPR_EXT_VULKAN_KV_QUANT_WARM_ABI) || (GGML_PPR_EXT_VULKAN_KV_QUANT_WARM_ABI < 1)
+#error "PPR_GGML_EXT_VULKAN_KV_QUANT_WARM=ON requires ABI >= 1 ggml-ext/backends/vulkan/kv-quant-warm.patch applied to ggml/"
+#endif
+#endif
+
+#if PPR_GGML_EXT_VULKAN_MMID_SMALL_BATCH
+#if !defined(GGML_PPR_EXT_VULKAN_MMID_SMALL_BATCH_ABI) || (GGML_PPR_EXT_VULKAN_MMID_SMALL_BATCH_ABI < 1)
+#error "PPR_GGML_EXT_VULKAN_MMID_SMALL_BATCH=ON requires ABI >= 1 ggml-ext/backends/vulkan/mmid-small-batch.patch applied to ggml/"
 #endif
 #endif
 
@@ -79,6 +88,12 @@
 #if PPR_GGML_EXT_HIP_FATTN_KV_ROWS
 #if !defined(GGML_PPR_EXT_HIP_FATTN_KV_ROWS_ABI) || (GGML_PPR_EXT_HIP_FATTN_KV_ROWS_ABI < 1)
 #error "PPR_GGML_EXT_HIP_FATTN_KV_ROWS=ON requires ABI >= 1 ggml-ext/backends/hip/fattn-kv-rows.patch applied to ggml/"
+#endif
+#endif
+
+#if PPR_GGML_EXT_HIP_FATTN_BIAS_SCAN_MASK
+#if !defined(GGML_PPR_EXT_HIP_FATTN_BIAS_SCAN_MASK_ABI) || (GGML_PPR_EXT_HIP_FATTN_BIAS_SCAN_MASK_ABI < 1)
+#error "PPR_GGML_EXT_HIP_FATTN_BIAS_SCAN_MASK=ON requires ABI >= 1 ggml-ext/backends/hip/fattn-bias-scan-mask.patch applied to ggml/"
 #endif
 #endif
 
@@ -112,12 +127,14 @@ const char * profile_name() noexcept {
             if (kCaps.hip_async_h2d) append("hip:async_h2d");
             if (kCaps.cuda_async_h2d) append("cuda:async_h2d");
             if (kCaps.vulkan_async_h2d) append("vulkan:async_h2d");
-            if (kCaps.metal_shared_mem) append("metal:shared_mem");
-            if (kCaps.metal_f8_mmid) append("metal:f8_mmid");
             if (kCaps.vulkan_adreno_q4k) append("vulkan:adreno_q4k");
+            if (kCaps.vulkan_inkling2_fusion) append("vulkan:inkling2_fusion");
+            if (kCaps.vulkan_kv_quant_warm) append("vulkan:kv_quant_warm");
+            if (kCaps.vulkan_mmid_small_batch) append("vulkan:mmid_small_batch");
             if (kCaps.hip_kv_quant_warm) append("hip:kv_quant_warm");
             if (kCaps.cuda_kv_quant_warm) append("cuda:kv_quant_warm");
             if (kCaps.hip_fattn_kv_rows) append("hip:fattn_kv_rows");
+            if (kCaps.hip_fattn_bias_scan_mask) append("hip:fattn_bias_scan_mask");
             if (kCaps.hip_rdna3_mmvq) append("hip:rdna3_mmvq");
             if (kCaps.metal_top_k_rows) append("metal:top_k_rows");
             return s;
@@ -636,7 +653,7 @@ bool OpBridge::supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) noexc
 }
 
 bool OpBridge::supports_kv_quant_warm(ggml_backend_dev_t dev) noexcept {
-#if PPR_GGML_EXT_HIP_KV_QUANT_WARM || PPR_GGML_EXT_CUDA_KV_QUANT_WARM
+#if PPR_GGML_EXT_HIP_KV_QUANT_WARM || PPR_GGML_EXT_CUDA_KV_QUANT_WARM || PPR_GGML_EXT_VULKAN_KV_QUANT_WARM
     if (!dev) {
         return false;
     }

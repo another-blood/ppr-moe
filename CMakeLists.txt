@@ -22,22 +22,22 @@ option(PPR_GGML_EXT_COMMON_SCHED "Enable optional ggml common scheduler hooks (g
 option(PPR_GGML_EXT_HIP_ASYNC_H2D "Enable optional HIP dual-stream async H2D (ggml-ext/backends/hip, sched_mem)" OFF)
 option(PPR_GGML_EXT_CUDA_ASYNC_H2D "Enable optional CUDA dual-stream async H2D (ggml-ext/backends/cuda, sched_mem)" OFF)
 option(PPR_GGML_EXT_VULKAN_ASYNC_H2D "Enable optional Vulkan transfer-queue async H2D (ggml-ext/backends/vulkan, sched_mem)" OFF)
-option(PPR_GGML_EXT_METAL_SHARED_MEM "Enable optional Metal native shared-buffer handle (ggml-ext/backends/metal, sched_mem)" OFF)
-option(PPR_GGML_EXT_METAL_F8_MMID "Enable optional Metal paged F8_E4M3 MUL_MAT_ID kernel (ggml-ext/backends/metal, ops)" OFF)
 option(PPR_GGML_EXT_VULKAN_ADRENO_Q4K "Enable optional Vulkan Adreno Q4_K workaround (ggml-ext/backends/vulkan, ops)" OFF)
 option(PPR_GGML_EXT_HIP_KV_QUANT_WARM "Enable optional HIP quantized warm KV gather kernel (ggml-ext/backends/hip, ops)" OFF)
 option(PPR_GGML_EXT_CUDA_KV_QUANT_WARM "Enable optional CUDA quantized warm KV gather kernel (ggml-ext/backends/cuda, ops)" OFF)
 option(PPR_GGML_EXT_HIP_FATTN_KV_ROWS "Enable optional HIP FlashAttention kv_rows indirection kernel (ggml-ext/backends/hip, ops)" OFF)
+option(PPR_GGML_EXT_HIP_FATTN_BIAS_SCAN_MASK "Enable optional HIP FlashAttention bias_indexed multi-stream scan_mask (ggml-ext/backends/hip, ops)" OFF)
 option(PPR_GGML_EXT_HIP_RDNA3_MMVQ "Enable optional HIP RDNA3/RDNA3.5 MMVQ multi-token tuning & Q4_K/Q5_K 32-bit scales fix (ggml-ext/backends/hip, ops)" OFF)
+option(PPR_GGML_EXT_VULKAN_INKLING2_FUSION "Enable optional Vulkan Inkling-2 fused compute shaders (ggml-ext/backends/vulkan, ops)" OFF)
+option(PPR_GGML_EXT_VULKAN_KV_QUANT_WARM "Enable optional Vulkan quantized warm KV gather kernel (ggml-ext/backends/vulkan, ops)" OFF)
+option(PPR_GGML_EXT_VULKAN_MMID_SMALL_BATCH "Enable optional Vulkan MUL_MAT_ID small-batch coalesced dispatch & mul fusion (ggml-ext/backends/vulkan, ops)" OFF)
 option(PPR_GGML_EXT_METAL_TOP_K_ROWS "Enable optional Metal native ggml_internal_top_k_rows sparse attention row-list kernel (ggml-ext/backends/metal, ops)" OFF)
 
-if(PPR_GGML_EXT_METAL_SHARED_MEM OR PPR_GGML_EXT_METAL_F8_MMID)
-    message(FATAL_ERROR "PPR_GGML_EXT_METAL_SHARED_MEM and PPR_GGML_EXT_METAL_F8_MMID are not delivered in this release")
-endif()
 if((PPR_GGML_EXT_COMMON_SCHED OR PPR_GGML_EXT_HIP_ASYNC_H2D OR PPR_GGML_EXT_CUDA_ASYNC_H2D OR
-    PPR_GGML_EXT_VULKAN_ASYNC_H2D OR PPR_GGML_EXT_VULKAN_ADRENO_Q4K OR
+    PPR_GGML_EXT_VULKAN_ASYNC_H2D OR PPR_GGML_EXT_VULKAN_ADRENO_Q4K OR PPR_GGML_EXT_VULKAN_INKLING2_FUSION OR
+    PPR_GGML_EXT_VULKAN_KV_QUANT_WARM OR PPR_GGML_EXT_VULKAN_MMID_SMALL_BATCH OR
     PPR_GGML_EXT_HIP_KV_QUANT_WARM OR PPR_GGML_EXT_CUDA_KV_QUANT_WARM OR
-    PPR_GGML_EXT_HIP_FATTN_KV_ROWS OR PPR_GGML_EXT_HIP_RDNA3_MMVQ OR
+    PPR_GGML_EXT_HIP_FATTN_KV_ROWS OR PPR_GGML_EXT_HIP_FATTN_BIAS_SCAN_MASK OR PPR_GGML_EXT_HIP_RDNA3_MMVQ OR
     PPR_GGML_EXT_METAL_TOP_K_ROWS) AND NOT PPR_ON_DEMAND)
     message(FATAL_ERROR "Enabling any PPR_GGML_EXT_* flag requires PPR_ON_DEMAND=ON")
 endif()
@@ -50,11 +50,20 @@ endif()
 if(PPR_GGML_EXT_VULKAN_ASYNC_H2D AND NOT PPR_VULKAN)
     message(FATAL_ERROR "PPR_GGML_EXT_VULKAN_ASYNC_H2D=ON requires PPR_VULKAN=ON")
 endif()
-if((PPR_GGML_EXT_METAL_SHARED_MEM OR PPR_GGML_EXT_METAL_F8_MMID OR PPR_GGML_EXT_METAL_TOP_K_ROWS) AND NOT APPLE)
-    message(FATAL_ERROR "PPR_GGML_EXT_METAL_* extensions require macOS/Apple Silicon (APPLE)")
+if(PPR_GGML_EXT_METAL_TOP_K_ROWS AND NOT APPLE)
+    message(FATAL_ERROR "PPR_GGML_EXT_METAL_TOP_K_ROWS=ON requires macOS/Apple Silicon (APPLE)")
 endif()
 if(PPR_GGML_EXT_VULKAN_ADRENO_Q4K AND NOT PPR_VULKAN)
     message(FATAL_ERROR "PPR_GGML_EXT_VULKAN_ADRENO_Q4K=ON requires PPR_VULKAN=ON")
+endif()
+if(PPR_GGML_EXT_VULKAN_INKLING2_FUSION AND NOT PPR_VULKAN)
+    message(FATAL_ERROR "PPR_GGML_EXT_VULKAN_INKLING2_FUSION=ON requires PPR_VULKAN=ON")
+endif()
+if(PPR_GGML_EXT_VULKAN_KV_QUANT_WARM AND NOT PPR_VULKAN)
+    message(FATAL_ERROR "PPR_GGML_EXT_VULKAN_KV_QUANT_WARM=ON requires PPR_VULKAN=ON")
+endif()
+if(PPR_GGML_EXT_VULKAN_MMID_SMALL_BATCH AND NOT PPR_VULKAN)
+    message(FATAL_ERROR "PPR_GGML_EXT_VULKAN_MMID_SMALL_BATCH=ON requires PPR_VULKAN=ON")
 endif()
 if(PPR_GGML_EXT_HIP_KV_QUANT_WARM AND NOT PPR_HIP)
     message(FATAL_ERROR "PPR_GGML_EXT_HIP_KV_QUANT_WARM=ON requires PPR_HIP=ON")
@@ -64,6 +73,9 @@ if(PPR_GGML_EXT_CUDA_KV_QUANT_WARM AND NOT PPR_CUDA)
 endif()
 if(PPR_GGML_EXT_HIP_FATTN_KV_ROWS AND NOT PPR_HIP)
     message(FATAL_ERROR "PPR_GGML_EXT_HIP_FATTN_KV_ROWS=ON requires PPR_HIP=ON")
+endif()
+if(PPR_GGML_EXT_HIP_FATTN_BIAS_SCAN_MASK AND NOT PPR_HIP)
+    message(FATAL_ERROR "PPR_GGML_EXT_HIP_FATTN_BIAS_SCAN_MASK=ON requires PPR_HIP=ON")
 endif()
 if(PPR_GGML_EXT_HIP_RDNA3_MMVQ AND NOT PPR_HIP)
     message(FATAL_ERROR "PPR_GGML_EXT_HIP_RDNA3_MMVQ=ON requires PPR_HIP=ON")
@@ -98,12 +110,14 @@ target_compile_definitions(ppr-source PUBLIC
     PPR_GGML_EXT_HIP_ASYNC_H2D=$<BOOL:${PPR_GGML_EXT_HIP_ASYNC_H2D}>
     PPR_GGML_EXT_CUDA_ASYNC_H2D=$<BOOL:${PPR_GGML_EXT_CUDA_ASYNC_H2D}>
     PPR_GGML_EXT_VULKAN_ASYNC_H2D=$<BOOL:${PPR_GGML_EXT_VULKAN_ASYNC_H2D}>
-    PPR_GGML_EXT_METAL_SHARED_MEM=$<BOOL:${PPR_GGML_EXT_METAL_SHARED_MEM}>
-    PPR_GGML_EXT_METAL_F8_MMID=$<BOOL:${PPR_GGML_EXT_METAL_F8_MMID}>
     PPR_GGML_EXT_VULKAN_ADRENO_Q4K=$<BOOL:${PPR_GGML_EXT_VULKAN_ADRENO_Q4K}>
+    PPR_GGML_EXT_VULKAN_INKLING2_FUSION=$<BOOL:${PPR_GGML_EXT_VULKAN_INKLING2_FUSION}>
+    PPR_GGML_EXT_VULKAN_KV_QUANT_WARM=$<BOOL:${PPR_GGML_EXT_VULKAN_KV_QUANT_WARM}>
+    PPR_GGML_EXT_VULKAN_MMID_SMALL_BATCH=$<BOOL:${PPR_GGML_EXT_VULKAN_MMID_SMALL_BATCH}>
     PPR_GGML_EXT_HIP_KV_QUANT_WARM=$<BOOL:${PPR_GGML_EXT_HIP_KV_QUANT_WARM}>
     PPR_GGML_EXT_CUDA_KV_QUANT_WARM=$<BOOL:${PPR_GGML_EXT_CUDA_KV_QUANT_WARM}>
     PPR_GGML_EXT_HIP_FATTN_KV_ROWS=$<BOOL:${PPR_GGML_EXT_HIP_FATTN_KV_ROWS}>
+    PPR_GGML_EXT_HIP_FATTN_BIAS_SCAN_MASK=$<BOOL:${PPR_GGML_EXT_HIP_FATTN_BIAS_SCAN_MASK}>
     PPR_GGML_EXT_HIP_RDNA3_MMVQ=$<BOOL:${PPR_GGML_EXT_HIP_RDNA3_MMVQ}>
     PPR_GGML_EXT_METAL_TOP_K_ROWS=$<BOOL:${PPR_GGML_EXT_METAL_TOP_K_ROWS}>)
 target_link_libraries(ppr-source PUBLIC ggml-base Threads::Threads)
@@ -172,3 +186,9 @@ target_compile_options(ppr-typec-probe PRIVATE -Wall -Wextra -Wpedantic)
 add_executable(ppr-pack-aos src/pack_aos.cpp)
 target_link_libraries(ppr-pack-aos PRIVATE ppr-source)
 target_compile_options(ppr-pack-aos PRIVATE -Wall -Wextra -Wpedantic)
+
+option(PPR_BUILD_TESTS "Build PPR zero-model CTest regression suite" OFF)
+if(PPR_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()

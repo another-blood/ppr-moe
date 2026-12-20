@@ -404,6 +404,7 @@ StreamingKvPool::StreamingKvPool(const KvStreamingConfig & cfg,
     prob_target_slots_ = std::max<std::uint32_t>(1u, cs_slots_ / 4u); // 25% Probation / 75% Protected (S3-FIFO/2Q)
     total_pages_ = (cfg_.kv_size + cfg_.page_tokens - 1u) / cfg_.page_tokens;
     subblocks_per_page_ = cfg_.page_tokens / std::max<std::uint32_t>(1u, cfg_.native_block_tokens);
+    non_tail_fragmented_ = cfg_.multi_seq;
 
     std::uint64_t total_hs_bytes = 0ULL;
     for (const auto & ld : layers) {
@@ -1099,7 +1100,7 @@ void StreamingKvPool::clear_all(bool zero_host_data) noexcept {
         }
     }
     max_written_cell_ = 0;
-    non_tail_fragmented_ = false;
+    non_tail_fragmented_ = cfg_.multi_seq;
     step_error_.store(false, std::memory_order_relaxed);
     clear_step_data();
 }

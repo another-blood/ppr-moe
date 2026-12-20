@@ -1,0 +1,133 @@
+diff --git a/ggml/include/ggml-vulkan-ppr-mmid.h b/ggml/include/ggml-vulkan-ppr-mmid.h
+new file mode 100644
+index 0000000..672dc6e
+--- /dev/null
++++ b/ggml/include/ggml-vulkan-ppr-mmid.h
+@@ -0,0 +1,5 @@
++#pragma once
++
++// PPR optional Vulkan small-batch MoE MUL_MAT_ID coalesced dispatch & B>=2 MUL fusion extension
++// (ggml-ext/backends/vulkan/mmid-small-batch.patch)
++#define GGML_PPR_EXT_VULKAN_MMID_SMALL_BATCH_ABI 1
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 468798e..1f58d0c 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -9749,7 +9749,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
+         if (quantize_y) {
+             ggml_pipeline_request_descriptor_sets(ctx, to_q8_1, 1);
+         }
+-        ggml_pipeline_request_descriptor_sets(ctx, dmmv, nei1);
++        ggml_pipeline_request_descriptor_sets(ctx, dmmv, 1);
+     }
+ 
+     vk_subbuffer d_D = ggml_vk_tensor_subbuffer(ctx, cgraph->nodes[node_idx + ctx->num_additional_fused_ops]);
+@@ -9861,25 +9861,25 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
+         }
+     }
+ 
+-    // Loop over the batch dimension
+-    for (uint32_t expert_i1 = 0; expert_i1 < nei1; ++expert_i1) {
+-        const vk_mat_vec_id_push_constants pc = {
+-            (uint32_t)ne00, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)ne01,
+-            stride_batch_x, stride_batch_y, (uint32_t)(ne20 * ne21),
+-            fusion_flags,
+-            (uint32_t)nei0, (uint32_t)ne11, expert_i1, ids_offset + expert_i1 * nbi1
+-        };
+-        ggml_vk_dispatch_pipeline(ctx, subctx, dmmv,
+-            {
+-                d_X,
+-                d_Y,
+-                d_D,
+-                d_F0,
+-                d_F1,
+-                d_ids,
+-            },
+-            pc, { groups_x, (uint32_t)nei0, groups_z });
+-    }
++    // Coalesced single 3D dispatch across all (expert_i0, expert_i1) pairs (eliminates nei1x dispatch
++    // overhead and allows concurrent workgroups sharing an expert to hit L2 cache).
++    // Note: p.expert_i1 carries ids row stride nbi1 (in i32 elements).
++    const vk_mat_vec_id_push_constants pc = {
++        (uint32_t)ne00, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)ne01,
++        stride_batch_x, stride_batch_y, (uint32_t)(ne20 * ne21),
++        fusion_flags,
++        (uint32_t)nei0, (uint32_t)ne11, nbi1, ids_offset
++    };
++    ggml_vk_dispatch_pipeline(ctx, subctx, dmmv,
++        {
++            d_X,
++            d_Y,
++            d_D,
++            d_F0,
++            d_F1,
++            d_ids,
++        },
++        pc, { groups_x, (uint32_t)(nei0 * nei1), groups_z });
+ 
+     if (x_non_contig) {
+         ctx->prealloc_x_need_sync = true;
+@@ -9892,7 +9892,8 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
+ static bool ggml_vk_use_mul_mat_vec_id(const ggml_tensor * dst) {
+     const ggml_tensor * src0 = dst->src[0];
+     const ggml_tensor * ids = dst->src[2];
+-    return ids->ne[1] <= 8 && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type));
++    return ids->ne[1] <= 8 && ids->ne[0] * ids->ne[1] <= 65535 &&
++        (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type));
+ }
+ 
+ bool ggml_vk_use_mul_mat_vec_id(const struct ggml_cgraph * cgraph, int node_idx) {
+@@ -16552,10 +16553,10 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
+         if (get_misalign_bytes(ctx, scale) != 0) {
+             return false;
+         }
+-        // shader only indexes by expert index
++        // shader indexes contiguous scale by flat (expert_i1 * nei0 + expert_i0) == gl_WorkGroupID.y
+         if (scale->ne[0] != 1 ||
+             scale->ne[1] != mul->ne[1] ||
+-            scale->ne[2] != 1 ||
++            scale->ne[2] != mul->ne[2] ||
+             scale->ne[3] != 1) {
+             return false;
+         }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_base.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_base.glsl
+index bd1d7fa..42f4b73 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_base.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_base.glsl
+@@ -47,7 +47,10 @@ bool expert_skip; // an id of -1 skips the slot, the result row is zeroed
+ 
+ void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
+ #ifdef MUL_MAT_ID
+-    const uint expert_i0 = gl_WorkGroupID.y;
++    // Coalesced single 3D dispatch: gl_WorkGroupID.y spans [0, nei0 * nei1),
++    // and p.expert_i1 carries ids row stride (nbi1 in i32 elements).
++    const uint expert_i0 = gl_WorkGroupID.y % p.nei0;
++    const uint expert_i1 = gl_WorkGroupID.y / p.nei0;
+ #else
+     const uint batch_idx = gl_WorkGroupID.y + p.base_work_group_y;
+ #endif
+@@ -64,7 +67,7 @@ void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
+         batch_idx_a = i03 * p.ne02 + i02;
+     }
+ #else
+-    const int expert = data_ids[p.ids_row_offset + expert_i0];
++    const int expert = data_ids[p.ids_row_offset + expert_i1 * p.expert_i1 + expert_i0];
+     expert_skip = expert == -1;
+     expert_id   = expert_skip ? 0 : uint(expert); // clamp, so that the offsets below stay in range
+ #endif
+@@ -77,13 +80,13 @@ void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
+ #endif
+     b_offset =
+ #ifdef MUL_MAT_ID
+-            (expert_i0 % p.ne11) * p.stride_b + p.expert_i1 * p.batch_stride_b;
++            (expert_i0 % p.ne11) * p.stride_b + expert_i1 * p.batch_stride_b;
+ #else
+             batch_idx * p.batch_stride_b;
+ #endif
+     d_offset =
+ #ifdef MUL_MAT_ID
+-            expert_i0 * p.stride_d + p.expert_i1 * p.batch_stride_d;
++            expert_i0 * p.stride_d + expert_i1 * p.batch_stride_d;
+ #else
+             batch_idx * p.batch_stride_d;
+ #endif

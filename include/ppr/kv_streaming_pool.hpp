@@ -83,6 +83,7 @@ struct KvStreamingConfig {
     KvStreamingGranularity granularity = KvStreamingGranularity::low;
     bool profile_enabled = false;
     bool profile_explicit = false; // true when wired from resolved 6-layer RuntimeConfig (do not re-read env)
+    bool multi_seq = false;        // true when enabled for -np > 1 --kv-unified (enables fragmentation-safe subchunking)
 };
 
 // Thread-local constructor scope (mirrors active_b2_paged_config()) so llama_context can configure

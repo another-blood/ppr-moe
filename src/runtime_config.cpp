@@ -485,7 +485,8 @@ bool cli_option_takes_separate_value(std::string_view opt) noexcept {
            opt == "--log-file" || opt == "--slot-save-path" ||
            opt == "--lora" || opt == "--lora-scaled" || opt == "--mmproj" ||
            opt == "--config" || opt == "--config-dir" || opt == "--ppr-preset" ||
-           opt == "-c" || opt == "--ctx-size" ||
+           opt == "--slot-sched-expert-aware" || opt == "--pinned-sync" ||
+           opt == "-c" || opt == "--ctx-size" || opt == "--kv-unified-per-slot" ||
            opt == "-b" || opt == "--batch-size" ||
            opt == "-ub" || opt == "--ubatch-size" ||
            opt == "-n" || opt == "--predict" || opt == "--n-predict" ||
@@ -497,7 +498,9 @@ bool cli_option_takes_separate_value(std::string_view opt) noexcept {
            opt == "-fit" || opt == "--fit" ||
            opt == "-ctk" || opt == "--cache-type-k" ||
            opt == "-ctv" || opt == "--cache-type-v" ||
-           opt == "--spec-type" || opt == "--spec-auto" || opt == "--spec-draft-n-max" || opt == "--spec-ngram-mod-n-max" ||
+           opt == "--spec-type" || opt == "--spec-auto" || opt == "--spec-draft-n-max" ||
+           opt == "--spec-ngram-mod-n-min" || opt == "--spec-ngram-mod-n-max" ||
+           opt == "--spec-concurrency-gate" || opt == "--mixed-batch-prefill-cap" ||
            opt == "-lv" || opt == "--verbosity" ||
            opt == "-s" || opt == "--seed" ||
            opt == "--temp" || opt == "--top-k" || opt == "--top-p" ||
@@ -1285,6 +1288,39 @@ static std::string parse_config_tri_mode_str(std::string_view key, std::string_v
                 "' (expected auto, on, or off)");
 }
 
+static std::string parse_config_mixed_prefill_cap_str(std::string_view key, std::string_view value) {
+    const std::string_view v = trim_ascii(value);
+    reject_config_placeholder(key, v);
+    if (equals_ci(v, "auto")) {
+        return "auto";
+    }
+    if (equals_ci(v, "off") || v == "0" || equals_ci(v, "false")) {
+        return "off";
+    }
+    std::uint64_t parsed = 0;
+    if (v.empty()) {
+        throw Error(Failure::invalid_group,
+                    "invalid " + std::string(key) + "='' (expected auto, off, 0, or positive integer 1..1048576)");
+    }
+    for (char c : v) {
+        if (c < '0' || c > '9') {
+            throw Error(Failure::invalid_group,
+                        "invalid " + std::string(key) + "='" + std::string(value) +
+                        "' (expected auto, off, 0, or positive integer 1..1048576)");
+        }
+        parsed = parsed * 10ULL + static_cast<std::uint64_t>(c - '0');
+        if (parsed > 1048576ULL) {
+            throw Error(Failure::invalid_group,
+                        "invalid " + std::string(key) + "='" + std::string(value) +
+                        "' (exceeds maximum 1048576)");
+        }
+    }
+    if (parsed == 0ULL) {
+        return "off";
+    }
+    return std::to_string(parsed);
+}
+
 std::optional<std::uint64_t> parse_optional_u64_env_with_alias(const char * primary_env,
                                                                const char * alias_env,
                                                                std::uint64_t min_val,
@@ -1746,6 +1782,10 @@ bool RuntimeOptions::parse_option(std::string_view key, std::string_view value) 
         spec_adaptive_d = parse_config_tri_mode_str(key, value);
     } else if (key == "--spec-auto") {
         spec_auto = parse_config_tri_mode_str(key, value);
+    } else if (key == "--spec-concurrency-gate") {
+        spec_concurrency_gate = parse_config_tri_mode_str(key, value);
+    } else if (key == "--mixed-batch-prefill-cap") {
+        mixed_batch_prefill_cap = parse_config_mixed_prefill_cap_str(key, value);
     } else if (key == "--slot-sched-expert-aware") {
         slot_sched_expert_aware = parse_config_tri_mode_str(key, value);
     } else if (key == "--pinned-sync") {
@@ -1900,6 +1940,8 @@ RuntimeOptions ResolvedRuntimeConfig::to_options() const {
     out.l1l2_antipingpong = l1l2_antipingpong;
     out.spec_adaptive_d = spec_adaptive_d;
     out.spec_auto = spec_auto;
+    out.spec_concurrency_gate = spec_concurrency_gate;
+    out.mixed_batch_prefill_cap = mixed_batch_prefill_cap;
     out.slot_sched_expert_aware = slot_sched_expert_aware;
     out.pinned_sync = pinned_sync;
     return out;
@@ -2125,6 +2167,8 @@ void ResolvedRuntimeConfig::write_json(std::ostream & out) const {
     emit_bool("l1l2-antipingpong", l1l2_antipingpong, l1l2_antipingpong, sources.l1l2_antipingpong);
     emit_str("spec-adaptive-d", spec_adaptive_d, spec_adaptive_d, sources.spec_adaptive_d);
     emit_str("spec-auto", spec_auto, spec_auto, sources.spec_auto);
+    emit_str("spec-concurrency-gate", spec_concurrency_gate, spec_concurrency_gate, sources.spec_concurrency_gate);
+    emit_str("mixed-batch-prefill-cap", mixed_batch_prefill_cap, mixed_batch_prefill_cap, sources.mixed_batch_prefill_cap);
     emit_str("slot-sched-expert-aware", slot_sched_expert_aware, slot_sched_expert_aware, sources.slot_sched_expert_aware);
     emit_bool("pinned-sync", pinned_sync, pinned_sync, sources.pinned_sync);
     out << '}';
@@ -2291,6 +2335,10 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         preset_reasons["spec-adaptive-d"] = "ppr_preset(exact): fixed draft length";
         preset.spec_auto = "off";
         preset_reasons["spec-auto"] = "ppr_preset(exact): disable auto speculative decoding in exact mode";
+        preset.spec_concurrency_gate = "off";
+        preset_reasons["spec-concurrency-gate"] = "ppr_preset(exact): fixed upstream speculative concurrency";
+        preset.mixed_batch_prefill_cap = "off";
+        preset_reasons["mixed-batch-prefill-cap"] = "ppr_preset(exact): standard upstream mixed-batch sizing";
         preset.slot_sched_expert_aware = "off";
         preset_reasons["slot-sched-expert-aware"] = "ppr_preset(exact): standard upstream slot order";
         preset.pinned_sync = false;
@@ -2318,6 +2366,10 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         preset_reasons["spec-adaptive-d"] = "ppr_preset(balanced): MoE paging-aware adaptive draft length D";
         preset.spec_auto = "auto";
         preset_reasons["spec-auto"] = "ppr_preset(balanced): auto speculative selection/chaining with KV auto-yield";
+        preset.spec_concurrency_gate = "auto";
+        preset_reasons["spec-concurrency-gate"] = "ppr_preset(balanced): sparse MoE multi-slot speculative gating";
+        preset.mixed_batch_prefill_cap = "auto";
+        preset_reasons["mixed-batch-prefill-cap"] = "ppr_preset(balanced): cap mixed-batch prefill to 1 ubatch while decoders active";
         preset.slot_sched_expert_aware = "auto";
         preset_reasons["slot-sched-expert-aware"] = "ppr_preset(balanced): phase-pure expert-aware slot scheduling";
         preset.pinned_sync = false;
@@ -2345,6 +2397,10 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         preset_reasons["spec-adaptive-d"] = "ppr_preset(throughput): MoE paging-aware adaptive draft length D";
         preset.spec_auto = "auto";
         preset_reasons["spec-auto"] = "ppr_preset(throughput): auto speculative selection/chaining with KV auto-yield";
+        preset.spec_concurrency_gate = "auto";
+        preset_reasons["spec-concurrency-gate"] = "ppr_preset(throughput): sparse MoE multi-slot speculative gating";
+        preset.mixed_batch_prefill_cap = "auto";
+        preset_reasons["mixed-batch-prefill-cap"] = "ppr_preset(throughput): cap mixed-batch prefill to 1 ubatch while decoders active";
         preset.slot_sched_expert_aware = "on";
         preset_reasons["slot-sched-expert-aware"] = "ppr_preset(throughput): expert-aware microbatch scheduling forced on";
         preset.pinned_sync = true;
@@ -3395,8 +3451,12 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         true, r.sources.l1l2_antipingpong, r.source_files, r.reasons);
 
     std::optional<std::string> env_spec_adaptive_d;
-    if (const char * v = nonempty_env("PPR_SPEC_ADAPTIVE_D")) {
-        env_spec_adaptive_d = parse_config_tri_mode_str("PPR_SPEC_ADAPTIVE_D", v);
+    if (!cli_opts.spec_adaptive_d.has_value() &&
+        !file_opts.spec_adaptive_d.has_value() &&
+        !dir_opts.spec_adaptive_d.has_value()) {
+        if (const char * v = nonempty_env("PPR_SPEC_ADAPTIVE_D")) {
+            env_spec_adaptive_d = parse_config_tri_mode_str("PPR_SPEC_ADAPTIVE_D", v);
+        }
     }
     r.spec_adaptive_d = pick_layered_option(
         "spec-adaptive-d", cli_opts.spec_adaptive_d,
@@ -3406,8 +3466,12 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         std::string{"auto"}, r.sources.spec_adaptive_d, r.source_files, r.reasons);
 
     std::optional<std::string> env_spec_auto;
-    if (const char * v = nonempty_env("PPR_SPEC_AUTO")) {
-        env_spec_auto = parse_config_tri_mode_str("PPR_SPEC_AUTO", v);
+    if (!cli_opts.spec_auto.has_value() &&
+        !file_opts.spec_auto.has_value() &&
+        !dir_opts.spec_auto.has_value()) {
+        if (const char * v = nonempty_env("PPR_SPEC_AUTO")) {
+            env_spec_auto = parse_config_tri_mode_str("PPR_SPEC_AUTO", v);
+        }
     }
     r.spec_auto = pick_layered_option(
         "spec-auto", cli_opts.spec_auto,
@@ -3416,9 +3480,54 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         env_spec_auto, preset.spec_auto, preset_reasons,
         std::string{"off"}, r.sources.spec_auto, r.source_files, r.reasons);
 
+    std::optional<std::string> env_spec_concurrency_gate;
+    if (!cli_opts.spec_concurrency_gate.has_value() &&
+        !file_opts.spec_concurrency_gate.has_value() &&
+        !dir_opts.spec_concurrency_gate.has_value()) {
+        if (const char * v = nonempty_env("PPR_SPEC_CONCURRENCY_GATE")) {
+            env_spec_concurrency_gate = parse_config_tri_mode_str("PPR_SPEC_CONCURRENCY_GATE", v);
+        }
+    }
+    r.spec_concurrency_gate = pick_layered_option(
+        "spec-concurrency-gate", cli_opts.spec_concurrency_gate,
+        file_opts.spec_concurrency_gate, layers.files,
+        dir_opts.spec_concurrency_gate, layers.config_dir,
+        env_spec_concurrency_gate, preset.spec_concurrency_gate, preset_reasons,
+        std::string{"auto"}, r.sources.spec_concurrency_gate, r.source_files, r.reasons);
+
+    std::optional<std::string> env_mixed_prefill_cap;
+    if (!cli_opts.mixed_batch_prefill_cap.has_value() &&
+        !file_opts.mixed_batch_prefill_cap.has_value() &&
+        !dir_opts.mixed_batch_prefill_cap.has_value()) {
+        std::optional<std::string> env_cap_primary;
+        std::optional<std::string> env_cap_alias;
+        if (const char * v = nonempty_env("PPR_MIXED_PREFILL_CAP")) {
+            env_cap_primary = parse_config_mixed_prefill_cap_str("PPR_MIXED_PREFILL_CAP", v);
+        }
+        if (const char * v2 = nonempty_env("PPR_MIXED_BATCH_PREFILL_CAP")) {
+            env_cap_alias = parse_config_mixed_prefill_cap_str("PPR_MIXED_BATCH_PREFILL_CAP", v2);
+        }
+        if (env_cap_primary.has_value() && env_cap_alias.has_value() &&
+            *env_cap_primary != *env_cap_alias) {
+            throw Error(Failure::invalid_group,
+                        "conflicting environment variables PPR_MIXED_PREFILL_CAP and PPR_MIXED_BATCH_PREFILL_CAP");
+        }
+        env_mixed_prefill_cap = env_cap_primary.has_value() ? env_cap_primary : env_cap_alias;
+    }
+    r.mixed_batch_prefill_cap = pick_layered_option(
+        "mixed-batch-prefill-cap", cli_opts.mixed_batch_prefill_cap,
+        file_opts.mixed_batch_prefill_cap, layers.files,
+        dir_opts.mixed_batch_prefill_cap, layers.config_dir,
+        env_mixed_prefill_cap, preset.mixed_batch_prefill_cap, preset_reasons,
+        std::string{"auto"}, r.sources.mixed_batch_prefill_cap, r.source_files, r.reasons);
+
     std::optional<std::string> env_slot_sched;
-    if (const char * v = nonempty_env("PPR_SLOT_SCHED_EXPERT_AWARE")) {
-        env_slot_sched = parse_config_tri_mode_str("PPR_SLOT_SCHED_EXPERT_AWARE", v);
+    if (!cli_opts.slot_sched_expert_aware.has_value() &&
+        !file_opts.slot_sched_expert_aware.has_value() &&
+        !dir_opts.slot_sched_expert_aware.has_value()) {
+        if (const char * v = nonempty_env("PPR_SLOT_SCHED_EXPERT_AWARE")) {
+            env_slot_sched = parse_config_tri_mode_str("PPR_SLOT_SCHED_EXPERT_AWARE", v);
+        }
     }
     r.slot_sched_expert_aware = pick_layered_option(
         "slot-sched-expert-aware", cli_opts.slot_sched_expert_aware,
@@ -3427,9 +3536,18 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         env_slot_sched, preset.slot_sched_expert_aware, preset_reasons,
         std::string{"off"}, r.sources.slot_sched_expert_aware, r.source_files, r.reasons);
 
-    std::optional<bool> env_pinned_sync = parse_flex_bool_env("PPR_HIP_PINNED_SYNC");
-    if (!env_pinned_sync.has_value()) {
-        env_pinned_sync = parse_flex_bool_env("PPR_CUDA_PINNED_SYNC");
+    std::optional<bool> env_pinned_sync;
+    if (!cli_opts.pinned_sync.has_value() &&
+        !file_opts.pinned_sync.has_value() &&
+        !dir_opts.pinned_sync.has_value()) {
+        std::optional<bool> env_hip_ps = parse_flex_bool_env("PPR_HIP_PINNED_SYNC");
+        std::optional<bool> env_cuda_ps = parse_flex_bool_env("PPR_CUDA_PINNED_SYNC");
+        if (env_hip_ps.has_value() && env_cuda_ps.has_value() &&
+            *env_hip_ps != *env_cuda_ps) {
+            throw Error(Failure::invalid_group,
+                        "conflicting environment variables PPR_HIP_PINNED_SYNC and PPR_CUDA_PINNED_SYNC");
+        }
+        env_pinned_sync = env_hip_ps.has_value() ? env_hip_ps : env_cuda_ps;
     }
     r.pinned_sync = pick_layered_option(
         "pinned-sync", cli_opts.pinned_sync,
@@ -3518,6 +3636,310 @@ ResolvedRuntimeConfig resolve_server_runtime_config(bool resolve_io_backend) {
     AutoPresetContext auto_ctx;
     auto_ctx.enabled = false;
     return resolve_server_runtime_config(auto_ctx, resolve_io_backend);
+}
+
+void validate_server_profile_matches(const ProfileValidationContext & ctx) {
+    std::vector<ProfileMatchSpec> matches;
+    {
+        std::lock_guard<std::mutex> lk(server_runtime_layers_mu());
+        if (!server_runtime_layers_set_flag()) {
+            return;
+        }
+        matches = server_runtime_layers_store().profile_matches;
+    }
+    if (!matches.empty()) {
+        validate_profile_matches(matches, ctx);
+    }
+}
+
+PprCliPreprocessResult preprocess_ppr_cli_args(int argc, char ** argv, bool apply_server_layers) {
+    PprCliPreprocessResult res;
+    res.filtered_argv.reserve(static_cast<std::size_t>(argc > 0 ? argc : 0) + 1);
+    if (argc > 0 && argv != nullptr) {
+        res.filtered_argv.push_back(argv[0]);
+    }
+
+    bool has_cli_preset = false;
+    std::string cli_preset;
+    std::vector<std::string> config_files;
+    std::string config_dir;
+    bool has_cli_slot_sched = false;
+    std::string cli_slot_sched;
+    bool has_cli_pinned_sync = false;
+    std::string cli_pinned_sync;
+    bool has_cli_spec_auto = false;
+    std::string cli_spec_auto;
+    bool has_cli_spec_concurrency_gate = false;
+    std::string cli_spec_concurrency_gate;
+    bool has_cli_mixed_batch_prefill_cap = false;
+    std::string cli_mixed_batch_prefill_cap;
+
+    auto extract_flag_value = [&](int & i, std::string_view arg, std::string_view name,
+                                  bool & seen, std::string & dst) -> bool {
+        if (arg == name) {
+            if (i + 1 >= argc || argv[i + 1] == nullptr) {
+                throw Error(Failure::invalid_group, std::string(name) + " requires a value");
+            }
+            seen = true;
+            dst = argv[++i];
+            return true;
+        }
+        const std::string eq = std::string(name) + "=";
+        if (arg.rfind(eq, 0) == 0) {
+            seen = true;
+            dst = std::string(arg.substr(eq.size()));
+            return true;
+        }
+        return false;
+    };
+
+    for (int i = 1; i < argc; ++i) {
+        if (argv[i] == nullptr) {
+            continue;
+        }
+        const std::string_view arg(argv[i]);
+        if (arg == "--") {
+            for (int j = i; j < argc; ++j) {
+                res.filtered_argv.push_back(argv[j]);
+            }
+            break;
+        }
+        if (arg == "-h" || arg == "--help") {
+            res.help_requested = true;
+            res.filtered_argv.push_back(argv[i]);
+            continue;
+        }
+        if (arg == "--ppr-preset" || arg.rfind("--ppr-preset=", 0) == 0) {
+            extract_flag_value(i, arg, "--ppr-preset", has_cli_preset, cli_preset);
+            continue;
+        }
+        if (arg == "--config" || arg.rfind("--config=", 0) == 0) {
+            bool seen = false;
+            std::string val;
+            extract_flag_value(i, arg, "--config", seen, val);
+            if (val.empty()) {
+                throw Error(Failure::invalid_group, "--config requires a non-empty file path");
+            }
+            config_files.push_back(std::move(val));
+            continue;
+        }
+        if (arg == "--config-dir" || arg.rfind("--config-dir=", 0) == 0) {
+            bool seen = false;
+            extract_flag_value(i, arg, "--config-dir", seen, config_dir);
+            if (config_dir.empty()) {
+                throw Error(Failure::invalid_group, "--config-dir requires a non-empty directory path");
+            }
+            continue;
+        }
+        if (arg == "--slot-sched-expert-aware" || arg.rfind("--slot-sched-expert-aware=", 0) == 0) {
+            extract_flag_value(i, arg, "--slot-sched-expert-aware", has_cli_slot_sched, cli_slot_sched);
+            continue;
+        }
+        if (arg == "--pinned-sync" || arg.rfind("--pinned-sync=", 0) == 0) {
+            extract_flag_value(i, arg, "--pinned-sync", has_cli_pinned_sync, cli_pinned_sync);
+            continue;
+        }
+        if (arg == "--spec-auto" || arg.rfind("--spec-auto=", 0) == 0) {
+            extract_flag_value(i, arg, "--spec-auto", has_cli_spec_auto, cli_spec_auto);
+            continue;
+        }
+        if (arg == "--spec-concurrency-gate" || arg.rfind("--spec-concurrency-gate=", 0) == 0) {
+            extract_flag_value(i, arg, "--spec-concurrency-gate",
+                               has_cli_spec_concurrency_gate, cli_spec_concurrency_gate);
+            continue;
+        }
+        if (arg == "--mixed-batch-prefill-cap" || arg.rfind("--mixed-batch-prefill-cap=", 0) == 0) {
+            extract_flag_value(i, arg, "--mixed-batch-prefill-cap",
+                               has_cli_mixed_batch_prefill_cap, cli_mixed_batch_prefill_cap);
+            continue;
+        }
+        res.filtered_argv.push_back(argv[i]);
+        // Skip the value token of upstream two-token flags (e.g. --alias --config, --prompt --spec-auto)
+        // so arbitrary flag values are never hijacked by PPR CLI extraction.
+        if (cli_option_takes_separate_value(arg) && i + 1 < argc) {
+            res.filtered_argv.push_back(argv[++i]);
+        }
+    }
+    res.filtered_argv.push_back(nullptr);
+
+    if (res.help_requested) {
+        return res;
+    }
+
+    reject_retired_runtime_cli_args(argc, argv);
+    reject_retired_runtime_env();
+
+    auto & layers = res.layers;
+    if (has_cli_preset) {
+        if (cli_preset.empty()) {
+            throw Error(Failure::invalid_group,
+                        "invalid --ppr-preset='' (expected exact, balanced, or throughput)");
+        }
+        layers.cli.ppr_preset = parse_config_ppr_preset("--ppr-preset", cli_preset);
+    }
+    if (has_cli_slot_sched) {
+        if (cli_slot_sched.empty()) {
+            throw Error(Failure::invalid_group,
+                        "invalid --slot-sched-expert-aware='' (expected auto, on, or off)");
+        }
+        if (!layers.cli.parse_option("--slot-sched-expert-aware", cli_slot_sched)) {
+            throw Error(Failure::invalid_group,
+                        "invalid --slot-sched-expert-aware='" + cli_slot_sched + "'");
+        }
+    }
+    if (has_cli_pinned_sync) {
+        if (cli_pinned_sync.empty()) {
+            throw Error(Failure::invalid_group,
+                        "invalid --pinned-sync='' (expected 0|1|on|off|true|false)");
+        }
+        if (!layers.cli.parse_option("--pinned-sync", cli_pinned_sync)) {
+            throw Error(Failure::invalid_group,
+                        "invalid --pinned-sync='" + cli_pinned_sync + "'");
+        }
+    }
+    if (has_cli_spec_auto) {
+        if (cli_spec_auto.empty()) {
+            throw Error(Failure::invalid_group,
+                        "invalid --spec-auto='' (expected off, auto, or on)");
+        }
+        if (!layers.cli.parse_option("--spec-auto", cli_spec_auto)) {
+            throw Error(Failure::invalid_group,
+                        "invalid --spec-auto='" + cli_spec_auto + "'");
+        }
+    }
+    if (has_cli_spec_concurrency_gate) {
+        if (cli_spec_concurrency_gate.empty()) {
+            throw Error(Failure::invalid_group,
+                        "invalid --spec-concurrency-gate='' (expected auto, on, or off)");
+        }
+        if (!layers.cli.parse_option("--spec-concurrency-gate", cli_spec_concurrency_gate)) {
+            throw Error(Failure::invalid_group,
+                        "invalid --spec-concurrency-gate='" + cli_spec_concurrency_gate + "'");
+        }
+    }
+    if (has_cli_mixed_batch_prefill_cap) {
+        if (cli_mixed_batch_prefill_cap.empty()) {
+            throw Error(Failure::invalid_group,
+                        "invalid --mixed-batch-prefill-cap='' (expected auto, off, or positive integer)");
+        }
+        if (!layers.cli.parse_option("--mixed-batch-prefill-cap", cli_mixed_batch_prefill_cap)) {
+            throw Error(Failure::invalid_group,
+                        "invalid --mixed-batch-prefill-cap='" + cli_mixed_batch_prefill_cap + "'");
+        }
+    }
+
+    if (!config_dir.empty()) {
+        layers.config_dir_path = config_dir;
+        for (const auto & fp : list_config_dir_files(config_dir)) {
+            const std::string fstr = fp.string();
+            ProfileMatchSpec match_spec;
+            load_config_file(fp, [&](std::string_view k, std::string_view v) {
+                return layers.config_dir.parse_option_from_file(k, v, fstr);
+            }, &match_spec);
+            if (!match_spec.empty()) {
+                layers.profile_matches.push_back(std::move(match_spec));
+            }
+            layers.loaded_files.push_back(fstr);
+        }
+    }
+    for (const auto & fstr : config_files) {
+        ProfileMatchSpec match_spec;
+        load_config_file(fstr, [&](std::string_view k, std::string_view v) {
+            return layers.files.parse_option_from_file(k, v, fstr);
+        }, &match_spec);
+        if (!match_spec.empty()) {
+            layers.profile_matches.push_back(std::move(match_spec));
+        }
+        layers.loaded_files.push_back(fstr);
+    }
+
+    if (has_cli_preset) {
+        res.router_passthrough.emplace_back("--ppr-preset");
+        res.router_passthrough.push_back(cli_preset);
+    }
+    if (!config_dir.empty()) {
+        res.router_passthrough.emplace_back("--config-dir");
+        res.router_passthrough.push_back(config_dir);
+    }
+    for (const auto & fstr : config_files) {
+        res.router_passthrough.emplace_back("--config");
+        res.router_passthrough.push_back(fstr);
+    }
+    if (has_cli_slot_sched) {
+        res.router_passthrough.emplace_back("--slot-sched-expert-aware");
+        res.router_passthrough.push_back(cli_slot_sched);
+    }
+    if (has_cli_pinned_sync) {
+        res.router_passthrough.emplace_back("--pinned-sync");
+        res.router_passthrough.push_back(cli_pinned_sync);
+    }
+    if (has_cli_spec_auto) {
+        res.router_passthrough.emplace_back("--spec-auto");
+        res.router_passthrough.push_back(cli_spec_auto);
+    }
+    if (has_cli_spec_concurrency_gate) {
+        res.router_passthrough.emplace_back("--spec-concurrency-gate");
+        res.router_passthrough.push_back(cli_spec_concurrency_gate);
+    }
+    if (has_cli_mixed_batch_prefill_cap) {
+        res.router_passthrough.emplace_back("--mixed-batch-prefill-cap");
+        res.router_passthrough.push_back(cli_mixed_batch_prefill_cap);
+    }
+
+    if (apply_server_layers) {
+        set_server_runtime_layers(layers);
+        res.boot_config = resolve_server_runtime_config(/*resolve_io_backend=*/false);
+        normalize_pinned_sync_env(res.boot_config);
+    } else {
+        AutoPresetContext auto_ctx;
+        auto_ctx.enabled = false;
+        res.boot_config = resolve_runtime_config(layers, auto_ctx, /*resolve_io_backend=*/false);
+    }
+
+    res.has_ppr_cli_or_config =
+        res.boot_config.ppr_preset != PprPresetMode::none ||
+        !config_files.empty() || !config_dir.empty() ||
+        has_cli_slot_sched || has_cli_pinned_sync || has_cli_spec_auto ||
+        has_cli_spec_concurrency_gate || has_cli_mixed_batch_prefill_cap;
+    return res;
+}
+
+const char * ppr_cli_usage_text() noexcept {
+    return
+        "\n----- PPR on-demand & serving options -----\n\n"
+        "--ppr-preset <exact|balanced|throughput>\n"
+        "                                        PPR runtime preset (CLI > --config > --config-dir > env > preset > default)\n"
+        "--config <file>                         Load a PPR key=value configuration file (repeatable; later overrides earlier)\n"
+        "--config-dir <dir>                      Load top-level *.cfg files from directory in ASCII order\n"
+        "--spec-auto <off|auto|on>               Auto speculative selection/chaining & multi-stage KV yield (default: off; balanced/throughput: auto)\n"
+        "--spec-concurrency-gate <auto|on|off>   Sparse MoE multi-slot speculative gating (S=1 full, S=2 cap<=2, S>=3 skip; default: auto)\n"
+        "--mixed-batch-prefill-cap <auto|off|N>  Decode-priority mixed-batch prefill cap (default: auto = 1 ubatch while decoders active)\n"
+        "--slot-sched-expert-aware <off|auto|on> Multi-slot expert-aware fair microbatch scheduler (default: off)\n"
+        "--pinned-sync <0|1|on|off>              HIP/CUDA ABI 3 single-kernel pinned epoch sync (default: 0)\n";
+}
+
+std::string format_ppr_boot_summary(const ResolvedRuntimeConfig & rt) {
+    std::ostringstream oss;
+    oss << "[ppr-preset] active=" << ppr_preset_mode_name(rt.ppr_preset)
+        << " (source=" << config_source_name(rt.sources.ppr_preset) << ")"
+        << " kv_offload=" << kv_offload_mode_name(rt.kv_offload_mode)
+        << " kv_auto_exact=" << (rt.kv_auto_exact ? 1 : 0)
+        << " elastic=" << elastic_kv_borrow_mode_name(rt.kv_elastic_borrow)
+        << " cold_cpu=" << hetero_cold_cpu_mode_name(rt.hetero_cold_cpu)
+        << " async_overlap=" << async_overlap_mode_name(rt.async_overlap)
+        << " async_h2d=" << async_overlap_mode_name(rt.async_h2d)
+        << " spec_auto=" << rt.spec_auto
+        << " (source=" << config_source_name(rt.sources.spec_auto) << ")"
+        << " spec_adaptive_d=" << rt.spec_adaptive_d
+        << " spec_concurrency_gate=" << rt.spec_concurrency_gate
+        << " (source=" << config_source_name(rt.sources.spec_concurrency_gate) << ")"
+        << " mixed_prefill_cap=" << rt.mixed_batch_prefill_cap
+        << " (source=" << config_source_name(rt.sources.mixed_batch_prefill_cap) << ")"
+        << " slot_sched=" << rt.slot_sched_expert_aware
+        << " (source=" << config_source_name(rt.sources.slot_sched_expert_aware) << ")"
+        << " pinned_sync=" << (rt.pinned_sync ? 1 : 0)
+        << " (source=" << config_source_name(rt.sources.pinned_sync) << ")";
+    return oss.str();
 }
 
 void normalize_pinned_sync_env(const ResolvedRuntimeConfig & rt) noexcept {
@@ -3649,6 +4071,8 @@ RuntimeOptions merge_runtime_options(const RuntimeOptions & base, const RuntimeO
     merge_opt(out.l1l2_antipingpong, override_opts.l1l2_antipingpong);
     merge_opt(out.spec_adaptive_d, override_opts.spec_adaptive_d);
     merge_opt(out.spec_auto, override_opts.spec_auto);
+    merge_opt(out.spec_concurrency_gate, override_opts.spec_concurrency_gate);
+    merge_opt(out.mixed_batch_prefill_cap, override_opts.mixed_batch_prefill_cap);
     merge_opt(out.slot_sched_expert_aware, override_opts.slot_sched_expert_aware);
     merge_opt(out.pinned_sync, override_opts.pinned_sync);
     return out;

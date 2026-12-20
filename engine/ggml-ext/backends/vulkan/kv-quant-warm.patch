@@ -1,0 +1,366 @@
+diff --git a/ggml/include/ggml-vulkan.h b/ggml/include/ggml-vulkan.h
+index ed5ea5f..1f28099 100644
+--- a/ggml/include/ggml-vulkan.h
++++ b/ggml/include/ggml-vulkan.h
+@@ -3,6 +3,9 @@
+ #include "ggml.h"
+ #include "ggml-backend.h"
+ 
++// PPR optional Vulkan quantized warm KV gather kernel extension (ggml-ext/backends/vulkan/kv-quant-warm.patch)
++#define GGML_PPR_EXT_VULKAN_KV_QUANT_WARM_ABI 1
++
+ #ifdef  __cplusplus
+ extern "C" {
+ #endif
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index 150f0a2..e89baf5 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -342,6 +342,26 @@ struct vk_op_top_k_rows_push_constants {
+     uint32_t d_offset;
+ };
+ 
++struct vk_op_ppr_kv_quant_warm_push_constants {
++    uint32_t n_embd_pairs;
++    uint32_t n_out_rows;
++    uint32_t n_cold;
++    uint32_t n_warm_rows;
++    uint32_t warm_row_bytes;
++    uint32_t bits;
++    uint32_t group_size;
++    uint32_t g_bytes;
++    uint32_t n_hot_cap;
++    uint32_t hot_stride_u32;
++    uint32_t hot_is_f32;
++    uint32_t warm_off_bytes;
++    uint32_t wrows_off;
++    uint32_t hot_off_u32;
++    uint32_t hrows_off;
++    uint32_t dst_off_u32;
++};
++static_assert(sizeof(vk_op_ppr_kv_quant_warm_push_constants) <= 128);
++
+ struct vk_op_count_experts_push_constants {
+     uint32_t ne00;
+     uint32_t ne01;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index e85b470..a68fff0 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1059,6 +1059,7 @@ struct vk_device_struct {
+     vk_pipeline pipeline_top_k_mask_f16;
+     vk_pipeline pipeline_top_k_mask_f32;
+     vk_pipeline pipeline_top_k_rows[3]; // I32 list, F16 mask, F32 mask
++    vk_pipeline pipeline_ppr_kv_quant_warm;
+     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
+     vk_pipeline pipeline_im2col_f32, pipeline_im2col_f32_f16;
+     vk_pipeline pipeline_im2col_3d_f32, pipeline_im2col_3d_f32_f16;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 468798e..0e130ef 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4536,6 +4536,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         ggml_vk_create_pipeline(device, device->pipeline_top_k_rows[1], "top_k_rows_f16", top_k_rows_f16_len, top_k_rows_f16_data, "main", 6, sizeof(vk_op_top_k_rows_push_constants), {1, 1, 1}, {vk_top_k_rows_wg, vk_top_k_rows_max_top}, 1, true, true);
+         ggml_vk_create_pipeline(device, device->pipeline_top_k_rows[2], "top_k_rows_f32", top_k_rows_f32_len, top_k_rows_f32_data, "main", 6, sizeof(vk_op_top_k_rows_push_constants), {1, 1, 1}, {vk_top_k_rows_wg, vk_top_k_rows_max_top}, 1, true, true);
+     }
++    ggml_vk_create_pipeline(device, device->pipeline_ppr_kv_quant_warm, "ppr_kv_quant_warm", ppr_kv_quant_warm_len, ppr_kv_quant_warm_data, "main", 5, sizeof(vk_op_ppr_kv_quant_warm_push_constants), {128, 1, 1}, {}, 1);
+ 
+     for (auto &s : device->pipeline_solve_tri_f32) {
+         const vk_solve_tri_pipeline_state &state = s.first;
+@@ -9053,6 +9054,153 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
+         { (uint32_t)dst->ne[1], (uint32_t)dst->ne[2], (uint32_t)dst->ne[3] });
+ }
+ 
++static bool ggml_vk_is_ppr_kv_quant_warm(const ggml_tensor * op) {
++    const char * id = ggml_internal_op_id(op);
++    return id != nullptr && strcmp(id, "ppr_ext_kv_quant_warm_gather") == 0;
++}
++
++static bool ggml_vk_ppr_kv_quant_warm_supported(const vk_device & device, const ggml_tensor * op) {
++    if (!ggml_vk_is_ppr_kv_quant_warm(op) || device->pipeline_ppr_kv_quant_warm == nullptr) {
++        return false;
++    }
++    const ggml_tensor * warm = op->src[0];
++    const ggml_tensor * rows = op->src[1];
++    if (warm == nullptr || rows == nullptr) {
++        return false;
++    }
++    if (warm->type != GGML_TYPE_I8 || rows->type != GGML_TYPE_I32 || op->type != GGML_TYPE_F16) {
++        return false;
++    }
++    if (!ggml_is_contiguous(warm) || !ggml_is_contiguous(rows) || !ggml_is_contiguous(op)) {
++        return false;
++    }
++    if (op->ne[2] != 1 || op->ne[3] != 1 || warm->ne[2] != 1 || warm->ne[3] != 1 ||
++        rows->ne[1] != 1 || rows->ne[2] != 1 || rows->ne[3] != 1) {
++        return false;
++    }
++    struct ggml_custom_op_params p;
++    memcpy(&p, op->op_params, sizeof(p));
++    const int bits       = (p.n_tasks >> 16) & 0xFFFF;
++    const int group_size = p.n_tasks & 0xFFFF;
++    if ((bits != 2 && bits != 3) || (group_size != 32 && group_size != 64)) {
++        return false;
++    }
++    const int64_t n_embd     = op->ne[0];
++    const int64_t n_out_rows = op->ne[1];
++    if (n_embd <= 0 || n_out_rows <= 0 || (n_embd % group_size) != 0) {
++        return false;
++    }
++    const int64_t g_bytes            = 4 + (group_size * bits) / 8;
++    const int64_t expected_row_bytes = (n_embd / group_size) * g_bytes;
++    if (warm->ne[0] != expected_row_bytes || warm->ne[1] <= 0) {
++        return false;
++    }
++    if (static_cast<uint64_t>(warm->ne[1]) * static_cast<uint64_t>(expected_row_bytes) > UINT32_MAX - 256u) {
++        return false;
++    }
++    if (static_cast<uint64_t>(n_out_rows) * static_cast<uint64_t>(n_embd) * 2ULL > UINT32_MAX - 256u) {
++        return false;
++    }
++    const auto & max_wg = device->properties.limits.maxComputeWorkGroupCount;
++    if (CEIL_DIV(n_embd / 2, (int64_t)128) > max_wg[0]) {
++        return false;
++    }
++    auto check_align4 = [&](const ggml_tensor * t) -> bool {
++        if (!t) {
++            return true;
++        }
++        if (!t->buffer) {
++            return (t->view_offs & 3u) == 0u;
++        }
++        return (ggml_vk_tensor_buffer_offset(device, t) & 3u) == 0u;
++    };
++    if (!check_align4(warm) || !check_align4(rows) || !check_align4(op)) {
++        return false;
++    }
++
++    const ggml_tensor * hot      = op->src[2];
++    const ggml_tensor * hot_rows = op->src[3];
++    if (hot == nullptr && hot_rows == nullptr) {
++        return rows->ne[0] == n_out_rows;
++    }
++    if (hot == nullptr || hot_rows == nullptr) {
++        return false;
++    }
++    if (hot->type != GGML_TYPE_F16 && hot->type != GGML_TYPE_F32) {
++        return false;
++    }
++    const size_t elem_size = ggml_type_size(hot->type);
++    if (hot->ne[0] != n_embd || hot->ne[1] <= 0 || hot->ne[2] != 1 || hot->ne[3] != 1 ||
++        hot->nb[0] != elem_size || hot->nb[1] < static_cast<size_t>(n_embd) * elem_size ||
++        (hot->nb[1] & 3u) != 0u) {
++        return false;
++    }
++    if (static_cast<uint64_t>(hot->ne[1]) * static_cast<uint64_t>(hot->nb[1]) > UINT32_MAX - 256u) {
++        return false;
++    }
++    if (hot_rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(hot_rows) ||
++        hot_rows->ne[0] <= 0 || hot_rows->ne[1] != 1 || hot_rows->ne[2] != 1 || hot_rows->ne[3] != 1) {
++        return false;
++    }
++    if (!check_align4(hot) || !check_align4(hot_rows)) {
++        return false;
++    }
++    return rows->ne[0] > 0 && (rows->ne[0] + hot_rows->ne[0]) == n_out_rows;
++}
++
++static void ggml_vk_ppr_kv_quant_warm(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst) {
++    const ggml_tensor * warm     = dst->src[0];
++    const ggml_tensor * rows     = dst->src[1];
++    const ggml_tensor * hot      = dst->src[2];
++    const ggml_tensor * hot_rows = dst->src[3];
++    if (dst->ne[0] <= 0 || dst->ne[1] <= 0) {
++        return;
++    }
++    vk_pipeline pipeline = ctx->device->pipeline_ppr_kv_quant_warm;
++    GGML_ASSERT(pipeline != nullptr);
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++
++    struct ggml_custom_op_params p;
++    memcpy(&p, dst->op_params, sizeof(p));
++    const uint32_t bits       = static_cast<uint32_t>((p.n_tasks >> 16) & 0xFFFF);
++    const uint32_t group_size = static_cast<uint32_t>(p.n_tasks & 0xFFFF);
++    const uint32_t g_bytes    = 4u + (group_size * bits) / 8u;
++
++    const vk_subbuffer warm_buf  = ggml_vk_tensor_subbuffer(ctx, warm, true);
++    const vk_subbuffer wrows_buf = ggml_vk_tensor_subbuffer(ctx, rows, true);
++    const vk_subbuffer hot_buf   = hot      ? ggml_vk_tensor_subbuffer(ctx, hot, true)      : warm_buf;
++    const vk_subbuffer hrows_buf = hot_rows ? ggml_vk_tensor_subbuffer(ctx, hot_rows, true) : wrows_buf;
++    const vk_subbuffer dst_buf   = ggml_vk_tensor_subbuffer(ctx, dst, true);
++
++    const uint32_t n_embd_pairs = static_cast<uint32_t>(dst->ne[0] / 2);
++    const uint32_t n_out_rows   = static_cast<uint32_t>(dst->ne[1]);
++    const uint32_t wg_y         = std::min<uint32_t>(
++        n_out_rows, std::min<uint32_t>(65535u, ctx->device->properties.limits.maxComputeWorkGroupCount[1]));
++
++    vk_op_ppr_kv_quant_warm_push_constants pc = {
++        n_embd_pairs,
++        n_out_rows,
++        static_cast<uint32_t>(rows->ne[0]),
++        static_cast<uint32_t>(warm->ne[1]),
++        static_cast<uint32_t>(warm->ne[0]),
++        bits,
++        group_size,
++        g_bytes,
++        hot ? static_cast<uint32_t>(hot->ne[1]) : 0u,
++        hot ? static_cast<uint32_t>(hot->nb[1] / 4u) : 0u,
++        (hot && hot->type == GGML_TYPE_F32) ? 1u : 0u,
++        get_misalign_bytes(ctx, warm),
++        get_misalign_bytes(ctx, rows) / 4u,
++        hot      ? (get_misalign_bytes(ctx, hot) / 4u)      : 0u,
++        hot_rows ? (get_misalign_bytes(ctx, hot_rows) / 4u) : 0u,
++        get_misalign_bytes(ctx, dst) / 4u,
++    };
++
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++        { warm_buf, wrows_buf, hot_buf, hrows_buf, dst_buf },
++        pc, { n_embd_pairs, wg_y, 1u });
++}
++
+ static bool ggml_vk_is_top_k_rows(const ggml_tensor * op) {
+     const char * id = ggml_internal_op_id(op);
+     return id != nullptr && strcmp(id, "ggml_internal_top_k_rows") == 0;
+@@ -15545,8 +15693,12 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+         break;
+ 
+     case GGML_OP_CUSTOM:
+-        GGML_ASSERT(ggml_vk_is_top_k_rows(node));
+-        ggml_vk_top_k_rows(ctx, compute_ctx, node);
++        if (ggml_vk_is_ppr_kv_quant_warm(node)) {
++            ggml_vk_ppr_kv_quant_warm(ctx, compute_ctx, node);
++        } else {
++            GGML_ASSERT(ggml_vk_is_top_k_rows(node));
++            ggml_vk_top_k_rows(ctx, compute_ctx, node);
++        }
+ 
+         break;
+ 
+@@ -18975,6 +19127,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+             }
+         case GGML_OP_CUSTOM:
+             {
++                if (ggml_vk_is_ppr_kv_quant_warm(op)) {
++                    return ggml_vk_ppr_kv_quant_warm_supported(device, op);
++                }
+                 // Only the internal op ggml_internal_top_k_rows. Its builder checks the types, n_group and the grouped
+                 // list size.
+                 if (!ggml_vk_is_top_k_rows(op) || device->pipeline_top_k_rows[0] == nullptr) {
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/ppr_kv_quant_warm.comp b/ggml/src/ggml-vulkan/vulkan-shaders/ppr_kv_quant_warm.comp
+new file mode 100644
+index 0000000..f0f1953
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/ppr_kv_quant_warm.comp
+@@ -0,0 +1,100 @@
++#version 450
++
++layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
++
++layout(binding = 0) readonly  buffer Warm     { uint data_warm[];  };
++layout(binding = 1) readonly  buffer WarmRows { int  data_wrows[]; };
++layout(binding = 2) readonly  buffer Hot      { uint data_hot[];   };
++layout(binding = 3) readonly  buffer HotRows  { int  data_hrows[]; };
++layout(binding = 4) writeonly buffer Dst      { uint data_dst[];   };
++
++layout(push_constant) uniform parameter {
++    uint n_embd_pairs;
++    uint n_out_rows;
++    uint n_cold;
++    uint n_warm_rows;
++    uint warm_row_bytes;
++    uint bits;
++    uint group_size;
++    uint g_bytes;
++    uint n_hot_cap;
++    uint hot_stride_u32;
++    uint hot_is_f32;
++    uint warm_off_bytes;
++    uint wrows_off;
++    uint hot_off_u32;
++    uint hrows_off;
++    uint dst_off_u32;
++} p;
++
++uint load_warm_u8(uint byte_off) {
++    return (data_warm[byte_off >> 2u] >> ((byte_off & 3u) * 8u)) & 0xFFu;
++}
++
++uint decode_elem_f16_bits(uint g_byte_off, uint li) {
++    // g_byte_off is guaranteed 4-byte aligned (all group byte sizes in {12, 16, 20, 28}).
++    const uint hdr_u32 = data_warm[g_byte_off >> 2u];
++    const uint lo_bits = hdr_u32 & 0xFFFFu;
++
++    uint q;
++    if (p.bits == 2u) {
++        const uint b = load_warm_u8(g_byte_off + 4u + (li >> 2u));
++        q = (b >> ((li & 3u) * 2u)) & 3u;
++    } else {
++        const uint o = g_byte_off + 4u + (li >> 3u) * 3u;
++        const uint w = load_warm_u8(o) | (load_warm_u8(o + 1u) << 8u) | (load_warm_u8(o + 2u) << 16u);
++        q = (w >> ((li & 7u) * 3u)) & 7u;
++    }
++
++    if (q == 0u) {
++        return lo_bits;
++    }
++
++    const vec2 hdr_f32 = unpackHalf2x16(hdr_u32);
++    // Avoid FMA contraction so rounding matches CPU kv_b3_decode_row_to_f16 and HIP __fadd_rn/__fmul_rn bit-for-bit.
++    precise float prod = float(q) * hdr_f32.y;
++    precise float val  = hdr_f32.x + prod;
++    val = clamp(val, -65504.0, 65504.0);
++    return packHalf2x16(vec2(val, 0.0)) & 0xFFFFu;
++}
++
++void main() {
++    const uint pair_idx = gl_GlobalInvocationID.x;
++    if (pair_idx >= p.n_embd_pairs) {
++        return;
++    }
++
++    const uint col0 = pair_idx * 2u;
++    const uint gi   = col0 / p.group_size;
++    const uint li0  = col0 & (p.group_size - 1u);
++    const uint li1  = li0 + 1u;
++
++    for (uint out_row = gl_WorkGroupID.y; out_row < p.n_out_rows; out_row += gl_NumWorkGroups.y) {
++        const uint dst_idx = p.dst_off_u32 + out_row * p.n_embd_pairs + pair_idx;
++
++        if (out_row < p.n_cold) {
++            const int src_row = data_wrows[p.wrows_off + out_row];
++            if (src_row < 0 || uint(src_row) >= p.n_warm_rows) {
++                data_dst[dst_idx] = 0u;
++            } else {
++                const uint g_byte_off = p.warm_off_bytes + uint(src_row) * p.warm_row_bytes + gi * p.g_bytes;
++                const uint h0 = decode_elem_f16_bits(g_byte_off, li0);
++                const uint h1 = decode_elem_f16_bits(g_byte_off, li1);
++                data_dst[dst_idx] = (h1 << 16u) | h0;
++            }
++        } else {
++            const int hr = data_hrows[p.hrows_off + (out_row - p.n_cold)];
++            if (hr < 0 || uint(hr) >= p.n_hot_cap) {
++                data_dst[dst_idx] = 0u;
++            } else if (p.hot_is_f32 != 0u) {
++                const uint hbase = p.hot_off_u32 + uint(hr) * p.hot_stride_u32 + col0;
++                const float f0 = uintBitsToFloat(data_hot[hbase]);
++                const float f1 = uintBitsToFloat(data_hot[hbase + 1u]);
++                data_dst[dst_idx] = packHalf2x16(vec2(f0, f1));
++            } else {
++                const uint hbase = p.hot_off_u32 + uint(hr) * p.hot_stride_u32 + pair_idx;
++                data_dst[dst_idx] = data_hot[hbase];
++            }
++        }
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 6ca59ce..c29cd1e 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -796,6 +796,7 @@ void process_shaders() {
+     string_to_spv("top_k_rows_i32", "top_k_rows.comp", {{"OUT_TYPE", "int"}, {"IS_LIST", "1"}});
+     string_to_spv("top_k_rows_f16", "top_k_rows.comp", {{"OUT_TYPE", "uint16_t"}, {"IS_LIST", "0"}});
+     string_to_spv("top_k_rows_f32", "top_k_rows.comp", {{"OUT_TYPE", "uint"}, {"IS_LIST", "0"}});
++    string_to_spv("ppr_kv_quant_warm", "ppr_kv_quant_warm.comp", {});
+     string_to_spv("cumsum_f32", "cumsum.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
+     string_to_spv("cumsum_multipass1_f32", "cumsum_multipass1.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
+     string_to_spv("cumsum_multipass2_f32", "cumsum_multipass2.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));

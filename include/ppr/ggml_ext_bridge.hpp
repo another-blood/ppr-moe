@@ -25,14 +25,17 @@
 #ifndef PPR_GGML_EXT_VULKAN_ASYNC_H2D
 #define PPR_GGML_EXT_VULKAN_ASYNC_H2D 0
 #endif
-#ifndef PPR_GGML_EXT_METAL_SHARED_MEM
-#define PPR_GGML_EXT_METAL_SHARED_MEM 0
-#endif
-#ifndef PPR_GGML_EXT_METAL_F8_MMID
-#define PPR_GGML_EXT_METAL_F8_MMID 0
-#endif
 #ifndef PPR_GGML_EXT_VULKAN_ADRENO_Q4K
 #define PPR_GGML_EXT_VULKAN_ADRENO_Q4K 0
+#endif
+#ifndef PPR_GGML_EXT_VULKAN_INKLING2_FUSION
+#define PPR_GGML_EXT_VULKAN_INKLING2_FUSION 0
+#endif
+#ifndef PPR_GGML_EXT_VULKAN_KV_QUANT_WARM
+#define PPR_GGML_EXT_VULKAN_KV_QUANT_WARM 0
+#endif
+#ifndef PPR_GGML_EXT_VULKAN_MMID_SMALL_BATCH
+#define PPR_GGML_EXT_VULKAN_MMID_SMALL_BATCH 0
 #endif
 #ifndef PPR_GGML_EXT_HIP_KV_QUANT_WARM
 #define PPR_GGML_EXT_HIP_KV_QUANT_WARM 0
@@ -42,6 +45,9 @@
 #endif
 #ifndef PPR_GGML_EXT_HIP_FATTN_KV_ROWS
 #define PPR_GGML_EXT_HIP_FATTN_KV_ROWS 0
+#endif
+#ifndef PPR_GGML_EXT_HIP_FATTN_BIAS_SCAN_MASK
+#define PPR_GGML_EXT_HIP_FATTN_BIAS_SCAN_MASK 0
 #endif
 #ifndef PPR_GGML_EXT_HIP_RDNA3_MMVQ
 #define PPR_GGML_EXT_HIP_RDNA3_MMVQ 0
@@ -59,20 +65,25 @@ struct CompileTimeCaps {
     bool hip_async_h2d;
     bool cuda_async_h2d;
     bool vulkan_async_h2d;
-    bool metal_shared_mem;
     // Primary: per-backend | Secondary: ops
-    bool metal_f8_mmid;
     bool vulkan_adreno_q4k;
+    bool vulkan_inkling2_fusion;
+    bool vulkan_kv_quant_warm;
+    bool vulkan_mmid_small_batch;
     bool hip_kv_quant_warm;
     bool cuda_kv_quant_warm;
     bool hip_fattn_kv_rows;
+    bool hip_fattn_bias_scan_mask;
     bool hip_rdna3_mmvq;
     bool metal_top_k_rows;
 
     constexpr bool any_enabled() const noexcept {
         return common_sched || hip_async_h2d || cuda_async_h2d ||
-               vulkan_async_h2d || metal_shared_mem || metal_f8_mmid || vulkan_adreno_q4k ||
-               hip_kv_quant_warm || cuda_kv_quant_warm || hip_fattn_kv_rows || hip_rdna3_mmvq ||
+               vulkan_async_h2d ||
+               vulkan_adreno_q4k || vulkan_inkling2_fusion ||
+               vulkan_kv_quant_warm || vulkan_mmid_small_batch ||
+               hip_kv_quant_warm || cuda_kv_quant_warm ||
+               hip_fattn_kv_rows || hip_fattn_bias_scan_mask || hip_rdna3_mmvq ||
                metal_top_k_rows;
     }
 };
@@ -82,12 +93,14 @@ inline constexpr CompileTimeCaps kCaps = {
     PPR_GGML_EXT_HIP_ASYNC_H2D != 0,
     PPR_GGML_EXT_CUDA_ASYNC_H2D != 0,
     PPR_GGML_EXT_VULKAN_ASYNC_H2D != 0,
-    PPR_GGML_EXT_METAL_SHARED_MEM != 0,
-    PPR_GGML_EXT_METAL_F8_MMID != 0,
     PPR_GGML_EXT_VULKAN_ADRENO_Q4K != 0,
+    PPR_GGML_EXT_VULKAN_INKLING2_FUSION != 0,
+    PPR_GGML_EXT_VULKAN_KV_QUANT_WARM != 0,
+    PPR_GGML_EXT_VULKAN_MMID_SMALL_BATCH != 0,
     PPR_GGML_EXT_HIP_KV_QUANT_WARM != 0,
     PPR_GGML_EXT_CUDA_KV_QUANT_WARM != 0,
     PPR_GGML_EXT_HIP_FATTN_KV_ROWS != 0,
+    PPR_GGML_EXT_HIP_FATTN_BIAS_SCAN_MASK != 0,
     PPR_GGML_EXT_HIP_RDNA3_MMVQ != 0,
     PPR_GGML_EXT_METAL_TOP_K_ROWS != 0,
 };
@@ -163,10 +176,6 @@ struct TransferBridge {
     // miss_bytes / NVMe presence so small Host-RAM misses stay inline on compute_queue while
     // large misses or disk-bound NVMe waves overlap on transfer_queue.
     static bool backend_async_h2d_uses_dynamic_threshold(ggml_backend_t backend) noexcept;
-
-    static constexpr bool has_native_metal_shared_handle() noexcept {
-        return kCaps.metal_shared_mem;
-    }
 
     static DirectSharedProbeResult probe_metal_shared_bank(
         const std::array<ggml_tensor *, 3> & banks,

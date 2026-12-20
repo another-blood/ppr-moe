@@ -228,7 +228,7 @@ HostBudgetPlan plan_host_budgets(const HostBudgetPlanInput & in) {
 
     // ---- Pre-init joint split (determines Host HS ceiling AND planned KV cold pool simultaneously) ----
 
-    // Tier 1a: Explicit KV disabled or entry point has no prompt cache (llama-cli / ppr-replay / decision model).
+    // Tier 1a: Explicit KV disabled or entry point has no prompt cache (llama-cli / decision model).
     const bool kv_explicitly_off =
         (in.kv_ram_budget_override.has_value() && *in.kv_ram_budget_override == 0) ||
         (!in.kv_ram_budget_override.has_value() && in.requested_cache_ram_mib == 0);

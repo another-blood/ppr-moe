@@ -349,4 +349,62 @@ struct ExternalDraftVramEstimate {
 ExternalDraftVramEstimate estimate_external_draft_vram(
     const ExternalDraftVramEstimateInput & input) noexcept;
 
+// v0.6.16: Concurrency-adaptive speculative gating for sparse MoE multi-slot serving (0 ggml/ diff).
+// At active_gen_slots >= 3 on sparse MoE (n_expert >= 32), verifying S*(1+D) tokens fans out unique
+// activated experts across 3x+ the weight budget and regresses aggregate throughput (-30% on gfx1151
+// Qwen4-35B 4-slot). Gating dynamically enables full speculative speed at S=1 (tail straggler) while
+// preserving peak aggregate throughput at S >= 3.
+enum class SpecConcurrencyGateMode : std::uint8_t {
+    off         = 0,
+    auto_select = 1,
+    on          = 2,
+};
+
+inline const char * spec_concurrency_gate_mode_name(SpecConcurrencyGateMode m) noexcept {
+    switch (m) {
+        case SpecConcurrencyGateMode::off:         return "off";
+        case SpecConcurrencyGateMode::auto_select: return "auto";
+        case SpecConcurrencyGateMode::on:          return "on";
+    }
+    return "auto";
+}
+
+SpecConcurrencyGateMode parse_spec_concurrency_gate_mode(
+    const char * s,
+    SpecConcurrencyGateMode fallback = SpecConcurrencyGateMode::auto_select) noexcept;
+
+struct SpecConcurrencyGateInput {
+    SpecConcurrencyGateMode mode = SpecConcurrencyGateMode::auto_select;
+    std::uint32_t active_gen_slots = 1;
+    std::uint32_t n_expert = 0;
+    std::uint32_t n_expert_used = 0;
+    bool          has_model_draft = false;
+    bool          has_ngram = false;
+    std::int32_t  user_n_max = 0;
+    std::int32_t  user_n_max_ngram = -1; // -1 = inherit, 0 = disabled, >0 = explicit cap
+    std::int32_t  user_n_max_model = -1; // -1 = inherit, 0 = disabled, >0 = explicit cap
+};
+
+struct SpecConcurrencyGateDecision {
+    bool         gated = false;
+    bool         skipped = false; // true when drafting is fully bypassed for this slot/step
+    std::int32_t n_max = 0;
+    std::int32_t n_max_ngram = -1;
+    std::int32_t n_max_model = -1;
+};
+
+SpecConcurrencyGateDecision evaluate_spec_concurrency_gate(
+    const SpecConcurrencyGateInput & in) noexcept;
+
+// v0.6.16: Mixed-batch decode-priority prefill cap (0 ggml/ diff).
+// When active decode slots are already in `batch` and n_batch > n_ubatch, capping mixed-batch
+// prefill to one ubatch (auto) prevents a single long prompt from stalling active decoders for
+// multiple ubatches (e.g. 2048/512 = 4x latency spike), while pure prefill keeps full n_batch.
+std::int32_t compute_mixed_batch_prefill_limit(
+    const char * mode_str,
+    std::int32_t n_batch,
+    std::int32_t n_ubatch,
+    std::int32_t current_batch_size,
+    bool         has_active_decode) noexcept;
+
 } // namespace ppr
