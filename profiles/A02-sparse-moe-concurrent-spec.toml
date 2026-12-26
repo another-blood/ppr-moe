@@ -1,0 +1,48 @@
+# [Tier A: 底层已有保证，可直接启用；适用于 llama-server --parallel > 1]
+# 覆盖组合：C10 高稀疏 MoE（E >= 32）+ 多并发（-np > 1）+ 投机解码
+# 说明：
+# - 投机高并发旁路由内置 spec.runtime_control.concurrency_gate 负责；
+# - 关于混批 prefill 限流：由于 mixed_prefill_cap="auto" 限制的是批总量 u，而显式数值 256 表示可追加量
+#   (b + 256)，在临界批量（如 n_ubatch=257/272 或硬件 effective_max_ubatch=256）下通用 256 规则仍会产生
+#   反向放宽（如 257->259、272->288）。因此通用模板默认保持内建 auto，下方可选规则默认注释关闭，
+#   仅在已证明部署满足 b_max + 256 <= u 或未来 E2 补齐仅收紧语义后按需启用。
+schema_version = 1
+
+[plan]
+passes        = ["balanced", "+spec.runtime_control", "+sched.slot_batching"]
+strict_tuning = false
+
+[pass.guard.desktop_vram]
+guard = "auto"
+
+[pass.spec.auto_select]
+mode = "auto"
+
+[pass.spec.runtime_control]
+adaptive_d       = "auto"
+concurrency_gate = "auto"
+sleep_mode       = "auto"
+
+[pass.sched.slot_batching]
+expert_aware      = "auto"
+mixed_prefill_cap = "auto"
+
+# [OPTIONAL_DEPLOYMENT_ONLY: 仅在已验证 b_max + 256 <= effective_max_ubatch（例如 n_ubatch >= 512 且未受硬件低钳位）
+#  或未来 E2 补齐仅收紧语义 min(auto_total, b + cap) 后，方可按需取消注释]
+# [[rule]]
+# name           = "cap_prefill_on_high_concurrency"
+# stage          = "runtime"
+# when           = "facts.sparsity_class == 'sparse_moe' && facts.n_ubatch >= 512 && telemetry.active_generating_slots >= 3"
+# cooldown_steps = 8
+#
+# [rule.set.sched.slot_batching]
+# mixed_prefill_cap = 256
+#
+# [[rule]]
+# name           = "restore_prefill_on_low_concurrency"
+# stage          = "runtime"
+# when           = "facts.sparsity_class == 'sparse_moe' && facts.n_ubatch >= 512 && telemetry.active_generating_slots <= 1"
+# cooldown_steps = 8
+#
+# [rule.set.sched.slot_batching]
+# mixed_prefill_cap = "auto"

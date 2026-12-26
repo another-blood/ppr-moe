@@ -231,15 +231,15 @@ LD_LIBRARY_PATH="$BIN" PPR_EXPERTS=1 \
 
 ## 5. 声明式 TOML 1.0 配置、跨平台规则与 Dry-Run 审计
 
-`--config` / `--config-dir` 同时支持旧式扁平 `.cfg` 与严格 **TOML 1.0 Pass 配置**（`schema_version = 1`、`[match]`、`[plan]`、`[pass.*]`、`[obs.telemetry]`、`[[rule]]`；字节值须使用严格整数单位如 `"1536MiB"` / `"2GiB"`）。
+`--config` / `--config-dir` 同时支持旧式扁平 `.cfg` 与严格 **TOML 1.0 Pass 配置**（`schema_version = 1`、`[match]`、`[plan]`、`[pass.*]`、`[obs.telemetry]`、`[[rule]]`；字节值须使用严格整数单位如 `"1536MiB"` / `"2GiB"`）。仓库随附 **14 份**开箱即用模板，详见 [profiles/README.md](../profiles/README.md)；如需编写自定义 Pass 或扩展参数，请参阅 [Pass 编写规范与优化项分层绑定手册](PASS_AUTHORING_AND_OPT_DISPATCH.md)。
 
-### 5.1 跨平台 TOML 1.0 配方模板（可直接复制使用）
+### 5.1 跨平台 TOML 1.0 配方模板（可直接复制使用，对应 [profiles/xplat-uma-headroom-and-io.toml](../profiles/xplat-uma-headroom-and-io.toml)）
 
 ```toml
 schema_version = 1
 
 [plan]
-preset = "balanced"
+passes = ["balanced"]
 
 [pass.guard.desktop_vram]
 headroom_tier = "medium"   # "auto" | "low" | "medium" | "high"（low 须受信任策略授权）
@@ -250,17 +250,17 @@ aos_pack_scope = "all_moe"
 aos_pack_min_free_bytes = "2GiB"
 
 [[rule]]
-id = "macos_tight_uma_io"
+name = "macos_tight_uma_io"
 stage = "load"
 when = 'facts.os == "macos" && facts.host_ram_total_mib <= 16384'
-[rule.set."io.storage_engine"]
+[rule.set.io.storage_engine]
 direct_io = "on"
 
 [[rule]]
-id = "android_mobile_io_threads"
+name = "android_mobile_io_threads"
 stage = "load"
 when = 'facts.os == "android"'
-[rule.set."io.storage_engine"]
+[rule.set.io.storage_engine]
 direct_io = "on"
 io_threads = 6
 ```
@@ -276,14 +276,14 @@ BIN=./build/vulkan/ondemand/cmake/bin
 LD_LIBRARY_PATH="$BIN" PPR_EXPERTS=1 \
 "$BIN/llama-cli" \
   -m /path/to/moe-model-q4_k_m.gguf -ngl 99 -c 32768 \
-  --config /path/to/xplat.toml \
+  --config profiles/xplat-uma-headroom-and-io.toml \
   --ppr-dry-run --ppr-dump-plan-json /tmp/ppr_plan.json
 
 # 2) 使用 --ppr-passes 在命令行快速覆写单个 Pass 键（示例：显式选择 ABI 2 后端调优变体）
 LD_LIBRARY_PATH="$BIN" PPR_EXPERTS=1 \
 "$BIN/llama-server" \
   -m /path/to/moe-model-q4_k_m.gguf -ngl 99 -c 32768 --ppr-preset balanced \
-  --ppr-passes 'backend.kernel_tuning.vk_mmid_small_batch=on'
+  --ppr-passes '+backend.kernel_tuning(vk_mmid_small_batch=on)'
 ```
 
 ### 5.3 两类审计 JSON 入口边界说明
@@ -296,7 +296,7 @@ LD_LIBRARY_PATH="$BIN" PPR_EXPERTS=1 \
 ```toml
 schema_version = 1
 
-[policy.desktop_vram]
+[pass.guard.desktop_vram]
 allow_uma_relax = true
 ```
 
@@ -312,16 +312,16 @@ allow_uma_relax = true
 | 环境变量 / CLI 入口 | 旧式 `.cfg` 键 / 推荐 TOML 1.0 键 | 取值 | 默认值 | 说明 |
 |---|---|---|---|---|
 | `PPR_EXPERTS` | — | `0 \| 1` | `0` | 在 `llama-cli` / `llama-server` 中开启 PPR 按需专家引擎 |
-| `PPR_PRESET` / `--ppr-preset` | `ppr-preset` / `[plan] preset` | `exact \| balanced \| throughput` | 未激活 | 一键场景预设（`llama-server` 与 `llama-cli` 均原生支持 `--ppr-preset`） |
+| `PPR_PRESET` / `--ppr-preset` | `ppr-preset` / `[plan] passes` | `exact \| balanced \| throughput` | 未激活 | 一键场景预设（`llama-server` 与 `llama-cli` 均原生支持 `--ppr-preset`；TOML `[plan]` 中写作 `passes = ["balanced"]`） |
 | `PPR_AUTO_OPT` | `auto-opt` / `[plan] auto_opt` | `on \| off` | `on` | 按硬件内存域自动应用推荐异构策略；设 `off` 便于手调对照 |
 | `PPR_DESKTOP_VRAM_GUARD` / `PPR_DESKTOP_VRAM_HEADROOM_TIER`（`--desktop-vram-headroom-tier`） / `PPR_DESKTOP_VRAM_MAX_PCT` | `desktop-vram-{guard,headroom-tier,max-pct}` / `[pass.guard.desktop_vram]` `{guard,headroom_tier,max_pct}` | `auto\|on\|off` / `auto\|low\|medium\|high` / `0\|off\|auto\|none \| 50.0..99.5` | `auto` / `auto`（UMA→`medium`，独显→`auto`） / 未设 | 比例化三档 UMA 余量与桌面显存护栏：`medium` 默认 `8%/4%/11%/88%` + 平台偏移，`high` 免授权，`low` 须受信任 `allow_uma_relax=true` 否则 fail-soft 回落 `medium`；独显维持 `256 MiB` 驱动底线 + `1536 MiB` 桌面头寸 0 漂移；`max_pct` 输入范围 `50.0..99.5`，超过 `98.0` 时运行期安全硬顶自动钳位至 `98.0%` 并记录告警 |
 | `--profile-match-os` | `[match] os`（与 `[[rule]]` `facts.{os,uma_platform,host_ram_total_mib}`） | `linux \| macos \| android \| windows \| other` | 未设 | 预加载 OS fail-closed 匹配键及 `load`/`runtime` 两阶段只读静态平台事实（枚举字面量编译期校验） |
-| `PPR_KV_OFFLOAD_MODE` | `kv-offload-mode` / `[pass.kv.tiered_m3] offload_mode` | `off \| tier_a \| b1_hybrid \| b2_paged \| auto`（兼容 `0`） | `tier_a`（`balanced` 下 `auto`） | 分级 KV 卸载模式；`auto` 依预算自动选择 `L0` / `auto q8_0` / `L2 M3-1` / `L3–L4 M3-2` / `B1`（`q4_0`/`q3_ppr`/`q2_ppr` 要求 32 对齐，`q3_k` 要求 256 对齐） |
-| `PPR_KV_ELASTIC_BORROW` | `kv-elastic-borrow` / `[pass.kv.elastic_borrow] mode` | `off \| auto \| on` | `off`（`balanced` 下 `auto`） | 弹性 `-c` KV 尾段原地借用（支持独显分页 MoE 与低内存分页 Type B UMA） |
-| `PPR_KV_STREAMING` / `PPR_KV_STREAMING_GRANULARITY` / `PPR_KV_STREAMING_CS_TOKENS` / `PPR_KV_STREAMING_CS_RATIO` / `PPR_STREAM_KV_PROFILE` | `kv-streaming*` / `[pass.kv.streaming_qsa]` `{mode,granularity,cs_tokens,cs_ratio,profile}` | `0\|1\|auto\|off\|on` / `low\|medium\|high` / 非负整数 / `(0.0, 1.0]` / `0\|1` | `0` / `low`（`G=4`） / `32768` / 未设 / `0` | 原生块稀疏 QSA `Streaming KV`（适用 `Qwen4` 独显单序列及 `-np > 1 --kv-unified` 多槽，UMA 与非统一多流自动旁路；与 `B2/M3`/`Elastic` 互斥；低优先级环境变量不会覆盖 `--config` / `--ppr-passes` 中更高优先级的 `kv-offload-mode`） |
-| `PPR_KV_DISK_DIR` / `PPR_KV_DISK_BUDGET` / `PPR_KV_RAM_BUDGET` | `kv-disk-{dir,budget}`, `kv-ram-budget` / `[pass.kv.tiered_m3]` | 路径 / `>= 16M` / 正字节值（如 `512M`） | 空 / `4G` / 未设 | 启用 `KvSpillArena` 磁盘换页；M3-2 活跃冷页换页须**同时设置**非空目录、正数 `PPR_KV_RAM_BUDGET` 与 `>= 16M` 磁盘预算（同步支持 `prompt_cache` `data_spec` `"PSPC"` 落盘） |
-| `PPR_KV_SPILL_DIRECT_IO` | `kv-spill-direct-io` / `[pass.kv.tiered_m3] spill_direct_io` | `off \| on \| auto`（兼容 `0 \| 1`） | `off` | 可选 4 KiB 对齐 `O_DIRECT` + `FS_NOCOW_FL` 冷 KV 换页（贯通 Prompt Cache 与 M3-2 B3 Arena；不支持时自动回退缓冲 I/O） |
-| `PPR_KV_B3_WARM_DTYPE` / `PPR_KV_PINNED_SCRATCH` | `kv-b3-warm-dtype` / `[pass.kv.tiered_m3]` `{warm_dtype,pinned_scratch}` | `auto\|f16\|q8_0\|quant_ext` / `1\|0` | `auto` / `1`（独显） | M3-2 GPU Warm Cache 存储精度（编入 `{hip,cuda,vulkan}:kv_quant_warm` 时 `auto` 优选 `quant_ext` `-78.1%` VRAM + 融合 Gather；`q8_0` 0-diff 省 `-46.9%` VRAM；并发共享 Exact-LRU Host Warm 池支持 Prefill 末尾预热）与独显 `<= 16 MiB` 锁页暂存开关 |
+| `PPR_KV_OFFLOAD_MODE` | `kv-offload-mode` / `[pass.cap.joint_solver] kv_offload_mode` | `off \| tier_a \| b1_hybrid \| b2_paged \| auto`（兼容 `0`） | `tier_a`（`balanced` 下 `auto`） | 分级 KV 卸载模式；`auto` 依预算自动选择 `L0` / `auto q8_0` / `L2 M3-1` / `L3–L4 M3-2` / `B1`（`q4_0`/`q3_ppr`/`q2_ppr` 要求 32 对齐，`q3_k` 要求 256 对齐） |
+| `PPR_KV_ELASTIC_BORROW` | `kv-elastic-borrow` / `[pass.kv.elastic_tail] borrow` | `off \| auto \| on` | `off`（`balanced` 下 `auto`） | 弹性 `-c` KV 尾段原地借用（支持独显分页 MoE 与低内存分页 Type B UMA） |
+| `PPR_KV_STREAMING` / `PPR_KV_STREAMING_GRANULARITY` / `PPR_KV_STREAMING_CS_TOKENS` / `PPR_KV_STREAMING_CS_RATIO` / `PPR_STREAM_KV_PROFILE` | `kv-streaming*`, `stream-kv-profile` / `[pass.kv.streaming_qsa]` `{mode,granularity,cs_tokens,cs_ratio}`, `[obs.telemetry] stream_kv_profile` | `0\|1\|auto\|off\|on` / `low\|medium\|high` / 非负整数 / `(0.0, 1.0]` / `0\|1` | `0` / `low`（`G=4`） / `32768` / 未设 / `0` | 原生块稀疏 QSA `Streaming KV`（适用 `Qwen4` 独显单序列及 `-np > 1 --kv-unified` 多槽，UMA 与非统一多流自动旁路；与 `B2/M3`/`Elastic` 互斥；低优先级环境变量不会覆盖 `--config` / `--ppr-passes` 中更高优先级的 `kv-offload-mode`） |
+| `PPR_KV_DISK_DIR` / `PPR_KV_DISK_BUDGET` / `PPR_KV_RAM_BUDGET` | `kv-disk-{dir,budget}`, `kv-ram-budget` / `[pass.kv.disk_spill]` `{dir,budget}`, `[pass.cap.joint_solver] kv_ram_budget` | 路径 / `>= 16M` / 正字节值（如 `512M`） | 空 / `4G` / 未设 | 启用 `KvSpillArena` 磁盘换页；M3-2 活跃冷页换页须**同时设置**非空目录、正数 `PPR_KV_RAM_BUDGET` 与 `>= 16M` 磁盘预算（同步支持 `prompt_cache` `data_spec` `"PSPC"` 落盘） |
+| `PPR_KV_SPILL_DIRECT_IO` | `kv-spill-direct-io` / `[pass.kv.disk_spill] direct_io` | `off \| on \| auto`（兼容 `0 \| 1`） | `off` | 可选 4 KiB 对齐 `O_DIRECT` + `FS_NOCOW_FL` 冷 KV 换页（贯通 Prompt Cache 与 M3-2 B3 Arena；不支持时自动回退缓冲 I/O） |
+| `PPR_KV_B3_WARM_DTYPE` / `PPR_KV_PINNED_SCRATCH` | `kv-b3-warm-dtype` / `[pass.kv.warm_cache] dtype`, `[pass.kv.tiered_m3] pinned_scratch` | `auto\|f16\|q8_0\|quant_ext` / `1\|0` | `auto` / `1`（独显） | M3-2 GPU Warm Cache 存储精度（编入 `{hip,cuda,vulkan}:kv_quant_warm` 时 `auto` 优选 `quant_ext` `-78.1%` VRAM + 融合 Gather；`q8_0` 0-diff 省 `-46.9%` VRAM；并发共享 Exact-LRU Host Warm 池支持 Prefill 末尾预热）与独显 `<= 16 MiB` 锁页暂存开关 |
 | `PPR_AOS_CACHE` / `PPR_AOS_VERIFY` / `PPR_AOS_CACHE_DIR` / `PPR_AOS_PACK_SCOPE` / `PPR_AOS_PACK_MIN_FREE_BYTES` | `aos-{cache,verify,cache-dir,pack-scope,pack-min-free-bytes}` / `[pass.io.storage_engine]` | `auto\|auto_pack\|off\|<path>` / `off\|on\|auto\|full` / 路径 / `all_moe\|paged_only` / 整数字节（如 `2GiB`） | `auto` / `auto` / 平台缓存目录 / `all_moe` / `2GiB` | 4 KiB 对齐 AoS 只读侧车（`PPRAOS01 v2`）；`auto` 只读探测、`auto_pack` 仅在盘读分页态（`Q3`/`Q4a`/`Q4b`）配 5 道护栏于加载期自动打包至缓存目录（`--ppr-dry-run` 零写盘、空间/权限不足 fail-soft 回退源 GGUF、`flock` 互斥、已有校验命中直接跳过）；纯 CPU `-ngl 0` 自动跳过 |
 | `PPR_HETERO_PREFILL_PROTECT_DECODE_HOT` | `hetero-prefill-protect-decode-hot` / `[pass.moe.vram_policy] prefill_protect_decode_hot` | `0 \| 1 \| true \| false` | `false`（`Q3`/`Q4a`/`Q4b` `freq_2q` 下 `auto` 自动启用 `true`） | 禁止 Prefill 批次在 `freq_2q` 策略中驱逐/降级既有 Decode Protected 热槽位；未显式设置时在盘读分页象限按每设备自动开启，`Q1`/`Q2`/`lru` 严守 `false`，用户显式覆盖严格优先 |
 | `PPR_SPEC_AUTO` / `--spec-auto` | `spec-auto` / `[pass.spec.auto_select] mode` | `off \| auto \| on` | `off`（`balanced` 下 `auto`） | 自动投机选型/串联（`ngram-mod` / `draft-mtp` / 兼容 EAGLE-3 头时的 `draft-eagle3` / `draft-simple`）：显式 `-md` 优先外挂 Draft、隐式自动发现让位内置 MTP，含前后置兼容性门禁、元数据驱动显存估算、多并发 `n_batch` 限额、`seq_rm/cp/shift` 同步与三阶 KV 退让 |

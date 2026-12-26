@@ -1,0 +1,26 @@
+# [Tier C: 远期按需触发；仅安全原生透传骨架，增强段注释留空]
+# 覆盖组合：C05 / C06 MLA + MoE、MLA + DSA（稀疏潜在索引）及多压缩比注意力（CSA / HCA）
+# 当前策略：保留原生 MLA 与索引缓存精确路径（延续引擎 B1/B2/M3 兼容门禁），DSA 明确继续禁止误用 kv.streaming_qsa。
+schema_version = 1
+
+[plan]
+passes        = ["auto", "-kv.tiered_m3", "-kv.streaming_qsa"]
+strict_tuning = false
+# [NOTE: 对 MLA + DSA 模型，"-kv.streaming_qsa" 保持禁止，除非未来存在经实证语义等价的新流式实现并显式移除该禁令]
+
+[pass.guard.desktop_vram]
+guard = "auto"
+
+[pass.cap.joint_solver]
+kv_offload_mode = "tier_a"
+
+[pass.moe.vram_policy]
+policy            = "freq"
+l1l2_antipingpong = true
+
+# [BLOCKED_UNTIL: 完成 F06 K-only MLA 几何放行、MLA 主缓存+索引缓存分别计价、CSA/HCA 压缩边界及原生数值对照验收后按需取消注释]
+# [pass.moe.cold_cpu]
+# mode = "auto"
+#
+# [pass.spec.auto_select]
+# mode = "auto"

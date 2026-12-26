@@ -1,0 +1,26 @@
+# [Tier A: 调度避让基线已保证；多模态复合增强项原地注释留空，须按独立用例分拆验证]
+# 覆盖组合：C12 多模态（mmproj / VL / Omni）在线服务安全基线
+# 策略：默认精确 KV，禁用不兼容近似冷池、混批 prefill 截断与未验自动投机，由调度器对多模态槽位退让原生路径。
+schema_version = 1
+
+[plan]
+passes        = ["auto", "-kv.tiered_m3"]
+strict_tuning = false
+# [BLOCKED_UNTIL: 若验证“仅多模态 + 近似冷池”独立用例，须同步从 passes 移除 "-kv.tiered_m3" 并改 kv_offload_mode = "auto"]
+
+[pass.guard.desktop_vram]
+guard = "auto"
+
+[pass.cap.joint_solver]
+kv_offload_mode = "tier_a"
+
+[pass.sched.slot_batching]
+mixed_prefill_cap = "off"
+
+[pass.spec.auto_select]
+mode = "off"
+# [BLOCKED_UNTIL: 完成“仅多模态 + 投机”与媒体前缀隔离门禁后，原地替换为 mode = "auto"（不可与近似冷池双硬锁并开）]
+
+# [BLOCKED_UNTIL: 完成“仅多模态 + PPR 近似冷池”独立用例（且 spec.auto_select.mode 保持 "off"）后再启用本表]
+# [pass.kv.tiered_m3]
+# cold_dtype = "q3_ppr"

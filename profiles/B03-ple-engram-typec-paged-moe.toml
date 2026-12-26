@@ -1,0 +1,35 @@
+# [Verified Profile: 已完成对应架构实测验收，可直接启用]
+# 覆盖组合：C09 超大按需查表（PLE / Engram）+ Type C 磁盘受限 MoE 分页
+# 说明：
+# - 静态表按实际放置（设备/主机/mmap）计工作集与 I/O，卷积/n-gram 历史按序列计，与 Host HS 共同准入。
+# - 注意：balanced 本身不保证落入 Type C，实物验收须确认已实际进入分页并触发主机工作集共准入；
+#   下方预算键已直接归入原 [pass.cap.joint_solver] 表内（无重复表头），数值仅为特定 32 GiB 主机容量示例。
+schema_version = 1
+
+[plan]
+passes        = ["balanced"]
+strict_tuning = false
+
+[pass.guard.desktop_vram]
+guard = "auto"
+
+[pass.cap.joint_solver]
+kv_offload_mode = "auto"
+# [OPTIONAL_OVERRIDE: 特定主机容量示例（非通用值）；完成 PLE/HS 共同准入与抢占回退验收后按实机内存调整并取消注释]
+# hs_budget     = "16GiB"
+# kv_ram_budget = "4GiB"
+
+[pass.moe.vram_policy]
+policy            = "freq"
+l1l2_antipingpong = true
+hs_warmer         = "auto"
+
+[pass.io.storage_engine]
+io_engine   = "auto"
+direct_io   = "auto"
+aos_cache   = "auto"
+p0_pause_p2 = true
+
+# [OPTIONAL_OVERRIDE: 完成主机分层共准入验收后可直接取消注释]
+# [pass.moe.paged_pool]
+# hs_tiering = "auto"

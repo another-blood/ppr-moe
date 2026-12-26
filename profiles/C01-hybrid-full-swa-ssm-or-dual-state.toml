@@ -1,0 +1,28 @@
+# [Tier C: 远期按需触发；仅安全原生透传骨架，增强段原地说明或注释留空]
+# 覆盖组合：C02 / C03 全量+滑窗+SSM 三混合、同层双状态（注意+Mamba2）及循环状态深回滚投机
+# 当前策略：保持精确原生 KV 与状态路径，显式禁用尚未验证跨状态回滚的近似冷 KV、弹性尾段与自动投机。
+schema_version = 1
+
+[plan]
+passes        = ["exact", "-kv.tiered_m3", "-kv.elastic_tail"]
+strict_tuning = false
+# [BLOCKED_UNTIL: 若验证“仅全注意子集冷池”独立用例，须同步改为 passes = ["auto", "-kv.elastic_tail"] 与 kv_offload_mode = "auto"（不可与投机双硬锁并开）]
+
+[pass.guard.desktop_vram]
+guard = "auto"
+
+[pass.cap.joint_solver]
+kv_offload_mode = "tier_a"
+
+[pass.spec.auto_select]
+mode = "off"
+# [BLOCKED_UNTIL: 完成逐层多状态资源清单与循环深回滚/微批边界合同实测后，在“仅开投机”独立用例中原地替换为 mode = "auto"]
+
+# [BLOCKED_UNTIL: 与上方“仅开投机”用例配合启用（无重复表头）]
+# [pass.spec.runtime_control]
+# adaptive_d       = "auto"
+# concurrency_gate = "auto"
+#
+# [BLOCKED_UNTIL: 仅在按源作用域落地后，在“仅开全注意子集冷池（且 spec.auto_select.mode='off'）”独立用例中启用]
+# [pass.kv.tiered_m3]
+# cold_dtype = "q3_ppr"

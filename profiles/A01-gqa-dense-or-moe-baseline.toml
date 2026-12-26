@@ -1,0 +1,35 @@
+# [Tier A: 底层已有保证，可直接启用]
+# 覆盖组合：常规 GQA Dense / MoE 基线（非分页 Type A / 强 UMA Type B / 分页 Type C）
+# 说明：不绑定特定模型名，由运行时 ExecutionFacts 与联合容量求解器按硬件与预算自动选档。
+schema_version = 1
+
+[plan]
+passes        = ["balanced"]
+strict_tuning = false
+
+[pass.guard.desktop_vram]
+guard = "auto"
+# [OPTIONAL_POLICY_EXAMPLE: 双权限策略锁（受信系统策略授予）与单口径动态 UMA 上限落地后按需合并至本表]
+# allow_headless_override = false
+# allow_uma_relax         = false
+# max_pct                 = 95.0
+# uma_reserve             = "8GiB"
+
+[pass.cap.joint_solver]
+kv_offload_mode = "auto"
+
+[pass.moe.vram_policy]
+policy            = "freq"
+l1l2_antipingpong = true
+
+[pass.moe.cold_cpu]
+mode = "auto"
+
+[pass.moe.async_pipeline]
+h2d = "auto"
+
+[pass.kv.elastic_tail]
+borrow = "auto"
+
+[pass.spec.auto_select]
+mode = "auto"

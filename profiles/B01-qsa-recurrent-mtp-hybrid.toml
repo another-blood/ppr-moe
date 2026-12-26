@@ -1,0 +1,54 @@
+# [Verified Profile: 已完成对应架构实测验收，可直接启用]
+# 覆盖组合：C01 / C04 原生块稀疏注意力（QSA）+ 循环状态层 + 内置 MTP（+ C03 最小回滚边界）
+# 说明：
+# - 在独显长上下文解码优先且满足单非 UMA GPU / 有效 FA / 合法流数前提下，首选 Streaming + 内置 MTP；
+#   仅 MTP 超预算或绑定失败时保留 Streaming 退 Draft，仅 Streaming 不可用时重算常驻 KV + MTP；
+#   是否走 fits_in_cs 旁路取决于实际 n_ctx_seq 与修正后真实 CS 的比较（如 8192 下 cs_ratio=0.35 给 CS=4352 不触发旁路）。
+# - 针对 256 专家 Qwen4，内建 concurrency_gate="auto" 与 "on" 的门控曲线完全一致（8->2->0->2->8），
+#   日常无需额外切换规则；下方并发规则注释仅适用于小专家模型（如 8 专家）或显式特调对照。
+# - 下方 [OPTIONAL_OVERRIDE] 注释键均为直接取消注释即可通过 tomllib + PPR 双校验的无重表写法；
+#   注意：如需同时覆盖 Qwen4 的 C01/C03/C04/C09/C10，请使用单固定基底联合夹具，勿将本文件(auto)与 B03(balanced)直接叠加。
+schema_version = 1
+
+[plan]
+passes        = ["auto", "-kv.tiered_m3", "-kv.elastic_tail"]
+strict_tuning = false
+
+[pass.guard.desktop_vram]
+guard = "auto"
+
+[pass.kv.streaming_qsa]
+mode = "auto"
+# [OPTIONAL_OVERRIDE: 合法粒度枚举为 "low" | "medium" | "high"；完成统一并发谓词与实测门禁后可直接取消注释]
+# cs_ratio    = 0.35
+# granularity = "low"
+
+[pass.spec.auto_select]
+mode = "auto"
+
+[pass.spec.runtime_control]
+concurrency_gate = "auto"
+adaptive_d       = "auto"
+
+# [OPTIONAL_OVERRIDE: 是否分页取决于实际放置；补齐 MTP 独立报价、多槽统一 KV 拒绝回滚与 PLE 共准入后可按需取消注释]
+# [pass.moe.paged_pool]
+# hs_tiering = "auto"
+#
+# [OPTIONAL_SMALL_EXPERT_OVERRIDE: 256 专家 Qwen4 无需此切换（auto 与 on 等价）；仅在 8 专家等小专家模型需激进门控时启用]
+# [[rule]]
+# name           = "qsa_mtp_high_concurrency_gate_on"
+# stage          = "runtime"
+# when           = "facts.has_native_sparse_qsa && telemetry.active_generating_slots >= 3"
+# cooldown_steps = 8
+#
+# [rule.set.spec.runtime_control]
+# concurrency_gate = "on"
+#
+# [[rule]]
+# name           = "qsa_mtp_low_concurrency_gate_restore"
+# stage          = "runtime"
+# when           = "facts.has_native_sparse_qsa && telemetry.active_generating_slots <= 1"
+# cooldown_steps = 8
+#
+# [rule.set.spec.runtime_control]
+# concurrency_gate = "auto"

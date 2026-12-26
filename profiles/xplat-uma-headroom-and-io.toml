@@ -1,0 +1,42 @@
+# PPR v0.7.8 Cross-Platform UMA Headroom & Platform-Adaptive I/O Recipe Example
+#
+# Demonstrates zero-Pass-pollution cross-platform authoring using proportional UMA headroom tiers and static platform rule facts:
+#   - Default proportional UMA headroom (`headroom_tier = "medium"` via built-in `auto`)
+#   - Automatic platform-specific I/O & cache adaptation via `[[rule]]` (`stage = "load"`)
+#     using `facts.os`, `facts.uma_platform`, and `facts.host_ram_total_mib`
+#     (automatically cgroup-v2 clamped inside Linux containers).
+#   - Safe for untrusted users: contains NO `allow_uma_relax` or `allow_headless_override`.
+#     If you want `headroom_tier = "low"` on a constrained UMA device, pair it with an
+#     OS-protected `/etc/ppr/policy.toml` (or TrustedHost handle) granting `allow_uma_relax = true`.
+
+schema_version = 1
+
+[plan]
+passes = ["balanced"]
+
+[pass.guard.desktop_vram]
+headroom_tier = "medium"
+
+[[rule]]
+name = "macos_tight_uma_io"
+stage = "load"
+when = 'facts.os == "macos" && facts.uma_platform == "apple_silicon_uma" && facts.host_ram_total_mib <= 16384'
+[rule.set.io.storage_engine]
+direct_io = "on"
+aos_cache = "auto_pack"
+
+[[rule]]
+name = "android_mobile_io_threads"
+stage = "load"
+when = 'facts.os == "android" && facts.uma_platform == "android_mobile_uma"'
+[rule.set.io.storage_engine]
+io_threads = 6
+direct_io = "on"
+
+[[rule]]
+name = "linux_tight_uma_or_container_io"
+stage = "load"
+when = 'facts.os == "linux" && facts.uma_platform == "linux_desktop_uma" && facts.host_ram_total_mib <= 16384'
+[rule.set.io.storage_engine]
+direct_io = "on"
+io_threads = 4

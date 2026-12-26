@@ -1,0 +1,45 @@
+# PPR v0.7.7 Explicit Opt-In Aggressive Profile — Scenario A (Apple Silicon 16 GiB Low-HS UMA)
+#
+# USAGE (manual opt-in ONLY; NEVER place into auto-loaded conf.d/):
+#   llama-server -m <model.gguf> --config optin-typeb-low-uma-m2-aggressive.toml -ngl 99 -c 4096 --cache-ram 0
+#
+# TRUSTED POLICY REQUIREMENT FOR UMA RELAXATION:
+#   User configs cannot self-grant `allow_uma_relax = true`. Without a trusted policy,
+#   PPR fail-softly clamps the pool cap at safe default R. To authorize relaxation up to
+#   the hard safety ceiling H_eff (never breaching hard_floor, gui_delta, or Metal
+#   recommendedMaxWorkingSetSize), install a root-owned TrustedSystem policy file at
+#   `/etc/ppr/policy.toml` (mode 0644, owned by root) containing:
+#
+#     schema_version = 1
+#     [pass.guard.desktop_vram]
+#     allow_uma_relax = true
+#
+#   or pass a host-managed policy file via ppr::set_process_trusted_host_policy_files().
+#
+# LONG-CONTEXT (32K+) & SAFETY GUARDRAILS:
+#   - Prefer in-memory quantized KV (`-fa on -ctk q4_0 -ctv q4_0` or `q8_0`) to preserve expert pool slots.
+#   - Do NOT enable disk-backed Streaming KV on low-memory UMA (verified NO-GO due to flash/NVMe IOPS contention).
+#   - Keep `direct_io = "on"` (F_NOCACHE) whenever relaxing UMA budget to avoid OS page-cache blowback.
+
+schema_version = 1
+
+[plan]
+passes = ["balanced"]
+
+[pass.guard.desktop_vram]
+# Tier 2 aggressive target (use 88.0 / "2GiB" for Tier 1 conservative headroom);
+# always strictly bounded by H_eff and Metal recommendedMaxWorkingSetSize.
+max_pct = 92.0
+uma_reserve = "1536MiB"
+
+[pass.io.storage_engine]
+# Mandatory F_NOCACHE on relaxed UMA + one-time AoS sidecar auto-pack in $XDG_CACHE_HOME/ppr/aos
+# (or $HOME/.cache/ppr/aos), preserving models/ strictly read-only.
+direct_io = "on"
+aos_cache = "auto_pack"
+aos_pack_scope = "all_moe"
+aos_pack_min_free_bytes = "2GiB"
+
+[pass.moe.vram_policy]
+policy = "freq"
+prefill_protect_decode_hot = true

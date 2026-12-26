@@ -1,0 +1,26 @@
+# [Tier C: 远期按需触发；仅安全原生透传骨架，增强段原地说明或注释留空]
+# 覆盖组合：C07 跨层共享 KV 源层（YOCO / CLA / 按窗口类型复用源层）
+# 当前策略：保持原生精确共享 KV，禁用对共享源层未经屏障验证的分级冷池与弹性尾段。
+schema_version = 1
+
+[plan]
+passes        = ["exact", "-kv.tiered_m3", "-kv.elastic_tail"]
+strict_tuning = false
+# [BLOCKED_UNTIL: 若验证“仅共享源分级冷池”独立用例，须同步改为 passes = ["auto", "-kv.elastic_tail"] 与 kv_offload_mode = "auto"（不可与投机双硬锁并开）]
+
+[pass.guard.desktop_vram]
+guard = "auto"
+
+[pass.cap.joint_solver]
+kv_offload_mode = "tier_a"
+
+[pass.spec.auto_select]
+mode = "off"
+# [BLOCKED_UNTIL: 完成共享 KV 源层投机验证后，在“仅开投机”独立用例中原地替换为 mode = "auto"]
+
+# [BLOCKED_UNTIL: 完成 kv_source_map 物理源层去重、共享组一次迁移+全读者就绪释放屏障及跨卡副本验收后，在“仅开冷池”独立用例中启用]
+# [pass.kv.tiered_m3]
+# cold_dtype = "q3_ppr"
+#
+# [pass.kv.warm_cache]
+# pages = "auto"

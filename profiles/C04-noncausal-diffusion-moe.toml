@@ -1,0 +1,30 @@
+# [Tier C: 远期按需触发；安全原生非分页透传骨架，增强段全注释留空]
+# 覆盖组合：C11 非因果扩散 LLM（!causal）+ MoE 权重分页
+# 当前策略：在无缓存、多轮重算与非增量批次下的 MoE 分页真实路由与输出正确性尚未实证前，
+# 显式关闭不适用于非自回归模型的分级/流式/弹性 KV、自回归投机以及未验证的 MoE 分页，仅走安全原生图。
+schema_version = 1
+
+[plan]
+passes        = ["auto", "-moe.paged_pool", "-kv.tiered_m3", "-kv.streaming_qsa", "-kv.elastic_tail", "-spec.auto_select"]
+strict_tuning = false
+# [BLOCKED_UNTIL: 实证非因果扩散模型下无缓存多轮重算 MoE 分页路由与输出正确后，移除 "-moe.paged_pool" 并按需启用下方分页/I/O 配置]
+
+[pass.guard.desktop_vram]
+guard = "auto"
+
+[pass.cap.joint_solver]
+kv_offload_mode = "tier_a"
+
+[pass.spec.auto_select]
+mode = "off"
+
+# [BLOCKED_UNTIL: 完成 C11 扩散模型 MoE 分页实证门禁并移除上方 "-moe.paged_pool" 后取消注释]
+# [pass.moe.paged_pool]
+# slot_pool = "auto"
+#
+# [pass.moe.vram_policy]
+# policy = "freq"
+#
+# [pass.io.storage_engine]
+# io_engine = "auto"
+# direct_io = "auto"

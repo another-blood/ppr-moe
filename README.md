@@ -103,10 +103,13 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 ### 文档
 - [编译与部署说明](docs/BUILD_AND_DEPLOY.md)：环境依赖、跨平台与 `PPR_GGML_EXT` 构建命令、`llama-server` / `llama-cli` 启动示例、声明式 TOML 1.0 配置与 Dry-Run 审计、配置速查表与模型/格式/拓扑适配指南。
 - [系统架构说明](docs/ARCHITECTURE.md)：硬件内存域分类（Type A/B/C/CPU）、比例化三档 UMA 余量与 6 平台偏移模型、分级/弹性/原生稀疏 KV、自动投机与三阶退让、Pass 规划与每实例冻结分派及 `ggml-ext` 扩展边界。
+- [Pass 编写规范与优化项分层绑定手册](docs/PASS_AUTHORING_AND_OPT_DISPATCH.md)：物理谓词分流、防争抢红线、每实例冻结分派（`OpsTable` / ABI 2 `KernelTuningFlag`）、新增 Pass/参数 9 触点接线清单与最小代码骨架。
 - [测试与验证结果](docs/BENCHMARKS_AND_VALIDATION.md)：跨平台数值一致性（SHA-256 逐字节对比 / 0-bit 探针 / 精度门禁）、四平台比例余量实测、多架构矩阵、长上下文与并发基准及已知边界说明。
+- [TOML 1.0 Pass 配方模板（14 份）](profiles/README.md)：跨平台自适应配方、10 份模型架构与并发形态通用模板及 3 份显式 Opt-In 激进优化配方。
 
 ### 目录结构
 - `src/`、`include/ppr/`：按需专家加载、多级槽位池、分级与弹性 KV、自适应投机控制、微批调度、Pass 规划与规则引擎、每实例冻结分派及设备后端实现。
+- `profiles/`：14 份通过 `tomllib` 与 `--ppr-dry-run` 双校验的 TOML 1.0 Pass 配方模板与索引说明（[profiles/README.md](profiles/README.md)）。
 - `engine/`：上游 `llama.cpp` 核心 `0 ggml/` diff 适配补丁（`router-trace.patch`、`llama-cpu-ondemand.patch`）及 14 份可选编译期扩展 `engine/ggml-ext/`（严守 `0 ggml/include/ggml.h` diff）。
 - `scripts/`：跨平台构建脚本（`build-linux-{cpu,vulkan,hip,cuda}`、`build-macos`、`build-android`）、零模型回归入口（`run-tests.sh`）、可选扩展解析脚本（`ggml-ext.sh`）与上游固定版本清单（`llama-pin.env`）。
 - `tests/`：6 套零模型 C++17 CTest 回归测试（`CMakeLists.txt` + `test_*.cpp`，支持 Normal / ASan+UBSan+LSan / TSan）。

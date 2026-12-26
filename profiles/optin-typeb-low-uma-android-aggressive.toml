@@ -1,0 +1,49 @@
+# PPR v0.7.7 Explicit Opt-In Aggressive Profile — Scenario A (Android 12 GiB Mobile UMA / Adreno)
+#
+# USAGE (manual opt-in ONLY; NEVER place into auto-loaded conf.d/):
+#   GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1 \
+#   llama-cli -m <model.gguf> --config optin-typeb-low-uma-android-aggressive.toml \
+#     -ngl 99 -c 4096 -b 32 -ub 8 --cache-ram 0
+#
+# TRUSTED POLICY REQUIREMENT FOR UMA RELAXATION (NON-ROOT ANDROID):
+#   User configs cannot self-grant `allow_uma_relax = true`. On non-root Android hosts,
+#   the embedding host app / harness grants `TrustedHost` authorization via the public
+#   C++ API `ppr::set_process_trusted_host_policy_files({ "<policy.toml>" })` where
+#   `<policy.toml>` contains:
+#
+#     schema_version = 1
+#     [pass.guard.desktop_vram]
+#     allow_uma_relax = true
+#
+#   Without a TrustedHost / TrustedSystem grant, PPR fail-softly clamps at safe default R.
+#   Even when authorized, PPR enforces H_eff (~5.5-5.8 GiB on 12 GiB Android) to guarantee 0 lmkd.
+#
+# ADRENO VULKAN & LONG-CONTEXT GUARDRAILS:
+#   - Always set GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1 and keep safe microbatch (-ub 8).
+#   - Honor the Adreno Q8_0 KV blacklist: for 32K+ context, use `-fa on -ctk q4_0 -ctv q4_0`
+#     (explicit `-fa on` is required so Phase 2 and runtime FlashAttention states align).
+#   - Set explicit `aos_cache_dir` or export `$TMPDIR` on a partition with sufficient free space
+#     (fallback to raw GGUF is automatic if space < estimated_bytes + 2GiB).
+#   - Do NOT enable disk-backed Streaming KV on low-memory UMA (verified NO-GO due to flash/NVMe IOPS contention).
+
+schema_version = 1
+
+[plan]
+passes = ["balanced"]
+
+[pass.guard.desktop_vram]
+# Tier 2 aggressive target (use 82.0 / "1536MiB" for Tier 1 conservative thermal/headroom margin);
+# always strictly bounded by Android H_eff to maintain 0 lmkd.
+max_pct = 86.0
+uma_reserve = "1GiB"
+
+[pass.io.storage_engine]
+direct_io = "on"
+aos_cache = "auto_pack"
+aos_pack_scope = "all_moe"
+aos_pack_min_free_bytes = "2GiB"
+io_threads = 6
+
+[pass.moe.vram_policy]
+policy = "freq"
+prefill_protect_decode_hot = true

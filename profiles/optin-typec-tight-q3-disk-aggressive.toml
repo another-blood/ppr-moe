@@ -1,0 +1,46 @@
+# PPR v0.7.7 Explicit Opt-In Aggressive Profile — Scenario B (Tight VRAM / Tight Host Q3 Discrete GPU)
+#
+# USAGE (manual opt-in ONLY; NEVER place into auto-loaded conf.d/):
+#   llama-server -m <model.gguf> --config optin-typec-tight-q3-disk-aggressive.toml \
+#     -ngl 99 -c 4096 -np 1 --cache-ram 0
+#
+# DESIGN BASIS (verified across discrete ROCm HIP 20 GiB and CUDA 15 GiB Q3 sweeps):
+#   - Keeps dynamic `paged_floor` within [55%, 65%] (values >65% consistently degrade Q3 TG).
+#   - Prefers zero-VRAM `ngram-mod` speculative decoding instead of external heavy draft models
+#     that steal expert residency slots from the paged pool.
+#   - Pairs `direct_io = "on"` with `aos_cache = "auto_pack"` to eliminate page-cache contention
+#     under large-PLE / tight-Host workloads while coalescing expert disk reads.
+#   - Enables `prefill_protect_decode_hot = true` to prevent Prefill bursts from flushing Decode
+#     Protected hot experts.
+#   - `max_pct = 94.0` recovers marginal headroom on headless discrete GPUs while still obeying
+#     `driver_floor` and display-active H_eff clamping whenever a display output is connected.
+#
+# LONG-CONTEXT (32K-128K) & TIGHT-HOST GUIDANCE:
+#   - When KV quantization is permitted, prefer `-fa on -ctk q4_0 -ctv q4_0` (dense_l0 bypass) to
+#     protect expert residency; engage `[pass.kv.streaming_qsa] mode = "on"` only when F16 KV is
+#     mandatory or context length breaches the residency cliff.
+#   - For large-PLE models on tight Host RAM, optionally cap Host HS explicitly via
+#     `[pass.cap.joint_solver] hs_budget = "2GiB"` to prevent PLE/HS/page-cache three-way contention.
+
+schema_version = 1
+
+[plan]
+passes = ["balanced"]
+
+[pass.guard.desktop_vram]
+max_pct = 94.0
+
+[pass.io.storage_engine]
+direct_io = "on"
+aos_cache = "auto_pack"
+aos_pack_scope = "all_moe"
+aos_pack_min_free_bytes = "2GiB"
+
+[pass.moe.vram_policy]
+policy = "freq"
+prefill_protect_decode_hot = true
+hs_warmer = "auto"
+
+[pass.spec.auto_select]
+mode = "auto"
+strategy = "ngram-mod"

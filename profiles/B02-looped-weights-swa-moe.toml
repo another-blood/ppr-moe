@@ -1,0 +1,32 @@
+# [Verified Profile: 已完成对应架构实测验收，可直接启用]
+# 覆盖组合：C08 循环物理权重（Shared Physical Layers / Looped Transformer）+ 滑窗（SWA）+ 逐槽卷积 + MoE 分页
+# 说明：
+# - 物理权重按实际专家组与放置建池，状态按展开逻辑槽与实际副本计费；默认禁用弹性 KV 尾段与近似冷池。
+# - 下方 [OPTIONAL_OVERRIDE] 新表可直接取消注释（无重复表头）；已有键变更采用原地替换说明。
+schema_version = 1
+
+[plan]
+passes        = ["auto", "-kv.elastic_tail", "-kv.tiered_m3"]
+strict_tuning = false
+
+[pass.guard.desktop_vram]
+guard = "auto"
+
+[pass.cap.joint_solver]
+kv_offload_mode = "tier_a"
+
+[pass.moe.vram_policy]
+policy            = "freq"
+l1l2_antipingpong = true
+
+[pass.spec.auto_select]
+mode = "off"
+# [REPLACE_IN_PLACE_AFTER_C03_ROLLBACK_GATE: 仅在通过循环/卷积状态投机回滚专项验证后，将上方 mode 原地替换为 "auto"]
+
+# [OPTIONAL_OVERRIDE: 完成 F02 数组 head_count、F05 ISWA 与展开逻辑槽逐槽卷积预算验收后可直接取消注释]
+# [pass.moe.paged_pool]
+# slot_pool       = "auto"
+# adaptive_ubatch = "auto"
+#
+# [pass.moe.cold_cpu]
+# mode = "auto"
