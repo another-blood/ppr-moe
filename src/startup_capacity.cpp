@@ -8,7 +8,14 @@
 #include <fstream>
 #include <sstream>
 #include <string_view>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
 #ifdef __APPLE__
 #include <mach/mach.h>
 #include <sys/sysctl.h>
@@ -21,7 +28,7 @@ void bound(std::optional<std::uint64_t> & value, std::uint64_t max) {
     value = value ? std::min(*value, max) : max;
 }
 
-#ifndef __APPLE__
+#if !defined(__APPLE__) && !defined(_WIN32)
 std::optional<std::uint64_t> number(std::string_view value) {
     std::uint64_t result = 0;
     const auto parsed = std::from_chars(value.data(), value.data() + value.size(), result);
@@ -60,9 +67,45 @@ void inspect_cgroup(HostMemory & memory, const std::filesystem::path & mount,
             memory.cgroup_observed = true;
             if (const auto current = number(read_value(group / "memory.current"))) {
                 std::ifstream stat(group / "memory.stat");
-                const auto inactive = field(stat, "inactive_file").value_or(0);
-                const auto used = *current - std::min(*current, inactive);
+                std::uint64_t inactive_file = 0;
+                std::uint64_t active_file = 0;
+                std::uint64_t file_dirty = 0;
+                std::uint64_t file_writeback = 0;
+                for (std::string line; std::getline(stat, line);) {
+                    std::istringstream row(line);
+                    std::string name;
+                    std::string val_text;
+                    if (!(row >> name >> val_text)) {
+                        continue;
+                    }
+                    if (const auto v = number(val_text)) {
+                        if (name == "inactive_file") {
+                            inactive_file = *v;
+                        } else if (name == "active_file") {
+                            active_file = *v;
+                        } else if (name == "file_dirty") {
+                            file_dirty = *v;
+                        } else if (name == "file_writeback") {
+                            file_writeback = *v;
+                        }
+                    }
+                }
+                const std::uint64_t file_lru =
+                    (inactive_file > std::numeric_limits<std::uint64_t>::max() - active_file)
+                        ? std::numeric_limits<std::uint64_t>::max()
+                        : (inactive_file + active_file);
+                const std::uint64_t file_unreclaimable =
+                    (file_dirty > std::numeric_limits<std::uint64_t>::max() - file_writeback)
+                        ? std::numeric_limits<std::uint64_t>::max()
+                        : (file_dirty + file_writeback);
+                const std::uint64_t clean_file =
+                    (file_lru > file_unreclaimable) ? (file_lru - file_unreclaimable) : 0ULL;
+                const auto used = *current - std::min(*current, clean_file);
                 bound(memory.cgroup_available, *limit - std::min(*limit, used));
+            } else {
+                // Fail conservative: finite memory.max without readable memory.current must
+                // never skip this restrictive level in favor of a looser ancestor.
+                bound(memory.cgroup_available, 0ULL);
             }
         }
         if (group == mount || group == group.root_path() || group.empty()) {
@@ -206,6 +249,33 @@ std::optional<std::uint64_t> HostMemory::effective() const {
     return result;
 }
 
+std::uint64_t compute_macos_reclaimable_bytes(std::uint64_t free_pages,
+                                              std::uint64_t speculative_pages,
+                                              std::uint64_t external_pages,
+                                              std::uint64_t purgeable_pages,
+                                              std::uint64_t internal_pages,
+                                              std::uint64_t page_size,
+                                              std::uint64_t total_mem_bytes) noexcept {
+    if (page_size == 0ULL) {
+        return 0ULL;
+    }
+    const std::uint64_t free_no_spec =
+        (free_pages > speculative_pages) ? (free_pages - speculative_pages) : 0ULL;
+    const std::uint64_t purgeable_int = std::min(purgeable_pages, internal_pages);
+    auto sat_add64 = [](std::uint64_t a, std::uint64_t b) noexcept -> std::uint64_t {
+        return (a > UINT64_MAX - b) ? UINT64_MAX : (a + b);
+    };
+    const std::uint64_t reclaimable_pages =
+        sat_add64(sat_add64(free_no_spec, external_pages), purgeable_int);
+    std::uint64_t avail = (reclaimable_pages > UINT64_MAX / page_size)
+        ? UINT64_MAX
+        : (reclaimable_pages * page_size);
+    if (total_mem_bytes > 0ULL && avail > total_mem_bytes) {
+        avail = total_mem_bytes;
+    }
+    return avail;
+}
+
 HostMemory inspect_host_memory() {
     HostMemory memory;
 #ifdef __APPLE__
@@ -228,17 +298,21 @@ HostMemory inspect_host_memory() {
         (void) ::mach_port_deallocate(::mach_task_self(), host);
     }
     if (ok) {
-        // In XNU vm_statistics64, free_count already accounts for speculative_count,
-        // and purgeable_count can overlap inactive_count. Sum only non-overlapping
-        // free + inactive pages for a conservative reclaimable estimate.
-        const std::uint64_t reclaimable_pages =
-            static_cast<std::uint64_t>(vm_stat.free_count) +
-            static_cast<std::uint64_t>(vm_stat.inactive_count);
-        std::uint64_t avail = reclaimable_pages * static_cast<std::uint64_t>(page_sz);
-        if (total_mem > 0 && avail > total_mem) {
-            avail = total_mem;
-        }
-        memory.available = avail;
+        memory.available = compute_macos_reclaimable_bytes(
+            static_cast<std::uint64_t>(vm_stat.free_count),
+            static_cast<std::uint64_t>(vm_stat.speculative_count),
+            static_cast<std::uint64_t>(vm_stat.external_page_count),
+            static_cast<std::uint64_t>(vm_stat.purgeable_count),
+            static_cast<std::uint64_t>(vm_stat.internal_page_count),
+            static_cast<std::uint64_t>(page_sz),
+            total_mem);
+    }
+    return memory;
+#elif defined(_WIN32)
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (::GlobalMemoryStatusEx(&ms) != 0) {
+        memory.available = static_cast<std::uint64_t>(ms.ullAvailPhys);
     }
     return memory;
 #else
@@ -274,10 +348,18 @@ HostMemory inspect_host_memory() {
         }
         const std::filesystem::path mount(mount_path);
         auto relative = group.lexically_relative(root);
-        if (relative.empty() || *relative.begin() == "..") {
-            continue;
+        if (!relative.empty() && *relative.begin() != "..") {
+            inspect_cgroup(memory, mount, relative == "." ? mount : mount / relative);
+        } else {
+            // Inside a cgroup-namespaced container, /proc/self/cgroup may be relative to the
+            // namespace root ("0::/") while mountinfo exposes a host-side root path.
+            std::error_code ec;
+            if (std::filesystem::exists(mount / "memory.max", ec) ||
+                std::filesystem::exists(mount / "memory.current", ec)) {
+                const auto target = (group == "/") ? mount : (mount / group.relative_path());
+                inspect_cgroup(memory, mount, target);
+            }
         }
-        inspect_cgroup(memory, mount, relative == "." ? mount : mount / relative);
     }
     return memory;
 #endif
@@ -305,9 +387,18 @@ CapacityReport check_cpu_capacity(const char * policy, CapacityUsage usage, Host
     if (options.host_limit) {
         bound(available, *options.host_limit);
     }
+#ifdef _WIN32
+    SYSTEM_INFO sys_info{};
+    ::GetSystemInfo(&sys_info);
+    const std::size_t page_granularity =
+        (sys_info.dwPageSize > 0u) ? static_cast<std::size_t>(sys_info.dwPageSize) : allocation_alignment;
+#else
     const auto page = ::sysconf(_SC_PAGESIZE);
+    const std::size_t page_granularity =
+        (page > 0) ? static_cast<std::size_t>(page) : allocation_alignment;
+#endif
     const auto host = quote_domain(host_floor, options.calibrated, host_required, options.reserve,
-                                  page > 0 ? static_cast<std::size_t>(page) : allocation_alignment, available);
+                                  page_granularity, available);
     CapacityReport result{policy, usage, memory, floor, required, host_floor, host_required, host,
                           divide_domain_budget(options.profile, MemoryDomain::shared, host.discretionary()),
                           options.profile, {}};

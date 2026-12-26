@@ -1,13 +1,20 @@
 #include "ppr/runtime_config.hpp"
+#include "ppr/aos_sidecar.hpp"
+#include "ppr/pass_composition.hpp"
+#include "ppr/pass_planner.hpp"
+#include "ppr/pass_registry.hpp"
+#include "ppr/toml_config.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <charconv>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iostream>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -15,7 +22,12 @@
 
 #ifdef __APPLE__
 #include <crt_externs.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #elif !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 extern char ** environ;
 #endif
@@ -24,6 +36,20 @@ namespace ppr {
 namespace {
 
 thread_local std::optional<RuntimeOptions> tls_local_runtime_options;
+thread_local const std::map<std::string, std::string> * tls_resolve_env_override = nullptr;
+
+struct ScopedResolveEnvOverride {
+    const std::map<std::string, std::string> * prev = nullptr;
+    explicit ScopedResolveEnvOverride(const std::map<std::string, std::string> * map_ptr) noexcept
+        : prev(tls_resolve_env_override) {
+        tls_resolve_env_override = map_ptr;
+    }
+    ~ScopedResolveEnvOverride() noexcept {
+        tls_resolve_env_override = prev;
+    }
+    ScopedResolveEnvOverride(const ScopedResolveEnvOverride &) = delete;
+    ScopedResolveEnvOverride & operator=(const ScopedResolveEnvOverride &) = delete;
+};
 
 void write_json_escaped(std::ostream & out, std::string_view text) {
     out << '"';
@@ -79,6 +105,16 @@ std::string strip_key_prefix(std::string_view key) {
 }
 
 const char * nonempty_env(const char * name) {
+    if (tls_resolve_env_override != nullptr) {
+        if (!name) {
+            return nullptr;
+        }
+        const auto it = tls_resolve_env_override->find(name);
+        if (it == tls_resolve_env_override->end() || it->second.empty()) {
+            return nullptr;
+        }
+        return it->second.c_str();
+    }
     const char * value = std::getenv(name);
     return (value && *value != '\0') ? value : nullptr;
 }
@@ -95,6 +131,8 @@ T pick_layered_option(const char * key,
                       const LayeredRuntimeOptions & files_layer,
                       const std::optional<T> & dir_val,
                       const LayeredRuntimeOptions & dir_layer,
+                      const std::optional<T> & rule_val,
+                      const LayeredRuntimeOptions & rule_layer,
                       const std::optional<T> & env_val,
                       const std::optional<T> & preset_val,
                       const std::unordered_map<std::string, std::string> & preset_reasons,
@@ -119,6 +157,13 @@ T pick_layered_option(const char * key,
             out_files[key] = *sf;
         }
         return *dir_val;
+    }
+    if (rule_val.has_value()) {
+        src_out = ConfigSource::rule_load;
+        if (const auto * sf = lookup_source_file(rule_layer, key)) {
+            out_files[key] = *sf;
+        }
+        return *rule_val;
     }
     if (env_val.has_value()) {
         src_out = ConfigSource::env;
@@ -155,6 +200,7 @@ const char * config_source_name(ConfigSource source) noexcept {
         case ConfigSource::default_value: return "default";
         case ConfigSource::auto_preset: return "auto_preset";
         case ConfigSource::env: return "env";
+        case ConfigSource::rule_load: return "rule_load";
         case ConfigSource::config_dir: return "config_dir";
         case ConfigSource::file: return "file";
         case ConfigSource::cli: return "cli";
@@ -492,6 +538,7 @@ bool cli_option_takes_separate_value(std::string_view opt) noexcept {
            opt == "-n" || opt == "--predict" || opt == "--n-predict" ||
            opt == "-ngl" || opt == "--n-gpu-layers" || opt == "--gpu-layers" ||
            opt == "-ngld" || opt == "--n-gpu-layers-draft" ||
+           opt == "-ts" || opt == "--tensor-split" ||
            opt == "-np" || opt == "--parallel" ||
            opt == "-t" || opt == "--threads" || opt == "-tb" || opt == "--threads-batch" ||
            opt == "-fa" || opt == "--flash-attn" ||
@@ -507,7 +554,11 @@ bool cli_option_takes_separate_value(std::string_view opt) noexcept {
            opt == "--override-tensor" || opt == "-ot" ||
            opt == "--override-kv" || opt == "-kv" ||
            opt == "--desktop-vram-max-pct" ||
+           opt == "--desktop-vram-headroom-tier" ||
+           opt == "--profile-match-os" ||
            opt == "--aos-cache" || opt == "--aos-verify" ||
+           opt == "--aos-cache-dir" || opt == "--aos-pack-scope" ||
+           opt == "--aos-pack-min-free-bytes" ||
            opt == "--kv-spill-direct-io" || opt == "--kv-b3-warm-dtype" ||
            opt == "--kv-streaming" || opt == "--kv-streaming-granularity" ||
            opt == "--kv-streaming-cs-tokens" || opt == "--kv-streaming-cs-ratio" ||
@@ -954,6 +1005,7 @@ std::string format_config_device_list(const std::vector<int> & devices) {
 std::vector<float> parse_config_tensor_split(std::string_view key, std::string_view value) {
     reject_config_placeholder(key, value);
     std::vector<float> out;
+    bool any_positive = false;
     std::string_view rem = value;
     while (true) {
         const auto comma = rem.find(',');
@@ -963,7 +1015,10 @@ std::vector<float> parse_config_tensor_split(std::string_view key, std::string_v
                         "invalid " + std::string(key) + "='" + std::string(value) +
                         "' (empty weight)");
         }
-        const double w = parse_config_double(key, token, 1e-6, 1e6);
+        const double w = parse_config_double(key, token, 0.0, 1e6);
+        if (w >= 1e-6) {
+            any_positive = true;
+        }
         out.push_back(static_cast<float>(w));
         if (out.size() > 16) {
             throw Error(Failure::invalid_group,
@@ -973,6 +1028,11 @@ std::vector<float> parse_config_tensor_split(std::string_view key, std::string_v
             break;
         }
         rem.remove_prefix(comma + 1);
+    }
+    if (!any_positive) {
+        throw Error(Failure::invalid_group,
+                    "invalid " + std::string(key) + "='" + std::string(value) +
+                    "' (at least one weight must be positive)");
     }
     return out;
 }
@@ -1193,6 +1253,31 @@ double parse_config_desktop_vram_max_pct(std::string_view key, std::string_view 
     return parse_config_double(key, v, 50.0, 99.5);
 }
 
+std::string parse_config_desktop_vram_headroom_tier(std::string_view key, std::string_view value) {
+    const std::string_view v = trim_ascii(value);
+    reject_config_placeholder(key, v);
+    UmaHeadroomTier tier = UmaHeadroomTier::Auto;
+    if (!parse_uma_headroom_tier(v, tier)) {
+        throw Error(Failure::invalid_group,
+                    "invalid " + std::string(key) + "='" + std::string(value) +
+                    "' (expected auto|low|medium|high)");
+    }
+    return std::string(uma_headroom_tier_name(tier));
+}
+
+std::string parse_config_match_os(std::string_view key, std::string_view value) {
+    const std::string_view v = trim_ascii(value);
+    reject_config_placeholder(key, v);
+    if (equals_ci(v, "linux"))   return "linux";
+    if (equals_ci(v, "macos"))   return "macos";
+    if (equals_ci(v, "android")) return "android";
+    if (equals_ci(v, "windows")) return "windows";
+    if (equals_ci(v, "other"))   return "other";
+    throw Error(Failure::invalid_group,
+                "invalid " + std::string(key) + "='" + std::string(value) +
+                "' (expected linux|macos|android|windows|other)");
+}
+
 bool parse_config_flex_bool(std::string_view key, std::string_view value, bool allow_auto_true = false) {
     const std::string_view v = trim_ascii(value);
     reject_config_placeholder(key, v);
@@ -1215,10 +1300,27 @@ std::string parse_config_aos_cache(std::string_view key, std::string_view value)
     if (equals_ci(v, "auto")) {
         return "auto";
     }
+    if (equals_ci(v, "auto_pack") || equals_ci(v, "auto-pack")) {
+        return "auto_pack";
+    }
     if (equals_ci(v, "off") || v == "0" || equals_ci(v, "none") || equals_ci(v, "false")) {
         return "off";
     }
     return std::string(v);
+}
+
+std::string parse_config_aos_pack_scope(std::string_view key, std::string_view value) {
+    const std::string_view v = trim_ascii(value);
+    reject_config_placeholder(key, v);
+    if (equals_ci(v, "all_moe") || equals_ci(v, "all-moe")) {
+        return "all_moe";
+    }
+    if (equals_ci(v, "paged_only") || equals_ci(v, "paged-only")) {
+        return "paged_only";
+    }
+    throw Error(Failure::invalid_group,
+                "invalid " + std::string(key) + "='" + std::string(value) +
+                "' (expected all_moe or paged_only)");
 }
 
 std::string parse_config_aos_verify(std::string_view key, std::string_view value) {
@@ -1348,7 +1450,7 @@ std::optional<std::uint64_t> parse_optional_u64_env_with_alias(const char * prim
 bool ProfileMatchSpec::empty() const noexcept {
     return !arch.has_value() && !layers.has_value() && !experts.has_value() &&
            !top_k.has_value() && !env_class.has_value() && !backend.has_value() &&
-           !topology.has_value();
+           !topology.has_value() && !os.has_value();
 }
 
 bool parse_profile_match_option(ProfileMatchSpec & spec, std::string_view key, std::string_view value) {
@@ -1372,6 +1474,8 @@ bool parse_profile_match_option(ProfileMatchSpec & spec, std::string_view key, s
     } else if (key == "--profile-match-topology") {
         reject_config_placeholder(key, value);
         spec.topology = parse_device_topology_class(value);
+    } else if (key == "--profile-match-os") {
+        spec.os = parse_config_match_os(key, value);
     } else {
         throw Error(Failure::invalid_group, "unknown profile match key '" + std::string(key) + "'");
     }
@@ -1387,6 +1491,9 @@ void validate_profile_matches(const std::vector<ProfileMatchSpec> & matches,
                     "profile mismatch in '" + file + "': key '" + key +
                     "' expected '" + expected + "' but " + subject + " has '" + actual + "'");
     };
+    const std::string actual_os = (ctx.os.has_value() && !ctx.os->empty())
+        ? *ctx.os
+        : std::string(classify_host_os_name());
     for (const auto & spec : matches) {
         if (spec.arch.has_value() && ctx.arch.has_value() && *spec.arch != *ctx.arch) {
             fail_mismatch(spec.source_file, "profile-match-arch", *spec.arch, "loaded model", *ctx.arch);
@@ -1415,42 +1522,107 @@ void validate_profile_matches(const std::vector<ProfileMatchSpec> & matches,
             fail_mismatch(spec.source_file, "profile-match-topology", device_topology_name(*spec.topology),
                           "runtime topology", device_topology_name(*ctx.topology));
         }
+        if (spec.os.has_value() && *spec.os != actual_os) {
+            fail_mismatch(spec.source_file, "profile-match-os", *spec.os,
+                          "host OS", actual_os);
+        }
     }
 }
 
 std::vector<std::filesystem::path> list_config_dir_files(const std::filesystem::path & dir_path) {
-    std::error_code ec;
-    if (!std::filesystem::exists(dir_path, ec) || ec || !std::filesystem::is_directory(dir_path, ec) || ec) {
+    std::error_code lstat_ec;
+    const auto dlstat = std::filesystem::symlink_status(dir_path, lstat_ec);
+    if (lstat_ec) {
+        const bool is_loop = (lstat_ec == std::errc::too_many_symbolic_link_levels);
         throw Error(Failure::invalid_group,
+                    std::string(is_loop ? "config_limit_exceeded: " : "") +
+                    "cannot stat config-dir path '" + dir_path.string() + "': " + lstat_ec.message());
+    }
+    const bool dir_is_sym = std::filesystem::is_symlink(dlstat);
+    std::error_code ec;
+    const auto dst = std::filesystem::status(dir_path, ec);
+    if (ec || !std::filesystem::is_directory(dst)) {
+        const bool is_sym_fail =
+            (ec == std::errc::too_many_symbolic_link_levels) ||
+            (dir_is_sym && (ec == std::errc::no_such_file_or_directory || !std::filesystem::is_directory(dst)));
+        throw Error(Failure::invalid_group,
+                    std::string(is_sym_fail ? "config_limit_exceeded: " : "") +
                     "config-dir path does not exist or is not a readable directory: '" + dir_path.string() + "'");
     }
     std::vector<std::pair<std::string, std::filesystem::path>> entries;
     std::filesystem::directory_iterator it(dir_path, ec);
     if (ec) {
         throw Error(Failure::invalid_group,
-                    "cannot read config-dir '" + dir_path.string() + "': " + ec.message());
+                    "config_limit_exceeded: cannot read config-dir '" + dir_path.string() + "': " + ec.message());
     }
-    for (const auto & entry : it) {
-        const std::string name = entry.path().filename().string();
-        if (name.empty() || name.front() == '.') {
-            continue;
+    std::filesystem::directory_iterator end_it;
+    while (!ec && it != end_it) {
+        const auto entry_path = it->path();
+        const std::string name = entry_path.filename().string();
+        if (!name.empty() && name.front() != '.') {
+            const bool is_toml = (name.size() >= 5u && name.compare(name.size() - 5u, 5u, ".toml") == 0);
+            const bool is_cfg = (name.size() >= 4u && name.compare(name.size() - 4u, 4u, ".cfg") == 0);
+            if (is_toml || is_cfg) {
+                std::error_code entry_lstat_ec;
+                const auto lst = std::filesystem::symlink_status(entry_path, entry_lstat_ec);
+                if (entry_lstat_ec) {
+                    throw Error(Failure::invalid_group,
+                                "config_limit_exceeded: cannot stat config-dir entry '" +
+                                entry_path.string() + "': " + entry_lstat_ec.message());
+                }
+                const bool is_sym = std::filesystem::is_symlink(lst);
+                std::error_code file_ec;
+                const auto st = std::filesystem::status(entry_path, file_ec);
+                if (file_ec) {
+                    throw Error(Failure::invalid_group,
+                                "config_limit_exceeded: broken or cyclic symlink in config-dir: '" +
+                                entry_path.string() + "' (" + file_ec.message() + ")");
+                }
+                if (std::filesystem::is_directory(st)) {
+                    if (is_sym) {
+                        throw Error(Failure::invalid_group,
+                                    "config_limit_exceeded: symlink in config-dir does not target a regular file: '" +
+                                    entry_path.string() + "'");
+                    }
+                } else if (!std::filesystem::is_regular_file(st)) {
+                    throw Error(Failure::invalid_group,
+                                "config_limit_exceeded: non-regular file in config-dir: '" +
+                                entry_path.string() + "'");
+                } else {
+                    if (entries.size() >= kMaxConfigDirFiles) {
+                        throw Error(Failure::invalid_group,
+                                    "config_limit_exceeded: config-dir '" + dir_path.string() +
+                                    "' exceeds maximum of " + std::to_string(kMaxConfigDirFiles) +
+                                    " config files");
+                    }
+                    entries.emplace_back(name, entry_path);
+                }
+            }
         }
-        if (name.size() < 4 || name.compare(name.size() - 4, 4, ".cfg") != 0) {
-            continue;
-        }
-        std::error_code file_ec;
-        if (!std::filesystem::is_regular_file(entry.path(), file_ec) || file_ec) {
-            continue;
-        }
-        entries.emplace_back(name, entry.path());
+        it.increment(ec);
     }
-    if (entries.size() > kMaxConfigDirFiles) {
+    if (ec) {
         throw Error(Failure::invalid_group,
-                    "config-dir '" + dir_path.string() + "' exceeds maximum of " +
-                    std::to_string(kMaxConfigDirFiles) + " .cfg files");
+                    "config_limit_exceeded: error iterating config-dir '" + dir_path.string() + "': " + ec.message());
     }
     std::sort(entries.begin(), entries.end(),
               [](const auto & a, const auto & b) { return a.first < b.first; });
+    std::set<std::string> cfg_stems;
+    std::set<std::string> toml_stems;
+    for (const auto & item : entries) {
+        if (item.first.size() >= 4u && item.first.compare(item.first.size() - 4u, 4u, ".cfg") == 0) {
+            cfg_stems.insert(item.first.substr(0u, item.first.size() - 4u));
+        } else if (item.first.size() >= 5u && item.first.compare(item.first.size() - 5u, 5u, ".toml") == 0) {
+            toml_stems.insert(item.first.substr(0u, item.first.size() - 5u));
+        }
+    }
+    for (const auto & stem : cfg_stems) {
+        if (toml_stems.count(stem) > 0u) {
+            std::fprintf(stderr,
+                         "[ppr-cfg] WARN %s: config-dir contains both '%s.cfg' and '%s.toml'; both will be evaluated in ASCII lex order\n",
+                         dir_path.string().c_str(), stem.c_str(), stem.c_str());
+        }
+    }
     std::vector<std::filesystem::path> result;
     result.reserve(entries.size());
     for (auto & item : entries) {
@@ -1587,12 +1759,24 @@ bool RuntimeOptions::parse_option(std::string_view key, std::string_view value) 
     } else if (key == "--desktop-vram-guard") {
         reject_config_placeholder(key, value);
         desktop_vram_guard = parse_desktop_vram_guard_mode(value);
+    } else if (key == "--desktop-vram-headroom-tier") {
+        desktop_vram_headroom_tier = parse_config_desktop_vram_headroom_tier(key, value);
     } else if (key == "--desktop-vram-max-pct") {
         desktop_vram_max_pct = parse_config_desktop_vram_max_pct(key, value);
     } else if (key == "--aos-cache") {
         aos_cache = parse_config_aos_cache(key, value);
     } else if (key == "--aos-verify") {
         aos_verify = parse_config_aos_verify(key, value);
+    } else if (key == "--aos-cache-dir") {
+        reject_config_placeholder(key, value);
+        if (value.find('\0') != std::string_view::npos) {
+            throw Error(Failure::invalid_group, "aos-cache-dir must not contain embedded NUL");
+        }
+        aos_cache_dir = std::string(trim_ascii(value));
+    } else if (key == "--aos-pack-scope") {
+        aos_pack_scope = parse_config_aos_pack_scope(key, value);
+    } else if (key == "--aos-pack-min-free-bytes") {
+        aos_pack_min_free_bytes = parse_config_byte_size(key, value, 0ULL, 4ULL << 40);
     } else if (key == "--hetero-io-threads") {
         hetero_io_threads = static_cast<std::size_t>(parse_config_u64(key, value, 0, 16));
     } else if (key == "--hetero-vram-policy") {
@@ -1613,6 +1797,8 @@ bool RuntimeOptions::parse_option(std::string_view key, std::string_view value) 
         hetero_promo_grace = parse_config_u64(key, value, 0, 100000);
     } else if (key == "--hetero-evict-cooldown") {
         hetero_evict_cooldown = parse_config_u64(key, value, 0, 100000);
+    } else if (key == "--hetero-prefill-protect-decode-hot" || key == "--prefill-protect-decode-hot") {
+        hetero_prefill_protect_decode_hot = parse_config_bool(key, value);
     } else if (key == "--hetero-uma-host-hs") {
         hetero_uma_host_hs = parse_config_bool(key, value);
     } else if (key == "--hetero-resident-mode") {
@@ -1824,6 +2010,9 @@ RuntimeOptions ResolvedRuntimeConfig::to_options() const {
     if (!tensor_split.empty()) {
         out.tensor_split = tensor_split;
     }
+    if (n_gpu_layers.has_value()) {
+        out.n_gpu_layers = n_gpu_layers;
+    }
     out.flash_attn = flash_attn;
     out.io_engine = io_engine_requested;
     out.io_uring_qd = io_uring_qd;
@@ -1854,12 +2043,25 @@ RuntimeOptions ResolvedRuntimeConfig::to_options() const {
     out.slot_pool.stats_out = slot_pool_stats_out;
     out.prefetch_direct = prefetch_direct;
     out.desktop_vram_guard = desktop_vram_guard;
+    if (sources.desktop_vram_headroom_tier != ConfigSource::default_value ||
+        desktop_vram_headroom_tier != "auto") {
+        out.desktop_vram_headroom_tier = desktop_vram_headroom_tier;
+    }
     if (sources.desktop_vram_max_pct != ConfigSource::default_value ||
         (desktop_vram_max_pct >= 50.0 && desktop_vram_max_pct <= 99.5)) {
         out.desktop_vram_max_pct = desktop_vram_max_pct;
     }
     out.aos_cache = aos_cache;
     out.aos_verify = aos_verify;
+    if (!aos_cache_dir.empty() || sources.aos_cache_dir != ConfigSource::default_value) {
+        out.aos_cache_dir = aos_cache_dir;
+    }
+    if (aos_pack_scope != "all_moe" || sources.aos_pack_scope != ConfigSource::default_value) {
+        out.aos_pack_scope = aos_pack_scope;
+    }
+    if (aos_pack_min_free_bytes != (2ULL << 30) || sources.aos_pack_min_free_bytes != ConfigSource::default_value) {
+        out.aos_pack_min_free_bytes = aos_pack_min_free_bytes;
+    }
     out.hetero_io_threads = hetero_io_threads;
     out.hetero_vram_policy = hetero_vram_policy;
     out.hetero_cold_cpu = hetero_cold_cpu;
@@ -1870,8 +2072,15 @@ RuntimeOptions ResolvedRuntimeConfig::to_options() const {
     out.hetero_promo_hysteresis = hetero_promo_hysteresis;
     out.hetero_promo_grace = hetero_promo_grace;
     out.hetero_evict_cooldown = hetero_evict_cooldown;
+    if (hetero_prefill_protect_decode_hot ||
+        sources.hetero_prefill_protect_decode_hot != ConfigSource::default_value) {
+        out.hetero_prefill_protect_decode_hot = hetero_prefill_protect_decode_hot;
+    }
     out.hetero_uma_host_hs = hetero_uma_host_hs;
     out.hetero_resident_mode = hetero_resident_mode;
+    if (hetero_paged_floor_pct > 0u) {
+        out.hetero_paged_floor_pct = hetero_paged_floor_pct;
+    }
     out.hetero_resident_routes = hetero_resident_routes;
     out.hetero_adaptive_ubatch = hetero_adaptive_ubatch;
     out.hetero_driver_reserve = hetero_driver_reserve;
@@ -1937,9 +2146,21 @@ RuntimeOptions ResolvedRuntimeConfig::to_options() const {
     if (ppr_preset != PprPresetMode::none) {
         out.ppr_preset = ppr_preset;
     }
+    if (!plan_base_token.empty()) {
+        out.plan_base_token = plan_base_token;
+    }
+    if (!entry_mode.empty()) {
+        out.entry_mode = entry_mode;
+    }
+    if (!entry_pass.empty()) {
+        out.entry_pass = entry_pass;
+    }
     out.l1l2_antipingpong = l1l2_antipingpong;
     out.spec_adaptive_d = spec_adaptive_d;
     out.spec_auto = spec_auto;
+    if (!spec_strategy.empty()) {
+        out.spec_strategy = spec_strategy;
+    }
     out.spec_concurrency_gate = spec_concurrency_gate;
     out.mixed_batch_prefill_cap = mixed_batch_prefill_cap;
     out.slot_sched_expert_aware = slot_sched_expert_aware;
@@ -1982,7 +2203,7 @@ void ResolvedRuntimeConfig::write_json(std::ostream & out) const {
     };
     const auto emit_meta_tail = [&](const char * k, ConfigSource src) {
         out << ",\"source\":\"" << config_source_name(src) << '"';
-        if (src == ConfigSource::config_dir || src == ConfigSource::file) {
+        if (src == ConfigSource::rule_load || src == ConfigSource::config_dir || src == ConfigSource::file) {
             const auto it = source_files.find(k);
             if (it != source_files.end() && !it->second.empty()) {
                 out << ",\"source_file\":";
@@ -2089,9 +2310,14 @@ void ResolvedRuntimeConfig::write_json(std::ostream & out) const {
     emit_bool("prefetch-direct", prefetch_direct, prefetch_direct, sources.prefetch_direct);
     emit_str("desktop-vram-guard", desktop_vram_guard_mode_name(desktop_vram_guard),
              desktop_vram_guard_mode_name(desktop_vram_guard), sources.desktop_vram_guard);
+    emit_str("desktop-vram-headroom-tier", desktop_vram_headroom_tier,
+             desktop_vram_headroom_tier, sources.desktop_vram_headroom_tier);
     emit_double("desktop-vram-max-pct", desktop_vram_max_pct, desktop_vram_max_pct, sources.desktop_vram_max_pct);
     emit_str("aos-cache", aos_cache, aos_cache, sources.aos_cache);
     emit_str("aos-verify", aos_verify, aos_verify, sources.aos_verify);
+    emit_str("aos-cache-dir", aos_cache_dir, aos_cache_dir, sources.aos_cache_dir);
+    emit_str("aos-pack-scope", aos_pack_scope, aos_pack_scope, sources.aos_pack_scope);
+    emit_u64("aos-pack-min-free-bytes", aos_pack_min_free_bytes, aos_pack_min_free_bytes, sources.aos_pack_min_free_bytes);
     emit_u64("hetero-io-threads", hetero_io_threads, hetero_io_threads, sources.hetero_io_threads);
     emit_str("hetero-vram-policy", hetero_vram_policy_name(hetero_vram_policy),
              hetero_vram_policy_name(hetero_vram_policy), sources.hetero_vram_policy);
@@ -2106,9 +2332,13 @@ void ResolvedRuntimeConfig::write_json(std::ostream & out) const {
     emit_u64("hetero-promo-hysteresis", hetero_promo_hysteresis, hetero_promo_hysteresis, sources.hetero_promo_hysteresis);
     emit_u64("hetero-promo-grace", hetero_promo_grace, hetero_promo_grace, sources.hetero_promo_grace);
     emit_u64("hetero-evict-cooldown", hetero_evict_cooldown, hetero_evict_cooldown, sources.hetero_evict_cooldown);
+    emit_bool("hetero-prefill-protect-decode-hot", hetero_prefill_protect_decode_hot,
+              hetero_prefill_protect_decode_hot, sources.hetero_prefill_protect_decode_hot);
     emit_bool("hetero-uma-host-hs", hetero_uma_host_hs, hetero_uma_host_hs, sources.hetero_uma_host_hs);
     emit_str("hetero-resident-mode", hetero_resident_mode ? "auto" : "off",
              hetero_resident_mode ? "auto" : "off", sources.hetero_resident_mode);
+    emit_u64("hetero-paged-floor-pct", hetero_paged_floor_pct, hetero_paged_floor_pct,
+             sources.hetero_paged_floor_pct);
     emit_str("hetero-resident-routes", hetero_resident_routes ? "on" : "off",
              hetero_resident_routes ? "on" : "off", sources.hetero_resident_routes);
     emit_bool("hetero-adaptive-ubatch", hetero_adaptive_ubatch, hetero_adaptive_ubatch, sources.hetero_adaptive_ubatch);
@@ -2183,6 +2413,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
     const RuntimeOptions & cli_opts = layers.cli;
     const RuntimeOptions & file_opts = layers.files.options;
     const RuntimeOptions & dir_opts = layers.config_dir.options;
+    const RuntimeOptions & rule_opts = layers.rule_load.options;
 
     r.provenance.detected_env = auto_ctx.env_class;
     r.provenance.detected_topology = auto_ctx.topology;
@@ -2211,7 +2442,113 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
 
     const std::unordered_map<std::string, std::string> empty_reasons;
 
-    // 1. Resolve master --auto-opt toggle first (default ON per v1.0 spec §7).
+    // 0. Resolve dual-entry mode (entry_mode / entry_pass) and explicit plan_base_token
+    // before auto_opt / preset expansion so strict manual mode suppresses lower-tier soft defaults.
+    // When layers.requested_config was already merged via the authoritative sequence-tracked
+    // TOML/CLI pipeline, reuse its normalized entry resolution as the single source of truth so
+    // same-tier multi-file overrides (e.g. File A entry_pass="entry.auto", File B entry_mode="manual")
+    // stay 100% consistent with PlanSession.
+    const std::optional<std::string> eff_cli_entry_mode =
+        layers.cli_entry_mode.has_value() ? layers.cli_entry_mode : cli_opts.entry_mode;
+    const std::optional<std::string> eff_cli_entry_pass =
+        layers.cli_entry_pass.has_value() ? layers.cli_entry_pass : cli_opts.entry_pass;
+    auto value_source_to_config_source = [](ValueSource vs) noexcept -> ConfigSource {
+        switch (vs) {
+            case ValueSource::Cli:               return ConfigSource::cli;
+            case ValueSource::ConfigFile:        return ConfigSource::file;
+            case ValueSource::ConfigDir:         return ConfigSource::config_dir;
+            case ValueSource::RuleLoad:          return ConfigSource::rule_load;
+            case ValueSource::Env:               return ConfigSource::env;
+            case ValueSource::AutoOptLayer:
+            case ValueSource::MetaPresetLayer:   return ConfigSource::auto_preset;
+            case ValueSource::Default:
+            case ValueSource::HotSwitchOperator: return ConfigSource::default_value;
+        }
+        return ConfigSource::default_value;
+    };
+    ConfigSource entry_mode_src = ConfigSource::default_value;
+    if (layers.requested_config != nullptr) {
+        const auto & rc = *layers.requested_config;
+        r.entry_mode = entry_mode_name(rc.entry_mode);
+        r.entry_pass = rc.entry_pass.empty()
+            ? (rc.entry_mode == EntryMode::Manual ? std::string("entry.manual") : std::string("entry.auto"))
+            : rc.entry_pass;
+        if (rc.entry_mode_explicit || rc.entry_pass_explicit) {
+            const ValueSource win_vs = rc.entry_mode_explicit ? rc.entry_mode_source : rc.entry_pass_source;
+            entry_mode_src = value_source_to_config_source(win_vs);
+            const std::string & win_file =
+                !rc.entry_mode_source_file.empty() ? rc.entry_mode_source_file : rc.entry_pass_source_file;
+            if (!win_file.empty()) {
+                r.source_files["entry-mode"] = win_file;
+                r.source_files["entry-pass"] = win_file;
+            }
+        }
+        const bool rc_has_cli_entry =
+            (rc.entry_mode_explicit && rc.entry_mode_source == ValueSource::Cli) ||
+            (rc.entry_pass_explicit && rc.entry_pass_source == ValueSource::Cli);
+        if (!rc_has_cli_entry) {
+            if (eff_cli_entry_mode.has_value() && !eff_cli_entry_mode->empty()) {
+                r.entry_mode = *eff_cli_entry_mode;
+                r.entry_pass = (r.entry_mode == "manual") ? "entry.manual" : "entry.auto";
+                entry_mode_src = ConfigSource::cli;
+                r.source_files.erase("entry-mode");
+                r.source_files.erase("entry-pass");
+            }
+            if (eff_cli_entry_pass.has_value() && !eff_cli_entry_pass->empty()) {
+                r.entry_pass = *eff_cli_entry_pass;
+                if (r.entry_pass == "entry.manual") {
+                    r.entry_mode = "manual";
+                } else if (r.entry_pass == "entry.auto") {
+                    r.entry_mode = "auto";
+                }
+                entry_mode_src = ConfigSource::cli;
+                r.source_files.erase("entry-mode");
+                r.source_files.erase("entry-pass");
+            }
+        }
+        r.plan_base_token = rc.meta_preset_base;
+        if (!rc.meta_preset_source_file.empty()) {
+            r.source_files["plan-base"] = rc.meta_preset_source_file;
+        }
+    } else {
+        r.entry_mode = pick_layered_option("entry-mode", eff_cli_entry_mode,
+                                           file_opts.entry_mode, layers.files,
+                                           dir_opts.entry_mode, layers.config_dir,
+                                           rule_opts.entry_mode, layers.rule_load,
+                                           std::optional<std::string>{}, std::optional<std::string>{}, empty_reasons,
+                                           std::string{"auto"}, entry_mode_src, r.source_files, r.reasons);
+        ConfigSource entry_pass_src = ConfigSource::default_value;
+        r.entry_pass = pick_layered_option("entry-pass", eff_cli_entry_pass,
+                                           file_opts.entry_pass, layers.files,
+                                           dir_opts.entry_pass, layers.config_dir,
+                                           rule_opts.entry_pass, layers.rule_load,
+                                           std::optional<std::string>{}, std::optional<std::string>{}, empty_reasons,
+                                           std::string{}, entry_pass_src, r.source_files, r.reasons);
+        if (!r.entry_pass.empty() && static_cast<int>(entry_pass_src) >= static_cast<int>(entry_mode_src)) {
+            if (r.entry_pass == "entry.manual") {
+                r.entry_mode = "manual";
+                entry_mode_src = entry_pass_src;
+            } else if (r.entry_pass == "entry.auto") {
+                r.entry_mode = "auto";
+                entry_mode_src = entry_pass_src;
+            }
+        } else if (static_cast<int>(entry_mode_src) > static_cast<int>(entry_pass_src)) {
+            r.entry_pass = (r.entry_mode == "manual") ? "entry.manual" : "entry.auto";
+        }
+        if (r.entry_pass.empty()) {
+            r.entry_pass = (r.entry_mode == "manual") ? "entry.manual" : "entry.auto";
+        }
+        ConfigSource plan_base_src = ConfigSource::default_value;
+        r.plan_base_token = pick_layered_option("plan-base", cli_opts.plan_base_token,
+                                                file_opts.plan_base_token, layers.files,
+                                                dir_opts.plan_base_token, layers.config_dir,
+                                                rule_opts.plan_base_token, layers.rule_load,
+                                                std::optional<std::string>{}, std::optional<std::string>{}, empty_reasons,
+                                                std::string{}, plan_base_src, r.source_files, r.reasons);
+    }
+    const bool strict_manual_mode = (r.entry_mode == "manual");
+
+    // 1. Resolve master --auto-opt toggle first (default ON per v1.0 spec).
     std::optional<AutoOptMode> env_auto_opt;
     if (const char * v = nonempty_env("PPR_AUTO_OPT")) {
         env_auto_opt = parse_config_auto_opt("PPR_AUTO_OPT", v);
@@ -2219,15 +2556,22 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
     r.auto_opt = pick_layered_option("auto-opt", cli_opts.auto_opt,
                                      file_opts.auto_opt, layers.files,
                                      dir_opts.auto_opt, layers.config_dir,
+                                     rule_opts.auto_opt, layers.rule_load,
                                      env_auto_opt, std::optional<AutoOptMode>{}, empty_reasons,
                                      AutoOptMode::on, r.sources.auto_opt, r.source_files, r.reasons);
+    if (strict_manual_mode &&
+        (r.sources.auto_opt == ConfigSource::default_value ||
+         static_cast<int>(r.sources.auto_opt) < static_cast<int>(entry_mode_src))) {
+        r.auto_opt = AutoOptMode::off;
+        r.reasons["auto-opt"] = "suppressed_by_manual_entry_mode";
+    }
     r.provenance.auto_opt = r.auto_opt;
 
-    // 2. Build Type 2a auto-preset layer (only when auto_opt == on && auto_ctx.enabled).
+    // 2. Build Type 2a auto-preset layer (only when !strict_manual_mode && auto_opt == on && auto_ctx.enabled).
     // Note: Type 2b safety guards (desktop_vram_guard) and Type 3 opt-in items are NEVER placed here.
     RuntimeOptions preset;
     std::unordered_map<std::string, std::string> preset_reasons;
-    if (r.auto_opt == AutoOptMode::on && auto_ctx.enabled) {
+    if (!strict_manual_mode && r.auto_opt == AutoOptMode::on && auto_ctx.enabled) {
         preset.io_engine = IoEngine::auto_select;
         preset_reasons["io-engine"] = "auto_preset: probe io_uring with pread fallback";
 
@@ -2310,101 +2654,97 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "ppr-preset", cli_opts.ppr_preset,
         file_opts.ppr_preset, layers.files,
         dir_opts.ppr_preset, layers.config_dir,
+        rule_opts.ppr_preset, layers.rule_load,
         env_ppr_preset, std::optional<PprPresetMode>{}, empty_reasons,
         PprPresetMode::none, r.sources.ppr_preset, r.source_files, r.reasons);
-    if (r.ppr_preset == PprPresetMode::exact) {
-        preset.kv_offload_mode = KvOffloadMode::tier_a;
-        preset_reasons["kv-offload-mode"] = "ppr_preset(exact): exact tier_a lossless KV";
-        preset.kv_auto_exact = true;
-        preset_reasons["kv-auto-exact"] = "ppr_preset(exact): forbid lossy KV tiers";
-        preset.kv_b2_sparse = false;
-        preset_reasons["kv-b2-sparse"] = "ppr_preset(exact): disable sparse KV retrieval";
-        preset.kv_elastic_borrow = ElasticKvBorrowMode::off;
-        preset_reasons["kv-elastic-borrow"] = "ppr_preset(exact): disable elastic KV tail borrow";
-        preset.hetero_cold_cpu = HeteroColdCpuMode::off;
-        preset_reasons["hetero-cold-cpu"] = "ppr_preset(exact): pure GPU exact GEMM";
+    if (strict_manual_mode &&
+        (r.ppr_preset == PprPresetMode::balanced || r.ppr_preset == PprPresetMode::throughput) &&
+        static_cast<int>(r.sources.ppr_preset) <= static_cast<int>(entry_mode_src)) {
+        r.ppr_preset = PprPresetMode::none;
+        r.reasons["ppr-preset"] = "suppressed_by_manual_entry_mode";
+    }
+    const bool vram_policy_excluded_in_request =
+        layers.requested_config != nullptr &&
+        std::find(layers.requested_config->explicit_disable_passes.begin(),
+                  layers.requested_config->explicit_disable_passes.end(),
+                  PassId::MoeVramPolicy) != layers.requested_config->explicit_disable_passes.end();
+
+    if (r.ppr_preset == PprPresetMode::exact ||
+        r.ppr_preset == PprPresetMode::balanced ||
+        r.ppr_preset == PprPresetMode::throughput) {
+        const std::string_view preset_name =
+            (r.ppr_preset == PprPresetMode::exact)
+                ? "exact"
+                : ((r.ppr_preset == PprPresetMode::balanced) ? "balanced" : "throughput");
+        for (const auto & e : preset_preference_table(preset_name)) {
+            const std::string reason(e.reason);
+            if (e.qualified_key == "pass.cap.joint_solver.kv_offload_mode") {
+                preset.kv_offload_mode = parse_config_kv_offload_mode("ppr-preset", e.literal);
+                preset_reasons["kv-offload-mode"] = reason;
+            } else if (e.qualified_key == "pass.cap.joint_solver.kv_auto_exact") {
+                preset.kv_auto_exact = (e.literal == "true");
+                preset_reasons["kv-auto-exact"] = reason;
+            } else if (e.qualified_key == "pass.kv.tiered_m3.sparse") {
+                preset.kv_b2_sparse = (e.literal == "true");
+                preset_reasons["kv-b2-sparse"] = reason;
+            } else if (e.qualified_key == "pass.kv.elastic_tail.borrow") {
+                preset.kv_elastic_borrow = (e.literal == "on")
+                    ? ElasticKvBorrowMode::on
+                    : ((e.literal == "auto") ? ElasticKvBorrowMode::auto_select
+                                             : ElasticKvBorrowMode::off);
+                preset_reasons["kv-elastic-borrow"] = reason;
+            } else if (e.qualified_key == "pass.moe.cold_cpu.mode") {
+                preset.hetero_cold_cpu = parse_config_hetero_cold_cpu("ppr-preset", e.literal);
+                preset_reasons["hetero-cold-cpu"] = reason;
+            } else if (e.qualified_key == "pass.moe.vram_policy.policy") {
+                if (!vram_policy_excluded_in_request) {
+                    preset.hetero_vram_policy = parse_config_hetero_vram_policy("ppr-preset", e.literal);
+                    preset_reasons["hetero-vram-policy"] = reason;
+                }
+            } else if (e.qualified_key == "pass.moe.async_pipeline.overlap") {
+                preset.async_overlap = parse_config_async_overlap_mode("ppr-preset", e.literal);
+                preset_reasons["async-overlap"] = reason;
+            } else if (e.qualified_key == "pass.moe.async_pipeline.h2d") {
+                preset.async_h2d = parse_config_async_overlap_mode("ppr-preset", e.literal);
+                preset_reasons["async-h2d"] = reason;
+            } else if (e.qualified_key == "pass.moe.vram_policy.l1l2_antipingpong") {
+                if (!vram_policy_excluded_in_request) {
+                    preset.l1l2_antipingpong = (e.literal == "true");
+                    preset_reasons["l1l2-antipingpong"] = reason;
+                }
+            } else if (e.qualified_key == "pass.spec.runtime_control.adaptive_d") {
+                preset.spec_adaptive_d = std::string(e.literal);
+                preset_reasons["spec-adaptive-d"] = reason;
+            } else if (e.qualified_key == "pass.spec.auto_select.mode") {
+                preset.spec_auto = std::string(e.literal);
+                preset_reasons["spec-auto"] = reason;
+            } else if (e.qualified_key == "pass.spec.runtime_control.concurrency_gate") {
+                preset.spec_concurrency_gate = std::string(e.literal);
+                preset_reasons["spec-concurrency-gate"] = reason;
+            } else if (e.qualified_key == "pass.sched.slot_batching.mixed_prefill_cap") {
+                preset.mixed_batch_prefill_cap = std::string(e.literal);
+                preset_reasons["mixed-batch-prefill-cap"] = reason;
+            } else if (e.qualified_key == "pass.sched.slot_batching.expert_aware") {
+                preset.slot_sched_expert_aware = std::string(e.literal);
+                preset_reasons["slot-sched-expert-aware"] = reason;
+            } else if (e.qualified_key == "pass.moe.async_pipeline.pinned_sync") {
+                preset.pinned_sync = (e.literal == "true");
+                preset_reasons["pinned-sync"] = reason;
+            }
+        }
+    } else if (r.plan_base_token == "auto" &&
+               !strict_manual_mode &&
+               r.auto_opt == AutoOptMode::on &&
+               !vram_policy_excluded_in_request &&
+               !preset.hetero_vram_policy.has_value()) {
+        // Explicit bare "auto" delegates expert VRAM policy resolution to per-device slot residency
+        // rather than collapsing to fixed LRU during pre-plan projection.
         preset.hetero_vram_policy = HeteroVramPolicy::auto_select;
-        preset_reasons["hetero-vram-policy"] = "ppr_preset(exact): standard auto VRAM policy";
-        preset.async_overlap = AsyncOverlapMode::auto_select;
-        preset_reasons["async-overlap"] = "ppr_preset(exact): safe auto overlap";
-        preset.async_h2d = AsyncOverlapMode::off;
-        preset_reasons["async-h2d"] = "ppr_preset(exact): disable dual-branch async H2D for 0-bit parity with core-0diff even under Vulkan fusion";
-        preset.l1l2_antipingpong = true;
-        preset_reasons["l1l2-antipingpong"] = "ppr_preset(exact): exact-preserving S3-FIFO cold probation";
-        preset.spec_adaptive_d = "off";
-        preset_reasons["spec-adaptive-d"] = "ppr_preset(exact): fixed draft length";
-        preset.spec_auto = "off";
-        preset_reasons["spec-auto"] = "ppr_preset(exact): disable auto speculative decoding in exact mode";
-        preset.spec_concurrency_gate = "off";
-        preset_reasons["spec-concurrency-gate"] = "ppr_preset(exact): fixed upstream speculative concurrency";
-        preset.mixed_batch_prefill_cap = "off";
-        preset_reasons["mixed-batch-prefill-cap"] = "ppr_preset(exact): standard upstream mixed-batch sizing";
-        preset.slot_sched_expert_aware = "off";
-        preset_reasons["slot-sched-expert-aware"] = "ppr_preset(exact): standard upstream slot order";
-        preset.pinned_sync = false;
-        preset_reasons["pinned-sync"] = "ppr_preset(exact): standard stream synchronize";
-    } else if (r.ppr_preset == PprPresetMode::balanced) {
-        preset.kv_offload_mode = KvOffloadMode::auto_select;
-        preset_reasons["kv-offload-mode"] = "ppr_preset(balanced): auto KV tier planner (L0->L2->L3->L4)";
-        preset.kv_auto_exact = false;
-        preset_reasons["kv-auto-exact"] = "ppr_preset(balanced): allow calibrated mixed-precision KV when needed";
-        preset.kv_b2_sparse = false;
-        preset_reasons["kv-b2-sparse"] = "ppr_preset(balanced): exact KV unless auto tier engages";
-        preset.kv_elastic_borrow = ElasticKvBorrowMode::auto_select;
-        preset_reasons["kv-elastic-borrow"] = "ppr_preset(balanced): controlled Step 3 4-gate auto elastic KV";
-        preset.hetero_cold_cpu = HeteroColdCpuMode::auto_select;
-        preset_reasons["hetero-cold-cpu"] = "ppr_preset(balanced): auto Cold-CPU only on low-residency models";
-        preset.hetero_vram_policy = HeteroVramPolicy::freq_2q;
-        preset_reasons["hetero-vram-policy"] = "ppr_preset(balanced): frequency-protected 2Q + anti-pingpong";
-        preset.async_overlap = AsyncOverlapMode::auto_select;
-        preset_reasons["async-overlap"] = "ppr_preset(balanced): 3-level static gate async overlap";
-        preset.async_h2d = AsyncOverlapMode::auto_select;
-        preset_reasons["async-h2d"] = "ppr_preset(balanced): dynamic per-layer async H2D";
-        preset.l1l2_antipingpong = true;
-        preset_reasons["l1l2-antipingpong"] = "ppr_preset(balanced): S3-FIFO anti-pingpong enabled";
-        preset.spec_adaptive_d = "auto";
-        preset_reasons["spec-adaptive-d"] = "ppr_preset(balanced): MoE paging-aware adaptive draft length D";
-        preset.spec_auto = "auto";
-        preset_reasons["spec-auto"] = "ppr_preset(balanced): auto speculative selection/chaining with KV auto-yield";
-        preset.spec_concurrency_gate = "auto";
-        preset_reasons["spec-concurrency-gate"] = "ppr_preset(balanced): sparse MoE multi-slot speculative gating";
-        preset.mixed_batch_prefill_cap = "auto";
-        preset_reasons["mixed-batch-prefill-cap"] = "ppr_preset(balanced): cap mixed-batch prefill to 1 ubatch while decoders active";
-        preset.slot_sched_expert_aware = "auto";
-        preset_reasons["slot-sched-expert-aware"] = "ppr_preset(balanced): phase-pure expert-aware slot scheduling";
-        preset.pinned_sync = false;
-        preset_reasons["pinned-sync"] = "ppr_preset(balanced): conservative default stream sync";
-    } else if (r.ppr_preset == PprPresetMode::throughput) {
-        preset.kv_offload_mode = KvOffloadMode::auto_select;
-        preset_reasons["kv-offload-mode"] = "ppr_preset(throughput): auto KV tier planner";
-        preset.kv_auto_exact = false;
-        preset_reasons["kv-auto-exact"] = "ppr_preset(throughput): maximize expert VRAM headroom";
-        preset.kv_b2_sparse = false;
-        preset_reasons["kv-b2-sparse"] = "ppr_preset(throughput): auto KV tier controlled";
-        preset.kv_elastic_borrow = ElasticKvBorrowMode::auto_select;
-        preset_reasons["kv-elastic-borrow"] = "ppr_preset(throughput): controlled Step 3 auto elastic KV";
-        preset.hetero_cold_cpu = HeteroColdCpuMode::auto_select;
-        preset_reasons["hetero-cold-cpu"] = "ppr_preset(throughput): auto Cold-CPU cooperative decode";
-        preset.hetero_vram_policy = HeteroVramPolicy::freq_2q;
-        preset_reasons["hetero-vram-policy"] = "ppr_preset(throughput): frequency-protected 2Q + anti-pingpong";
-        preset.async_overlap = AsyncOverlapMode::on;
-        preset_reasons["async-overlap"] = "ppr_preset(throughput): force async overlap enabled";
-        preset.async_h2d = AsyncOverlapMode::auto_select;
-        preset_reasons["async-h2d"] = "ppr_preset(throughput): dynamic per-layer async H2D (auto-off on level_1 dual-branch; explicit on/off supported)";
-        preset.l1l2_antipingpong = true;
-        preset_reasons["l1l2-antipingpong"] = "ppr_preset(throughput): S3-FIFO anti-pingpong enabled";
-        preset.spec_adaptive_d = "auto";
-        preset_reasons["spec-adaptive-d"] = "ppr_preset(throughput): MoE paging-aware adaptive draft length D";
-        preset.spec_auto = "auto";
-        preset_reasons["spec-auto"] = "ppr_preset(throughput): auto speculative selection/chaining with KV auto-yield";
-        preset.spec_concurrency_gate = "auto";
-        preset_reasons["spec-concurrency-gate"] = "ppr_preset(throughput): sparse MoE multi-slot speculative gating";
-        preset.mixed_batch_prefill_cap = "auto";
-        preset_reasons["mixed-batch-prefill-cap"] = "ppr_preset(throughput): cap mixed-batch prefill to 1 ubatch while decoders active";
-        preset.slot_sched_expert_aware = "on";
-        preset_reasons["slot-sched-expert-aware"] = "ppr_preset(throughput): expert-aware microbatch scheduling forced on";
-        preset.pinned_sync = true;
-        preset_reasons["pinned-sync"] = "ppr_preset(throughput): HIP & verified CUDA ABI 3 pinned epoch sync";
+        preset_reasons["hetero-vram-policy"] = "auto_preset: delegate per-device residency ratio";
+    }
+    if (vram_policy_excluded_in_request) {
+        preset.hetero_vram_policy.reset();
+        preset.l1l2_antipingpong.reset();
     }
 
     // 3. Backend / device / flash-attn
@@ -2415,6 +2755,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
     r.backend = pick_layered_option("backend", cli_opts.backend,
                                     file_opts.backend, layers.files,
                                     dir_opts.backend, layers.config_dir,
+                                    rule_opts.backend, layers.rule_load,
                                     env_backend, preset.backend, preset_reasons,
                                     BackendPreference::auto_select, r.sources.backend, r.source_files, r.reasons);
 
@@ -2425,6 +2766,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
     r.devices = pick_layered_option("device", cli_opts.devices,
                                     file_opts.devices, layers.files,
                                     dir_opts.devices, layers.config_dir,
+                                    rule_opts.devices, layers.rule_load,
                                     env_devices, preset.devices, preset_reasons,
                                     std::vector<int>{}, r.sources.device, r.source_files, r.reasons);
 
@@ -2435,8 +2777,32 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
     r.tensor_split = pick_layered_option("tensor-split", cli_opts.tensor_split,
                                          file_opts.tensor_split, layers.files,
                                          dir_opts.tensor_split, layers.config_dir,
+                                         rule_opts.tensor_split, layers.rule_load,
                                          env_tensor_split, std::optional<std::vector<float>>{}, empty_reasons,
                                          std::vector<float>{}, r.sources.tensor_split, r.source_files, r.reasons);
+
+    if (cli_opts.n_gpu_layers.has_value()) {
+        r.n_gpu_layers = cli_opts.n_gpu_layers;
+        r.sources.n_gpu_layers = ConfigSource::cli;
+    } else if (file_opts.n_gpu_layers.has_value()) {
+        r.n_gpu_layers = file_opts.n_gpu_layers;
+        r.sources.n_gpu_layers = ConfigSource::file;
+        if (const auto * sf = lookup_source_file(layers.files, "n-gpu-layers")) {
+            r.source_files["n-gpu-layers"] = *sf;
+        }
+    } else if (dir_opts.n_gpu_layers.has_value()) {
+        r.n_gpu_layers = dir_opts.n_gpu_layers;
+        r.sources.n_gpu_layers = ConfigSource::config_dir;
+        if (const auto * sf = lookup_source_file(layers.config_dir, "n-gpu-layers")) {
+            r.source_files["n-gpu-layers"] = *sf;
+        }
+    } else if (rule_opts.n_gpu_layers.has_value()) {
+        r.n_gpu_layers = rule_opts.n_gpu_layers;
+        r.sources.n_gpu_layers = ConfigSource::rule_load;
+        if (const auto * sf = lookup_source_file(layers.rule_load, "n-gpu-layers")) {
+            r.source_files["n-gpu-layers"] = *sf;
+        }
+    }
 
     std::optional<FlashAttnMode> env_fa;
     if (const char * v = nonempty_env("PPR_FLASH_ATTN")) {
@@ -2445,6 +2811,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
     r.flash_attn = pick_layered_option("flash-attn", cli_opts.flash_attn,
                                        file_opts.flash_attn, layers.files,
                                        dir_opts.flash_attn, layers.config_dir,
+                                       rule_opts.flash_attn, layers.rule_load,
                                        env_fa, preset.flash_attn, preset_reasons,
                                        FlashAttnMode::auto_select, r.sources.flash_attn, r.source_files, r.reasons);
 
@@ -2455,12 +2822,14 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
     r.io_engine_requested = pick_layered_option("io-engine", cli_opts.io_engine,
                                                 file_opts.io_engine, layers.files,
                                                 dir_opts.io_engine, layers.config_dir,
+                                                rule_opts.io_engine, layers.rule_load,
                                                 env_io_engine, preset.io_engine, preset_reasons,
                                                 IoEngine::pread, r.sources.io_engine, r.source_files, r.reasons);
 
     r.io_uring_qd = pick_layered_option("io-uring-qd", cli_opts.io_uring_qd,
                                         file_opts.io_uring_qd, layers.files,
                                         dir_opts.io_uring_qd, layers.config_dir,
+                                        rule_opts.io_uring_qd, layers.rule_load,
                                         env_size("PPR_IO_URING_QD", 1, 256), preset.io_uring_qd, preset_reasons,
                                         std::size_t{32}, r.sources.io_uring_qd, r.source_files, r.reasons);
 
@@ -2484,6 +2853,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
     r.io_uring_direct = pick_layered_option("direct-io", cli_opts.io_uring_direct,
                                             file_opts.io_uring_direct, layers.files,
                                             dir_opts.io_uring_direct, layers.config_dir,
+                                            rule_opts.io_uring_direct, layers.rule_load,
                                             env_direct, preset.io_uring_direct, preset_reasons,
                                             IoDirectMode::off, r.sources.io_uring_direct, r.source_files, r.reasons);
 
@@ -2503,6 +2873,9 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
     const auto env_direct_slots = filter_by_parent(
         env_size("PPR_IO_URING_DIRECT_SLOTS", 1, 32),
         direct_slots_parent_off, direct_slots_parent_src, ConfigSource::env);
+    const auto rule_direct_slots = filter_by_parent(
+        rule_opts.io_uring_direct_slots,
+        direct_slots_parent_off, direct_slots_parent_src, ConfigSource::rule_load);
     const auto dir_direct_slots = filter_by_parent(
         dir_opts.io_uring_direct_slots,
         direct_slots_parent_off, direct_slots_parent_src, ConfigSource::config_dir);
@@ -2514,6 +2887,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "io-uring-direct-slots", cli_opts.io_uring_direct_slots,
         file_direct_slots, layers.files,
         dir_direct_slots, layers.config_dir,
+        rule_direct_slots, layers.rule_load,
         env_direct_slots, std::optional<std::size_t>{}, empty_reasons,
         std::size_t{0}, r.sources.io_uring_direct_slots, r.source_files, r.reasons);
 
@@ -2532,17 +2906,20 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
     r.cs_pretouch = pick_layered_option("cs-pretouch", cli_opts.cs_pretouch,
                                         file_opts.cs_pretouch, layers.files,
                                         dir_opts.cs_pretouch, layers.config_dir,
+                                        rule_opts.cs_pretouch, layers.rule_load,
                                         env_bool("PPR_CS_PRETOUCH"), preset.cs_pretouch, preset_reasons,
                                         false, r.sources.cs_pretouch, r.source_files, r.reasons);
 
     r.expert_fadv_random = pick_layered_option("expert-fadv-random", cli_opts.expert_fadv_random,
                                                file_opts.expert_fadv_random, layers.files,
                                                dir_opts.expert_fadv_random, layers.config_dir,
+                                               rule_opts.expert_fadv_random, layers.rule_load,
                                                env_bool("PPR_EXPERT_FADV_RANDOM"), preset.expert_fadv_random, preset_reasons,
                                                false, r.sources.expert_fadv_random, r.source_files, r.reasons);
     r.expert_fadv_dontneed = pick_layered_option("expert-fadv-dontneed", cli_opts.expert_fadv_dontneed,
                                                  file_opts.expert_fadv_dontneed, layers.files,
                                                  dir_opts.expert_fadv_dontneed, layers.config_dir,
+                                                 rule_opts.expert_fadv_dontneed, layers.rule_load,
                                                  env_bool("PPR_EXPERT_FADV_DONTNEED"), std::optional<bool>{}, empty_reasons,
                                                  false, r.sources.expert_fadv_dontneed, r.source_files, r.reasons);
 
@@ -2554,11 +2931,13 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
     r.nonexpert_pack = pick_layered_option("nonexpert-pack", cli_opts.nonexpert_pack,
                                            file_opts.nonexpert_pack, layers.files,
                                            dir_opts.nonexpert_pack, layers.config_dir,
+                                           rule_opts.nonexpert_pack, layers.rule_load,
                                            env_pack, std::optional<std::string>{}, empty_reasons,
                                            std::string{}, r.sources.nonexpert_pack, r.source_files, r.reasons);
     r.nonexpert_pack_madv_seq = pick_layered_option("nonexpert-pack-madv-seq", cli_opts.nonexpert_pack_madv_seq,
                                                     file_opts.nonexpert_pack_madv_seq, layers.files,
                                                     dir_opts.nonexpert_pack_madv_seq, layers.config_dir,
+                                                    rule_opts.nonexpert_pack_madv_seq, layers.rule_load,
                                                     env_bool("PPR_NONEXPERT_PACK_MADV_SEQ"), std::optional<bool>{}, empty_reasons,
                                                     false, r.sources.nonexpert_pack_madv_seq, r.source_files, r.reasons);
 
@@ -2569,76 +2948,105 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
     r.prefill_cs_retain = pick_layered_option("prefill-cs-retain", cli_opts.prefill_cs_retain,
                                               file_opts.prefill_cs_retain, layers.files,
                                               dir_opts.prefill_cs_retain, layers.config_dir,
+                                              rule_opts.prefill_cs_retain, layers.rule_load,
                                               env_retain, preset.prefill_cs_retain, preset_reasons,
                                               PrefillCsRetain::all, r.sources.prefill_cs_retain, r.source_files, r.reasons);
     r.prefill_double_buffer = pick_layered_option("prefill-double-buffer", cli_opts.prefill_double_buffer,
                                                   file_opts.prefill_double_buffer, layers.files,
                                                   dir_opts.prefill_double_buffer, layers.config_dir,
+                                                  rule_opts.prefill_double_buffer, layers.rule_load,
                                                   env_bool("PPR_PREFILL_DOUBLE_BUFFER"), preset.prefill_double_buffer, preset_reasons,
                                                   false, r.sources.prefill_double_buffer, r.source_files, r.reasons);
     r.prefill_coalesce_read = pick_layered_option("prefill-coalesce-read", cli_opts.prefill_coalesce_read,
                                                   file_opts.prefill_coalesce_read, layers.files,
                                                   dir_opts.prefill_coalesce_read, layers.config_dir,
+                                                  rule_opts.prefill_coalesce_read, layers.rule_load,
                                                   env_bool("PPR_PREFILL_COALESCE_READ"), preset.prefill_coalesce_read, preset_reasons,
                                                   false, r.sources.prefill_coalesce_read, r.source_files, r.reasons);
     r.group_identity_check = pick_layered_option("group-identity-check", cli_opts.group_identity_check,
                                                  file_opts.group_identity_check, layers.files,
                                                  dir_opts.group_identity_check, layers.config_dir,
+                                                 rule_opts.group_identity_check, layers.rule_load,
                                                  env_bool("PPR_GROUP_IDENTITY_CHECK"), std::optional<bool>{}, empty_reasons,
                                                  false, r.sources.group_identity_check, r.source_files, r.reasons);
 
     r.p0_io_threads = pick_layered_option("p0-io-threads", cli_opts.p0_io_threads,
                                           file_opts.p0_io_threads, layers.files,
                                           dir_opts.p0_io_threads, layers.config_dir,
+                                          rule_opts.p0_io_threads, layers.rule_load,
                                           env_size("PPR_P0_IO_THREADS", 1, 8), preset.p0_io_threads, preset_reasons,
                                           std::size_t{1}, r.sources.p0_io_threads, r.source_files, r.reasons);
     r.p0_max_rounds = pick_layered_option("p0-max-rounds", cli_opts.p0_max_rounds,
                                           file_opts.p0_max_rounds, layers.files,
                                           dir_opts.p0_max_rounds, layers.config_dir,
+                                          rule_opts.p0_max_rounds, layers.rule_load,
                                           env_size("PPR_P0_MAX_ROUNDS", 1, 16), std::optional<std::size_t>{}, empty_reasons,
                                           std::size_t{1}, r.sources.p0_max_rounds, r.source_files, r.reasons);
     r.p0_coalesce_us = pick_layered_option("p0-coalesce-us", cli_opts.p0_coalesce_us,
                                            file_opts.p0_coalesce_us, layers.files,
                                            dir_opts.p0_coalesce_us, layers.config_dir,
+                                           rule_opts.p0_coalesce_us, layers.rule_load,
                                            env_u64("PPR_P0_COALESCE_US", 0, 1000000), std::optional<std::uint64_t>{}, empty_reasons,
                                            std::uint64_t{0}, r.sources.p0_coalesce_us, r.source_files, r.reasons);
     r.p0_coalesce_min = pick_layered_option("p0-coalesce-min", cli_opts.p0_coalesce_min,
                                             file_opts.p0_coalesce_min, layers.files,
                                             dir_opts.p0_coalesce_min, layers.config_dir,
+                                            rule_opts.p0_coalesce_min, layers.rule_load,
                                             env_size("PPR_P0_COALESCE_MIN", 0, 1024), std::optional<std::size_t>{}, empty_reasons,
                                             std::size_t{0}, r.sources.p0_coalesce_min, r.source_files, r.reasons);
     r.p0_tail_wait_us = pick_layered_option("p0-tail-wait-us", cli_opts.p0_tail_wait_us,
                                             file_opts.p0_tail_wait_us, layers.files,
                                             dir_opts.p0_tail_wait_us, layers.config_dir,
+                                            rule_opts.p0_tail_wait_us, layers.rule_load,
                                             env_u64("PPR_P0_TAIL_WAIT_US", 0, 1000000), std::optional<std::uint64_t>{}, empty_reasons,
                                             std::uint64_t{0}, r.sources.p0_tail_wait_us, r.source_files, r.reasons);
 
     r.sched_d21 = pick_layered_option("sched-d21", cli_opts.sched_d21,
                                       file_opts.sched_d21, layers.files,
                                       dir_opts.sched_d21, layers.config_dir,
+                                      rule_opts.sched_d21, layers.rule_load,
                                       env_bool("PPR_SCHED_D21"), std::optional<bool>{}, empty_reasons,
                                       false, r.sources.sched_d21, r.source_files, r.reasons);
     r.p0_pause_p2 = pick_layered_option("p0-pause-p2", cli_opts.p0_pause_p2,
                                         file_opts.p0_pause_p2, layers.files,
                                         dir_opts.p0_pause_p2, layers.config_dir,
+                                        rule_opts.p0_pause_p2, layers.rule_load,
                                         env_bool("PPR_P0_PAUSE_P2"), std::optional<bool>{}, empty_reasons,
                                         false, r.sources.p0_pause_p2, r.source_files, r.reasons);
     r.p2_cancel_roles = pick_layered_option("p2-cancel-roles", cli_opts.p2_cancel_roles,
                                             file_opts.p2_cancel_roles, layers.files,
                                             dir_opts.p2_cancel_roles, layers.config_dir,
+                                            rule_opts.p2_cancel_roles, layers.rule_load,
                                             env_bool("PPR_P2_CANCEL_ROLES"), std::optional<bool>{}, empty_reasons,
                                             false, r.sources.p2_cancel_roles, r.source_files, r.reasons);
     r.p2_role_ready = pick_layered_option("p2-role-ready", cli_opts.p2_role_ready,
                                           file_opts.p2_role_ready, layers.files,
                                           dir_opts.p2_role_ready, layers.config_dir,
+                                          rule_opts.p2_role_ready, layers.rule_load,
                                           env_bool("PPR_P2_ROLE_READY"), std::optional<bool>{}, empty_reasons,
                                           false, r.sources.p2_role_ready, r.source_files, r.reasons);
 
     // SlotPool options with higher-source off suppressing strictly lower-source sub-options.
+    const bool sp_cli_auto = cli_opts.slot_pool_auto && !cli_opts.slot_pool.enabled.has_value();
+    const bool sp_file_auto = !cli_opts.slot_pool.enabled.has_value() && !sp_cli_auto &&
+                              file_opts.slot_pool_auto && !file_opts.slot_pool.enabled.has_value();
+    const bool sp_dir_auto = !cli_opts.slot_pool.enabled.has_value() && !sp_cli_auto &&
+                             !file_opts.slot_pool.enabled.has_value() && !sp_file_auto &&
+                             dir_opts.slot_pool_auto && !dir_opts.slot_pool.enabled.has_value();
+    const bool sp_rule_auto = !cli_opts.slot_pool.enabled.has_value() && !sp_cli_auto &&
+                              !file_opts.slot_pool.enabled.has_value() && !sp_file_auto &&
+                              !dir_opts.slot_pool.enabled.has_value() && !sp_dir_auto &&
+                              rule_opts.slot_pool_auto && !rule_opts.slot_pool.enabled.has_value();
+    const bool sp_block_env = sp_cli_auto || sp_file_auto || sp_dir_auto || sp_rule_auto;
+    const auto sp_file_opt = sp_cli_auto ? std::optional<bool>{} : file_opts.slot_pool.enabled;
+    const auto sp_dir_opt = (sp_cli_auto || sp_file_auto) ? std::optional<bool>{} : dir_opts.slot_pool.enabled;
+    const auto sp_rule_opt = (sp_cli_auto || sp_file_auto || sp_dir_auto) ? std::optional<bool>{} : rule_opts.slot_pool.enabled;
     r.slot_pool_enabled = pick_layered_option("slot-pool", cli_opts.slot_pool.enabled,
-                                              file_opts.slot_pool.enabled, layers.files,
-                                              dir_opts.slot_pool.enabled, layers.config_dir,
-                                              env_bool("PPR_SLOT_POOL"), preset.slot_pool.enabled, preset_reasons,
+                                              sp_file_opt, layers.files,
+                                              sp_dir_opt, layers.config_dir,
+                                              sp_rule_opt, layers.rule_load,
+                                              sp_block_env ? std::optional<bool>{} : env_bool("PPR_SLOT_POOL"),
+                                              preset.slot_pool.enabled, preset_reasons,
                                               false, r.sources.slot_pool, r.source_files, r.reasons);
     const bool sp_off = !r.slot_pool_enabled;
 
@@ -2656,6 +3064,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "slot-class-weights", cli_opts.slot_pool.class_weights,
         filter_by_parent(file_opts.slot_pool.class_weights, sp_off, r.sources.slot_pool, ConfigSource::file), layers.files,
         filter_by_parent(dir_opts.slot_pool.class_weights, sp_off, r.sources.slot_pool, ConfigSource::config_dir), layers.config_dir,
+        filter_by_parent(rule_opts.slot_pool.class_weights, sp_off, r.sources.slot_pool, ConfigSource::rule_load), layers.rule_load,
         env_sp_weights, std::optional<std::vector<double>>{}, empty_reasons,
         std::vector<double>{}, r.sources.slot_class_weights, r.source_files, r.reasons);
     if (!r.slot_class_weights.empty() && !r.slot_pool_enabled) {
@@ -2676,6 +3085,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "slot-pool-stats-out", cli_opts.slot_pool.stats_out,
         filter_by_parent(file_opts.slot_pool.stats_out, sp_off, r.sources.slot_pool, ConfigSource::file), layers.files,
         filter_by_parent(dir_opts.slot_pool.stats_out, sp_off, r.sources.slot_pool, ConfigSource::config_dir), layers.config_dir,
+        filter_by_parent(rule_opts.slot_pool.stats_out, sp_off, r.sources.slot_pool, ConfigSource::rule_load), layers.rule_load,
         env_sp_stats, std::optional<std::string>{}, empty_reasons,
         std::string{}, r.sources.slot_pool_stats_out, r.source_files, r.reasons);
     if (!r.slot_pool_stats_out.empty() && !r.slot_pool_enabled) {
@@ -2685,11 +3095,24 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         throw Error(Failure::invalid_group, "slot-pool-stats-out requires slot-pool=1");
     }
 
-    // Stage C Type 3 opt-in options (never auto-enabled)
+    // Type 3 opt-in options (never auto-enabled)
+    const bool pd_cli_auto = cli_opts.prefetch_direct_auto && !cli_opts.prefetch_direct.has_value();
+    const bool pd_file_auto = !cli_opts.prefetch_direct.has_value() && !pd_cli_auto &&
+                              file_opts.prefetch_direct_auto && !file_opts.prefetch_direct.has_value();
+    const bool pd_dir_auto = !cli_opts.prefetch_direct.has_value() && !pd_cli_auto &&
+                             !file_opts.prefetch_direct.has_value() && !pd_file_auto &&
+                             dir_opts.prefetch_direct_auto && !dir_opts.prefetch_direct.has_value();
+    const bool pd_rule_auto = !cli_opts.prefetch_direct.has_value() && !pd_cli_auto &&
+                              !file_opts.prefetch_direct.has_value() && !pd_file_auto &&
+                              !dir_opts.prefetch_direct.has_value() && !pd_dir_auto &&
+                              rule_opts.prefetch_direct_auto && !rule_opts.prefetch_direct.has_value();
+    const bool pd_block_env = pd_cli_auto || pd_file_auto || pd_dir_auto || pd_rule_auto;
     r.prefetch_direct = pick_layered_option("prefetch-direct", cli_opts.prefetch_direct,
-                                            file_opts.prefetch_direct, layers.files,
-                                            dir_opts.prefetch_direct, layers.config_dir,
-                                            env_bool("PPR_PREFETCH_DIRECT"), std::optional<bool>{}, empty_reasons,
+                                            pd_cli_auto ? std::optional<bool>{} : file_opts.prefetch_direct, layers.files,
+                                            (pd_cli_auto || pd_file_auto) ? std::optional<bool>{} : dir_opts.prefetch_direct, layers.config_dir,
+                                            (pd_cli_auto || pd_file_auto || pd_dir_auto) ? std::optional<bool>{} : rule_opts.prefetch_direct, layers.rule_load,
+                                            pd_block_env ? std::optional<bool>{} : env_bool("PPR_PREFETCH_DIRECT"),
+                                            std::optional<bool>{}, empty_reasons,
                                             false, r.sources.prefetch_direct, r.source_files, r.reasons);
 
     // Type 2b independent safety guard: ALWAYS defaults to auto_detect even when --auto-opt off!
@@ -2701,14 +3124,34 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
     r.desktop_vram_guard = pick_layered_option("desktop-vram-guard", cli_opts.desktop_vram_guard,
                                                file_opts.desktop_vram_guard, layers.files,
                                                dir_opts.desktop_vram_guard, layers.config_dir,
+                                               rule_opts.desktop_vram_guard, layers.rule_load,
                                                env_desktop_guard, std::optional<DesktopVramGuardMode>{}, empty_reasons,
                                                DesktopVramGuardMode::auto_detect,
                                                r.sources.desktop_vram_guard, r.source_files, r.reasons);
 
+    std::optional<std::string> env_desktop_headroom_tier;
+    if (!cli_opts.desktop_vram_headroom_tier.has_value() &&
+        !file_opts.desktop_vram_headroom_tier.has_value() &&
+        !dir_opts.desktop_vram_headroom_tier.has_value() &&
+        !rule_opts.desktop_vram_headroom_tier.has_value()) {
+        if (const char * v = nonempty_env("PPR_DESKTOP_VRAM_HEADROOM_TIER")) {
+            env_desktop_headroom_tier =
+                parse_config_desktop_vram_headroom_tier("PPR_DESKTOP_VRAM_HEADROOM_TIER", v);
+        }
+    }
+    r.desktop_vram_headroom_tier = pick_layered_option(
+        "desktop-vram-headroom-tier", cli_opts.desktop_vram_headroom_tier,
+        file_opts.desktop_vram_headroom_tier, layers.files,
+        dir_opts.desktop_vram_headroom_tier, layers.config_dir,
+        rule_opts.desktop_vram_headroom_tier, layers.rule_load,
+        env_desktop_headroom_tier, std::optional<std::string>{}, empty_reasons,
+        std::string{"auto"}, r.sources.desktop_vram_headroom_tier, r.source_files, r.reasons);
+
     std::optional<double> env_desktop_max_pct;
     if (!cli_opts.desktop_vram_max_pct.has_value() &&
         !file_opts.desktop_vram_max_pct.has_value() &&
-        !dir_opts.desktop_vram_max_pct.has_value()) {
+        !dir_opts.desktop_vram_max_pct.has_value() &&
+        !rule_opts.desktop_vram_max_pct.has_value()) {
         if (const char * v = nonempty_env("PPR_DESKTOP_VRAM_MAX_PCT")) {
             env_desktop_max_pct = parse_config_desktop_vram_max_pct("PPR_DESKTOP_VRAM_MAX_PCT", v);
         }
@@ -2716,13 +3159,15 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
     r.desktop_vram_max_pct = pick_layered_option("desktop-vram-max-pct", cli_opts.desktop_vram_max_pct,
                                                  file_opts.desktop_vram_max_pct, layers.files,
                                                  dir_opts.desktop_vram_max_pct, layers.config_dir,
+                                                 rule_opts.desktop_vram_max_pct, layers.rule_load,
                                                  env_desktop_max_pct, std::optional<double>{}, empty_reasons,
                                                  0.0, r.sources.desktop_vram_max_pct, r.source_files, r.reasons);
 
     std::optional<std::string> env_aos_cache;
     if (!cli_opts.aos_cache.has_value() &&
         !file_opts.aos_cache.has_value() &&
-        !dir_opts.aos_cache.has_value()) {
+        !dir_opts.aos_cache.has_value() &&
+        !rule_opts.aos_cache.has_value()) {
         if (const char * v = nonempty_env("PPR_AOS_CACHE")) {
             env_aos_cache = parse_config_aos_cache("PPR_AOS_CACHE", v);
         }
@@ -2730,13 +3175,15 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
     r.aos_cache = pick_layered_option("aos-cache", cli_opts.aos_cache,
                                       file_opts.aos_cache, layers.files,
                                       dir_opts.aos_cache, layers.config_dir,
+                                      rule_opts.aos_cache, layers.rule_load,
                                       env_aos_cache, std::optional<std::string>{}, empty_reasons,
                                       std::string{"auto"}, r.sources.aos_cache, r.source_files, r.reasons);
 
     std::optional<std::string> env_aos_verify;
     if (!cli_opts.aos_verify.has_value() &&
         !file_opts.aos_verify.has_value() &&
-        !dir_opts.aos_verify.has_value()) {
+        !dir_opts.aos_verify.has_value() &&
+        !rule_opts.aos_verify.has_value()) {
         if (const char * v = nonempty_env("PPR_AOS_VERIFY")) {
             env_aos_verify = parse_config_aos_verify("PPR_AOS_VERIFY", v);
         }
@@ -2744,13 +3191,63 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
     r.aos_verify = pick_layered_option("aos-verify", cli_opts.aos_verify,
                                        file_opts.aos_verify, layers.files,
                                        dir_opts.aos_verify, layers.config_dir,
+                                       rule_opts.aos_verify, layers.rule_load,
                                        env_aos_verify, std::optional<std::string>{}, empty_reasons,
                                        std::string{"auto"}, r.sources.aos_verify, r.source_files, r.reasons);
+
+    std::optional<std::string> env_aos_cache_dir;
+    if (!cli_opts.aos_cache_dir.has_value() &&
+        !file_opts.aos_cache_dir.has_value() &&
+        !dir_opts.aos_cache_dir.has_value() &&
+        !rule_opts.aos_cache_dir.has_value()) {
+        if (const char * v = nonempty_env("PPR_AOS_CACHE_DIR")) {
+            env_aos_cache_dir = std::string(trim_ascii(v));
+        }
+    }
+    r.aos_cache_dir = pick_layered_option("aos-cache-dir", cli_opts.aos_cache_dir,
+                                          file_opts.aos_cache_dir, layers.files,
+                                          dir_opts.aos_cache_dir, layers.config_dir,
+                                          rule_opts.aos_cache_dir, layers.rule_load,
+                                          env_aos_cache_dir, std::optional<std::string>{}, empty_reasons,
+                                          std::string{}, r.sources.aos_cache_dir, r.source_files, r.reasons);
+
+    std::optional<std::string> env_aos_pack_scope;
+    if (!cli_opts.aos_pack_scope.has_value() &&
+        !file_opts.aos_pack_scope.has_value() &&
+        !dir_opts.aos_pack_scope.has_value() &&
+        !rule_opts.aos_pack_scope.has_value()) {
+        if (const char * v = nonempty_env("PPR_AOS_PACK_SCOPE")) {
+            env_aos_pack_scope = parse_config_aos_pack_scope("PPR_AOS_PACK_SCOPE", v);
+        }
+    }
+    r.aos_pack_scope = pick_layered_option("aos-pack-scope", cli_opts.aos_pack_scope,
+                                           file_opts.aos_pack_scope, layers.files,
+                                           dir_opts.aos_pack_scope, layers.config_dir,
+                                           rule_opts.aos_pack_scope, layers.rule_load,
+                                           env_aos_pack_scope, std::optional<std::string>{}, empty_reasons,
+                                           std::string{"all_moe"}, r.sources.aos_pack_scope, r.source_files, r.reasons);
+
+    std::optional<std::uint64_t> env_aos_pack_min_free;
+    if (!cli_opts.aos_pack_min_free_bytes.has_value() &&
+        !file_opts.aos_pack_min_free_bytes.has_value() &&
+        !dir_opts.aos_pack_min_free_bytes.has_value() &&
+        !rule_opts.aos_pack_min_free_bytes.has_value()) {
+        if (const char * v = nonempty_env("PPR_AOS_PACK_MIN_FREE_BYTES")) {
+            env_aos_pack_min_free = parse_config_byte_size("PPR_AOS_PACK_MIN_FREE_BYTES", v, 0ULL, 4ULL << 40);
+        }
+    }
+    r.aos_pack_min_free_bytes = pick_layered_option("aos-pack-min-free-bytes", cli_opts.aos_pack_min_free_bytes,
+                                                    file_opts.aos_pack_min_free_bytes, layers.files,
+                                                    dir_opts.aos_pack_min_free_bytes, layers.config_dir,
+                                                    rule_opts.aos_pack_min_free_bytes, layers.rule_load,
+                                                    env_aos_pack_min_free, std::optional<std::uint64_t>{}, empty_reasons,
+                                                    std::uint64_t{2ULL << 30}, r.sources.aos_pack_min_free_bytes, r.source_files, r.reasons);
 
     // Consolidated Type C heterogeneous options
     r.hetero_io_threads = pick_layered_option("hetero-io-threads", cli_opts.hetero_io_threads,
                                               file_opts.hetero_io_threads, layers.files,
                                               dir_opts.hetero_io_threads, layers.config_dir,
+                                              rule_opts.hetero_io_threads, layers.rule_load,
                                               env_size("PPR_HETERO_IO_THREADS", 0, 16),
                                               preset.hetero_io_threads, preset_reasons,
                                               std::size_t{0}, r.sources.hetero_io_threads, r.source_files, r.reasons);
@@ -2762,8 +3259,14 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
     r.hetero_vram_policy = pick_layered_option("hetero-vram-policy", cli_opts.hetero_vram_policy,
                                                file_opts.hetero_vram_policy, layers.files,
                                                dir_opts.hetero_vram_policy, layers.config_dir,
+                                               rule_opts.hetero_vram_policy, layers.rule_load,
                                                env_vram_policy, preset.hetero_vram_policy, preset_reasons,
                                                HeteroVramPolicy::lru, r.sources.hetero_vram_policy, r.source_files, r.reasons);
+    if (vram_policy_excluded_in_request) {
+        r.hetero_vram_policy = HeteroVramPolicy::lru;
+        r.sources.hetero_vram_policy = ConfigSource::cli;
+        r.reasons["hetero-vram-policy"] = "excluded_fallback_base_lru";
+    }
 
     std::optional<HeteroColdCpuMode> env_cold_cpu;
     if (const char * v = nonempty_env("PPR_HETERO_COLD_CPU")) {
@@ -2772,6 +3275,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
     r.hetero_cold_cpu = pick_layered_option("hetero-cold-cpu", cli_opts.hetero_cold_cpu,
                                             file_opts.hetero_cold_cpu, layers.files,
                                             dir_opts.hetero_cold_cpu, layers.config_dir,
+                                            rule_opts.hetero_cold_cpu, layers.rule_load,
                                             env_cold_cpu, preset.hetero_cold_cpu, preset_reasons,
                                             HeteroColdCpuMode::off, r.sources.hetero_cold_cpu, r.source_files, r.reasons);
 
@@ -2782,6 +3286,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
     r.hetero_cold_threads = pick_layered_option("hetero-cold-threads", cli_opts.hetero_cold_threads,
                                                 file_opts.hetero_cold_threads, layers.files,
                                                 dir_opts.hetero_cold_threads, layers.config_dir,
+                                                rule_opts.hetero_cold_threads, layers.rule_load,
                                                 env_cold_threads, preset.hetero_cold_threads, preset_reasons,
                                                 0, r.sources.hetero_cold_threads, r.source_files, r.reasons);
 
@@ -2792,10 +3297,11 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
     r.hetero_hs_tiering = pick_layered_option("hetero-hs-tiering", cli_opts.hetero_hs_tiering,
                                               file_opts.hetero_hs_tiering, layers.files,
                                               dir_opts.hetero_hs_tiering, layers.config_dir,
+                                              rule_opts.hetero_hs_tiering, layers.rule_load,
                                               env_hs_tiering, preset.hetero_hs_tiering, preset_reasons,
                                               HeteroHsTieringMode::off, r.sources.hetero_hs_tiering, r.source_files, r.reasons);
 
-    // Deprecated legacy L+1 heuristic prefetch (removed in v0.6.1 Phase 3.1 after 3-way ablation).
+    // Deprecated legacy L+1 heuristic prefetch (retired after ablation).
     // Accept legacy CLI/env values without breaking existing configs, emit a clear migration notice
     // when enabled, and keep effective value false.
     std::optional<bool> env_hetero_prefetch;
@@ -2814,6 +3320,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "hetero-prefetch", cli_opts.hetero_prefetch,
         file_opts.hetero_prefetch, layers.files,
         dir_opts.hetero_prefetch, layers.config_dir,
+        rule_opts.hetero_prefetch, layers.rule_load,
         env_hetero_prefetch, std::optional<bool>{}, empty_reasons,
         false, r.sources.hetero_prefetch, r.source_files, r.reasons);
     if (requested_hetero_prefetch) {
@@ -2829,6 +3336,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "hetero-max-promo-per-layer", cli_opts.hetero_max_promo_per_layer,
         file_opts.hetero_max_promo_per_layer, layers.files,
         dir_opts.hetero_max_promo_per_layer, layers.config_dir,
+        rule_opts.hetero_max_promo_per_layer, layers.rule_load,
         env_size("PPR_HETERO_MAX_PROMO_PER_LAYER", 0, 64), std::optional<std::size_t>{}, empty_reasons,
         std::size_t{1}, r.sources.hetero_max_promo_per_layer, r.source_files, r.reasons);
 
@@ -2840,6 +3348,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "hetero-promo-hysteresis", cli_opts.hetero_promo_hysteresis,
         file_opts.hetero_promo_hysteresis, layers.files,
         dir_opts.hetero_promo_hysteresis, layers.config_dir,
+        rule_opts.hetero_promo_hysteresis, layers.rule_load,
         env_promo_hyst, std::optional<std::uint16_t>{}, empty_reasons,
         std::uint16_t{2}, r.sources.hetero_promo_hysteresis, r.source_files, r.reasons);
 
@@ -2847,6 +3356,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "hetero-promo-grace", cli_opts.hetero_promo_grace,
         file_opts.hetero_promo_grace, layers.files,
         dir_opts.hetero_promo_grace, layers.config_dir,
+        rule_opts.hetero_promo_grace, layers.rule_load,
         env_u64("PPR_HETERO_PROMO_GRACE", 0, 100000), std::optional<std::uint64_t>{}, empty_reasons,
         std::uint64_t{2}, r.sources.hetero_promo_grace, r.source_files, r.reasons);
 
@@ -2854,14 +3364,40 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "hetero-evict-cooldown", cli_opts.hetero_evict_cooldown,
         file_opts.hetero_evict_cooldown, layers.files,
         dir_opts.hetero_evict_cooldown, layers.config_dir,
+        rule_opts.hetero_evict_cooldown, layers.rule_load,
         env_u64("PPR_HETERO_EVICT_COOLDOWN", 0, 100000), std::optional<std::uint64_t>{}, empty_reasons,
         std::uint64_t{4}, r.sources.hetero_evict_cooldown, r.source_files, r.reasons);
 
+    std::optional<bool> env_prefill_protect;
+    if (const char * v = nonempty_env("PPR_HETERO_PREFILL_PROTECT_DECODE_HOT")) {
+        env_prefill_protect = parse_config_bool("PPR_HETERO_PREFILL_PROTECT_DECODE_HOT", v);
+    }
+    r.hetero_prefill_protect_decode_hot = pick_layered_option(
+        "hetero-prefill-protect-decode-hot", cli_opts.hetero_prefill_protect_decode_hot,
+        file_opts.hetero_prefill_protect_decode_hot, layers.files,
+        dir_opts.hetero_prefill_protect_decode_hot, layers.config_dir,
+        rule_opts.hetero_prefill_protect_decode_hot, layers.rule_load,
+        env_prefill_protect, std::optional<bool>{}, empty_reasons,
+        false, r.sources.hetero_prefill_protect_decode_hot, r.source_files, r.reasons);
+
+    const bool uma_cli_auto = cli_opts.hetero_uma_host_hs_auto && !cli_opts.hetero_uma_host_hs.has_value();
+    const bool uma_file_auto = !cli_opts.hetero_uma_host_hs.has_value() && !uma_cli_auto &&
+                               file_opts.hetero_uma_host_hs_auto && !file_opts.hetero_uma_host_hs.has_value();
+    const bool uma_dir_auto = !cli_opts.hetero_uma_host_hs.has_value() && !uma_cli_auto &&
+                              !file_opts.hetero_uma_host_hs.has_value() && !uma_file_auto &&
+                              dir_opts.hetero_uma_host_hs_auto && !dir_opts.hetero_uma_host_hs.has_value();
+    const bool uma_rule_auto = !cli_opts.hetero_uma_host_hs.has_value() && !uma_cli_auto &&
+                               !file_opts.hetero_uma_host_hs.has_value() && !uma_file_auto &&
+                               !dir_opts.hetero_uma_host_hs.has_value() && !uma_dir_auto &&
+                               rule_opts.hetero_uma_host_hs_auto && !rule_opts.hetero_uma_host_hs.has_value();
+    const bool uma_block_env = uma_cli_auto || uma_file_auto || uma_dir_auto || uma_rule_auto;
     r.hetero_uma_host_hs = pick_layered_option(
         "hetero-uma-host-hs", cli_opts.hetero_uma_host_hs,
-        file_opts.hetero_uma_host_hs, layers.files,
-        dir_opts.hetero_uma_host_hs, layers.config_dir,
-        env_bool("PPR_HETERO_UMA_HOST_HS"), std::optional<bool>{}, empty_reasons,
+        uma_cli_auto ? std::optional<bool>{} : file_opts.hetero_uma_host_hs, layers.files,
+        (uma_cli_auto || uma_file_auto) ? std::optional<bool>{} : dir_opts.hetero_uma_host_hs, layers.config_dir,
+        (uma_cli_auto || uma_file_auto || uma_dir_auto) ? std::optional<bool>{} : rule_opts.hetero_uma_host_hs, layers.rule_load,
+        uma_block_env ? std::optional<bool>{} : env_bool("PPR_HETERO_UMA_HOST_HS"),
+        std::optional<bool>{}, empty_reasons,
         false, r.sources.hetero_uma_host_hs, r.source_files, r.reasons);
 
     auto env_on_off = [](const char * name, bool allow_auto) -> std::optional<bool> {
@@ -2877,24 +3413,35 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "hetero-resident-mode", cli_opts.hetero_resident_mode,
         file_opts.hetero_resident_mode, layers.files,
         dir_opts.hetero_resident_mode, layers.config_dir,
+        rule_opts.hetero_resident_mode, layers.rule_load,
         env_on_off("PPR_HETERO_RESIDENT_MODE", true), std::optional<bool>{}, empty_reasons,
         true, r.sources.hetero_resident_mode, r.source_files, r.reasons);
+    r.hetero_paged_floor_pct = pick_layered_option(
+        "hetero-paged-floor-pct", cli_opts.hetero_paged_floor_pct,
+        file_opts.hetero_paged_floor_pct, layers.files,
+        dir_opts.hetero_paged_floor_pct, layers.config_dir,
+        rule_opts.hetero_paged_floor_pct, layers.rule_load,
+        std::optional<std::uint32_t>{}, std::optional<std::uint32_t>{}, empty_reasons,
+        static_cast<std::uint32_t>(0u), r.sources.hetero_paged_floor_pct, r.source_files, r.reasons);
     r.hetero_resident_routes = pick_layered_option(
         "hetero-resident-routes", cli_opts.hetero_resident_routes,
         file_opts.hetero_resident_routes, layers.files,
         dir_opts.hetero_resident_routes, layers.config_dir,
+        rule_opts.hetero_resident_routes, layers.rule_load,
         env_on_off("PPR_HETERO_RESIDENT_ROUTES", false), std::optional<bool>{}, empty_reasons,
         true, r.sources.hetero_resident_routes, r.source_files, r.reasons);
     r.hetero_adaptive_ubatch = pick_layered_option(
         "hetero-adaptive-ubatch", cli_opts.hetero_adaptive_ubatch,
         file_opts.hetero_adaptive_ubatch, layers.files,
         dir_opts.hetero_adaptive_ubatch, layers.config_dir,
+        rule_opts.hetero_adaptive_ubatch, layers.rule_load,
         env_on_off("PPR_HETERO_ADAPTIVE_UBATCH", false), std::optional<bool>{}, empty_reasons,
         true, r.sources.hetero_adaptive_ubatch, r.source_files, r.reasons);
     r.hetero_driver_reserve = pick_layered_option(
         "hetero-driver-reserve", cli_opts.hetero_driver_reserve,
         file_opts.hetero_driver_reserve, layers.files,
         dir_opts.hetero_driver_reserve, layers.config_dir,
+        rule_opts.hetero_driver_reserve, layers.rule_load,
         env_u64("PPR_HETERO_DRIVER_RESERVE", 0, std::numeric_limits<std::uint64_t>::max()),
         std::optional<std::uint64_t>{}, empty_reasons,
         std::uint64_t{0}, r.sources.hetero_driver_reserve, r.source_files, r.reasons);
@@ -2908,6 +3455,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "kv-offload-mode", cli_opts.kv_offload_mode,
         file_opts.kv_offload_mode, layers.files,
         dir_opts.kv_offload_mode, layers.config_dir,
+        rule_opts.kv_offload_mode, layers.rule_load,
         env_kv_mode, preset.kv_offload_mode, preset_reasons,
         KvOffloadMode::tier_a, r.sources.kv_offload_mode, r.source_files, r.reasons);
 
@@ -2927,6 +3475,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "kv-auto-exact", cli_opts.kv_auto_exact,
         file_opts.kv_auto_exact, layers.files,
         dir_opts.kv_auto_exact, layers.config_dir,
+        rule_opts.kv_auto_exact, layers.rule_load,
         env_kv_auto_exact, preset.kv_auto_exact, preset_reasons,
         false, r.sources.kv_auto_exact, r.source_files, r.reasons);
 
@@ -2949,6 +3498,12 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         if (const auto * sf = lookup_source_file(layers.config_dir, "kv-ram-budget")) {
             r.source_files["kv-ram-budget"] = *sf;
         }
+    } else if (rule_opts.kv_ram_budget.has_value()) {
+        r.kv_ram_budget = rule_opts.kv_ram_budget;
+        r.sources.kv_ram_budget = ConfigSource::rule_load;
+        if (const auto * sf = lookup_source_file(layers.rule_load, "kv-ram-budget")) {
+            r.source_files["kv-ram-budget"] = *sf;
+        }
     } else if (env_kv_ram.has_value()) {
         r.kv_ram_budget = env_kv_ram;
         r.sources.kv_ram_budget = ConfigSource::env;
@@ -2966,6 +3521,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "kv-disk-dir", cli_opts.kv_disk_dir,
         file_opts.kv_disk_dir, layers.files,
         dir_opts.kv_disk_dir, layers.config_dir,
+        rule_opts.kv_disk_dir, layers.rule_load,
         env_kv_disk_dir, std::optional<std::string>{}, empty_reasons,
         std::string{}, r.sources.kv_disk_dir, r.source_files, r.reasons);
 
@@ -2977,6 +3533,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "kv-disk-budget", cli_opts.kv_disk_budget,
         file_opts.kv_disk_budget, layers.files,
         dir_opts.kv_disk_budget, layers.config_dir,
+        rule_opts.kv_disk_budget, layers.rule_load,
         env_kv_disk_budget, std::optional<std::uint64_t>{}, empty_reasons,
         std::uint64_t{4ULL << 30}, r.sources.kv_disk_budget, r.source_files, r.reasons);
 
@@ -2984,6 +3541,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "kv-disk-coalesce-mib", cli_opts.kv_disk_coalesce_mib,
         file_opts.kv_disk_coalesce_mib, layers.files,
         dir_opts.kv_disk_coalesce_mib, layers.config_dir,
+        rule_opts.kv_disk_coalesce_mib, layers.rule_load,
         env_size("PPR_KV_DISK_COALESCE_MIB", 1, 4096), std::optional<std::size_t>{}, empty_reasons,
         std::size_t{64}, r.sources.kv_disk_coalesce_mib, r.source_files, r.reasons);
 
@@ -2991,6 +3549,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "kv-disk-min-tokens", cli_opts.kv_disk_min_tokens,
         file_opts.kv_disk_min_tokens, layers.files,
         dir_opts.kv_disk_min_tokens, layers.config_dir,
+        rule_opts.kv_disk_min_tokens, layers.rule_load,
         env_size("PPR_KV_DISK_MIN_TOKENS", 1, 1048576), std::optional<std::size_t>{}, empty_reasons,
         std::size_t{256}, r.sources.kv_disk_min_tokens, r.source_files, r.reasons);
 
@@ -3011,41 +3570,74 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "kv-disk-flush-on-exit", cli_opts.kv_disk_flush_on_exit,
         file_opts.kv_disk_flush_on_exit, layers.files,
         dir_opts.kv_disk_flush_on_exit, layers.config_dir,
+        rule_opts.kv_disk_flush_on_exit, layers.rule_load,
         env_kv_flush_exit, std::optional<bool>{}, empty_reasons,
         false, r.sources.kv_disk_flush_on_exit, r.source_files, r.reasons);
 
+    const bool dio_cli_auto = cli_opts.kv_spill_direct_io_auto && !cli_opts.kv_spill_direct_io.has_value();
+    const bool dio_file_auto = !cli_opts.kv_spill_direct_io.has_value() && !dio_cli_auto &&
+                               file_opts.kv_spill_direct_io_auto && !file_opts.kv_spill_direct_io.has_value();
+    const bool dio_dir_auto = !cli_opts.kv_spill_direct_io.has_value() && !dio_cli_auto &&
+                              !file_opts.kv_spill_direct_io.has_value() && !dio_file_auto &&
+                              dir_opts.kv_spill_direct_io_auto && !dir_opts.kv_spill_direct_io.has_value();
+    const bool dio_rule_auto = !cli_opts.kv_spill_direct_io.has_value() && !dio_cli_auto &&
+                               !file_opts.kv_spill_direct_io.has_value() && !dio_file_auto &&
+                               !dir_opts.kv_spill_direct_io.has_value() && !dio_dir_auto &&
+                               rule_opts.kv_spill_direct_io_auto && !rule_opts.kv_spill_direct_io.has_value();
+    const bool dio_block_env = dio_cli_auto || dio_file_auto || dio_dir_auto || dio_rule_auto;
     std::optional<bool> env_kv_spill_dio;
     if (!cli_opts.kv_spill_direct_io.has_value() &&
         !file_opts.kv_spill_direct_io.has_value() &&
-        !dir_opts.kv_spill_direct_io.has_value()) {
+        !dir_opts.kv_spill_direct_io.has_value() &&
+        !rule_opts.kv_spill_direct_io.has_value() &&
+        !dio_block_env) {
         if (const char * v = nonempty_env("PPR_KV_SPILL_DIRECT_IO")) {
             env_kv_spill_dio = parse_config_flex_bool("PPR_KV_SPILL_DIRECT_IO", v, /*allow_auto_true=*/true);
         }
     }
     r.kv_spill_direct_io = pick_layered_option(
         "kv-spill-direct-io", cli_opts.kv_spill_direct_io,
-        file_opts.kv_spill_direct_io, layers.files,
-        dir_opts.kv_spill_direct_io, layers.config_dir,
-        env_kv_spill_dio, std::optional<bool>{}, empty_reasons,
+        dio_cli_auto ? std::optional<bool>{} : file_opts.kv_spill_direct_io, layers.files,
+        (dio_cli_auto || dio_file_auto) ? std::optional<bool>{} : dir_opts.kv_spill_direct_io, layers.config_dir,
+        (dio_cli_auto || dio_file_auto || dio_dir_auto) ? std::optional<bool>{} : rule_opts.kv_spill_direct_io, layers.rule_load,
+        dio_block_env ? std::optional<bool>{} : env_kv_spill_dio, std::optional<bool>{}, empty_reasons,
         false, r.sources.kv_spill_direct_io, r.source_files, r.reasons);
 
+    const bool b1_cli_auto = cli_opts.kv_b1_cpu_layers_auto && !cli_opts.kv_b1_cpu_layers.has_value();
+    const bool b1_file_auto = !cli_opts.kv_b1_cpu_layers.has_value() && !b1_cli_auto &&
+                              file_opts.kv_b1_cpu_layers_auto && !file_opts.kv_b1_cpu_layers.has_value();
+    const bool b1_dir_auto = !cli_opts.kv_b1_cpu_layers.has_value() && !b1_cli_auto &&
+                             !file_opts.kv_b1_cpu_layers.has_value() && !b1_file_auto &&
+                             dir_opts.kv_b1_cpu_layers_auto && !dir_opts.kv_b1_cpu_layers.has_value();
+    const bool b1_rule_auto = !cli_opts.kv_b1_cpu_layers.has_value() && !b1_cli_auto &&
+                              !file_opts.kv_b1_cpu_layers.has_value() && !b1_file_auto &&
+                              !dir_opts.kv_b1_cpu_layers.has_value() && !b1_dir_auto &&
+                              rule_opts.kv_b1_cpu_layers_auto && !rule_opts.kv_b1_cpu_layers.has_value();
     std::optional<std::size_t> env_kv_b1_cpu_layers;
-    if (const char * v = nonempty_env("PPR_KV_B1_CPU_LAYERS")) {
-        env_kv_b1_cpu_layers = static_cast<std::size_t>(parse_config_u64("PPR_KV_B1_CPU_LAYERS", v, 0, 4096));
+    if (!(b1_cli_auto || b1_file_auto || b1_dir_auto || b1_rule_auto)) {
+        if (const char * v = nonempty_env("PPR_KV_B1_CPU_LAYERS")) {
+            env_kv_b1_cpu_layers = static_cast<std::size_t>(parse_config_u64("PPR_KV_B1_CPU_LAYERS", v, 0, 4096));
+        }
     }
     if (cli_opts.kv_b1_cpu_layers.has_value()) {
         r.kv_b1_cpu_layers = cli_opts.kv_b1_cpu_layers;
         r.sources.kv_b1_cpu_layers = ConfigSource::cli;
-    } else if (file_opts.kv_b1_cpu_layers.has_value()) {
+    } else if (!b1_cli_auto && file_opts.kv_b1_cpu_layers.has_value()) {
         r.kv_b1_cpu_layers = file_opts.kv_b1_cpu_layers;
         r.sources.kv_b1_cpu_layers = ConfigSource::file;
         if (const auto * sf = lookup_source_file(layers.files, "kv-b1-cpu-layers")) {
             r.source_files["kv-b1-cpu-layers"] = *sf;
         }
-    } else if (dir_opts.kv_b1_cpu_layers.has_value()) {
+    } else if (!b1_cli_auto && !b1_file_auto && dir_opts.kv_b1_cpu_layers.has_value()) {
         r.kv_b1_cpu_layers = dir_opts.kv_b1_cpu_layers;
         r.sources.kv_b1_cpu_layers = ConfigSource::config_dir;
         if (const auto * sf = lookup_source_file(layers.config_dir, "kv-b1-cpu-layers")) {
+            r.source_files["kv-b1-cpu-layers"] = *sf;
+        }
+    } else if (!b1_cli_auto && !b1_file_auto && !b1_dir_auto && rule_opts.kv_b1_cpu_layers.has_value()) {
+        r.kv_b1_cpu_layers = rule_opts.kv_b1_cpu_layers;
+        r.sources.kv_b1_cpu_layers = ConfigSource::rule_load;
+        if (const auto * sf = lookup_source_file(layers.rule_load, "kv-b1-cpu-layers")) {
             r.source_files["kv-b1-cpu-layers"] = *sf;
         }
     } else if (env_kv_b1_cpu_layers.has_value()) {
@@ -3061,6 +3653,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "kv-b2-exec", cli_opts.kv_b2_exec_mode,
         file_opts.kv_b2_exec_mode, layers.files,
         dir_opts.kv_b2_exec_mode, layers.config_dir,
+        rule_opts.kv_b2_exec_mode, layers.rule_load,
         env_kv_b2_exec, std::optional<KvB2ExecMode>{}, empty_reasons,
         KvB2ExecMode::auto_select, r.sources.kv_b2_exec_mode, r.source_files, r.reasons);
 
@@ -3077,6 +3670,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "kv-b2-page-tokens", cli_opts.kv_b2_page_tokens,
         file_opts.kv_b2_page_tokens, layers.files,
         dir_opts.kv_b2_page_tokens, layers.config_dir,
+        rule_opts.kv_b2_page_tokens, layers.rule_load,
         env_kv_b2_page_tokens, std::optional<std::uint32_t>{}, empty_reasons,
         std::uint32_t{64}, r.sources.kv_b2_page_tokens, r.source_files, r.reasons);
 
@@ -3093,6 +3687,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "kv-b2-bypass-tokens", cli_opts.kv_b2_bypass_tokens,
         file_opts.kv_b2_bypass_tokens, layers.files,
         dir_opts.kv_b2_bypass_tokens, layers.config_dir,
+        rule_opts.kv_b2_bypass_tokens, layers.rule_load,
         env_kv_b2_bypass, std::optional<std::size_t>{}, empty_reasons,
         std::size_t{0}, r.sources.kv_b2_bypass_tokens, r.source_files, r.reasons);
 
@@ -3112,6 +3707,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "kv-b2-sparse", cli_opts.kv_b2_sparse,
         file_opts.kv_b2_sparse, layers.files,
         dir_opts.kv_b2_sparse, layers.config_dir,
+        rule_opts.kv_b2_sparse, layers.rule_load,
         env_kv_b2_sparse, preset.kv_b2_sparse, preset_reasons,
         false, r.sources.kv_b2_sparse, r.source_files, r.reasons);
 
@@ -3123,6 +3719,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "kv-b2-topk-pages", cli_opts.kv_b2_topk_pages,
         file_opts.kv_b2_topk_pages, layers.files,
         dir_opts.kv_b2_topk_pages, layers.config_dir,
+        rule_opts.kv_b2_topk_pages, layers.rule_load,
         env_kv_b2_topk, std::optional<std::uint32_t>{}, empty_reasons,
         std::uint32_t{32}, r.sources.kv_b2_topk_pages, r.source_files, r.reasons);
 
@@ -3134,6 +3731,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "kv-b2-sink-pages", cli_opts.kv_b2_sink_pages,
         file_opts.kv_b2_sink_pages, layers.files,
         dir_opts.kv_b2_sink_pages, layers.config_dir,
+        rule_opts.kv_b2_sink_pages, layers.rule_load,
         env_kv_b2_sink, std::optional<std::uint32_t>{}, empty_reasons,
         std::uint32_t{2}, r.sources.kv_b2_sink_pages, r.source_files, r.reasons);
 
@@ -3145,6 +3743,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "kv-b2-recent-pages", cli_opts.kv_b2_recent_pages,
         file_opts.kv_b2_recent_pages, layers.files,
         dir_opts.kv_b2_recent_pages, layers.config_dir,
+        rule_opts.kv_b2_recent_pages, layers.rule_load,
         env_kv_b2_recent, std::optional<std::uint32_t>{}, empty_reasons,
         std::uint32_t{4}, r.sources.kv_b2_recent_pages, r.source_files, r.reasons);
 
@@ -3156,17 +3755,31 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "kv-b3-cold-dtype", cli_opts.kv_b3_cold_dtype,
         file_opts.kv_b3_cold_dtype, layers.files,
         dir_opts.kv_b3_cold_dtype, layers.config_dir,
+        rule_opts.kv_b3_cold_dtype, layers.rule_load,
         env_kv_b3_cold_dtype, std::optional<KvB3ColdDtype>{}, empty_reasons,
         KvB3ColdDtype::off, r.sources.kv_b3_cold_dtype, r.source_files, r.reasons);
 
+    const bool hp_cli_auto = cli_opts.kv_b3_hot_pages_auto && !cli_opts.kv_b3_hot_pages.has_value();
+    const bool hp_file_auto = !cli_opts.kv_b3_hot_pages.has_value() && !hp_cli_auto &&
+                              file_opts.kv_b3_hot_pages_auto && !file_opts.kv_b3_hot_pages.has_value();
+    const bool hp_dir_auto = !cli_opts.kv_b3_hot_pages.has_value() && !hp_cli_auto &&
+                             !file_opts.kv_b3_hot_pages.has_value() && !hp_file_auto &&
+                             dir_opts.kv_b3_hot_pages_auto && !dir_opts.kv_b3_hot_pages.has_value();
+    const bool hp_rule_auto = !cli_opts.kv_b3_hot_pages.has_value() && !hp_cli_auto &&
+                              !file_opts.kv_b3_hot_pages.has_value() && !hp_file_auto &&
+                              !dir_opts.kv_b3_hot_pages.has_value() && !hp_dir_auto &&
+                              rule_opts.kv_b3_hot_pages_auto && !rule_opts.kv_b3_hot_pages.has_value();
     std::optional<std::uint32_t> env_kv_b3_hot_pages;
-    if (const char * v = nonempty_env("PPR_KV_B3_HOT_PAGES")) {
-        env_kv_b3_hot_pages = static_cast<std::uint32_t>(parse_config_u64("PPR_KV_B3_HOT_PAGES", v, 0, 16384));
+    if (!(hp_cli_auto || hp_file_auto || hp_dir_auto || hp_rule_auto)) {
+        if (const char * v = nonempty_env("PPR_KV_B3_HOT_PAGES")) {
+            env_kv_b3_hot_pages = static_cast<std::uint32_t>(parse_config_u64("PPR_KV_B3_HOT_PAGES", v, 0, 16384));
+        }
     }
     r.kv_b3_hot_pages = pick_layered_option(
         "kv-b3-hot-pages", cli_opts.kv_b3_hot_pages,
-        file_opts.kv_b3_hot_pages, layers.files,
-        dir_opts.kv_b3_hot_pages, layers.config_dir,
+        hp_cli_auto ? std::optional<std::uint32_t>{} : file_opts.kv_b3_hot_pages, layers.files,
+        (hp_cli_auto || hp_file_auto) ? std::optional<std::uint32_t>{} : dir_opts.kv_b3_hot_pages, layers.config_dir,
+        (hp_cli_auto || hp_file_auto || hp_dir_auto) ? std::optional<std::uint32_t>{} : rule_opts.kv_b3_hot_pages, layers.rule_load,
         env_kv_b3_hot_pages, std::optional<std::uint32_t>{}, empty_reasons,
         std::uint32_t{0}, r.sources.kv_b3_hot_pages, r.source_files, r.reasons);
 
@@ -3178,17 +3791,31 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "kv-b3-summary-dtype", cli_opts.kv_b3_summary_dtype,
         file_opts.kv_b3_summary_dtype, layers.files,
         dir_opts.kv_b3_summary_dtype, layers.config_dir,
+        rule_opts.kv_b3_summary_dtype, layers.rule_load,
         env_kv_b3_summary_dtype, std::optional<KvB3SummaryDtype>{}, empty_reasons,
         KvB3SummaryDtype::f16, r.sources.kv_b3_summary_dtype, r.source_files, r.reasons);
 
+    const bool wp_cli_auto = cli_opts.kv_b3_warm_pages_auto && !cli_opts.kv_b3_warm_pages.has_value();
+    const bool wp_file_auto = !cli_opts.kv_b3_warm_pages.has_value() && !wp_cli_auto &&
+                              file_opts.kv_b3_warm_pages_auto && !file_opts.kv_b3_warm_pages.has_value();
+    const bool wp_dir_auto = !cli_opts.kv_b3_warm_pages.has_value() && !wp_cli_auto &&
+                             !file_opts.kv_b3_warm_pages.has_value() && !wp_file_auto &&
+                             dir_opts.kv_b3_warm_pages_auto && !dir_opts.kv_b3_warm_pages.has_value();
+    const bool wp_rule_auto = !cli_opts.kv_b3_warm_pages.has_value() && !wp_cli_auto &&
+                              !file_opts.kv_b3_warm_pages.has_value() && !wp_file_auto &&
+                              !dir_opts.kv_b3_warm_pages.has_value() && !wp_dir_auto &&
+                              rule_opts.kv_b3_warm_pages_auto && !rule_opts.kv_b3_warm_pages.has_value();
     std::optional<std::uint32_t> env_kv_b3_warm_pages;
-    if (const char * v = nonempty_env("PPR_KV_B3_WARM_PAGES")) {
-        env_kv_b3_warm_pages = static_cast<std::uint32_t>(parse_config_u64("PPR_KV_B3_WARM_PAGES", v, 0, 1024));
+    if (!(wp_cli_auto || wp_file_auto || wp_dir_auto || wp_rule_auto)) {
+        if (const char * v = nonempty_env("PPR_KV_B3_WARM_PAGES")) {
+            env_kv_b3_warm_pages = static_cast<std::uint32_t>(parse_config_u64("PPR_KV_B3_WARM_PAGES", v, 0, 1024));
+        }
     }
     r.kv_b3_warm_pages = pick_layered_option(
         "kv-b3-warm-pages", cli_opts.kv_b3_warm_pages,
-        file_opts.kv_b3_warm_pages, layers.files,
-        dir_opts.kv_b3_warm_pages, layers.config_dir,
+        wp_cli_auto ? std::optional<std::uint32_t>{} : file_opts.kv_b3_warm_pages, layers.files,
+        (wp_cli_auto || wp_file_auto) ? std::optional<std::uint32_t>{} : dir_opts.kv_b3_warm_pages, layers.config_dir,
+        (wp_cli_auto || wp_file_auto || wp_dir_auto) ? std::optional<std::uint32_t>{} : rule_opts.kv_b3_warm_pages, layers.rule_load,
         env_kv_b3_warm_pages, std::optional<std::uint32_t>{}, empty_reasons,
         std::uint32_t{0}, r.sources.kv_b3_warm_pages, r.source_files, r.reasons);
 
@@ -3209,13 +3836,15 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "kv-b3-warm-lag1", cli_opts.kv_b3_warm_lag1,
         file_opts.kv_b3_warm_lag1, layers.files,
         dir_opts.kv_b3_warm_lag1, layers.config_dir,
+        rule_opts.kv_b3_warm_lag1, layers.rule_load,
         env_kv_b3_warm_lag1, std::optional<bool>{}, empty_reasons,
         false, r.sources.kv_b3_warm_lag1, r.source_files, r.reasons);
 
     std::optional<KvB3WarmDtype> env_kv_b3_warm_dtype;
     if (!cli_opts.kv_b3_warm_dtype.has_value() &&
         !file_opts.kv_b3_warm_dtype.has_value() &&
-        !dir_opts.kv_b3_warm_dtype.has_value()) {
+        !dir_opts.kv_b3_warm_dtype.has_value() &&
+        !rule_opts.kv_b3_warm_dtype.has_value()) {
         if (const char * v = nonempty_env("PPR_KV_B3_WARM_DTYPE")) {
             env_kv_b3_warm_dtype = parse_config_kv_b3_warm_dtype("PPR_KV_B3_WARM_DTYPE", v);
         }
@@ -3224,16 +3853,53 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "kv-b3-warm-dtype", cli_opts.kv_b3_warm_dtype,
         file_opts.kv_b3_warm_dtype, layers.files,
         dir_opts.kv_b3_warm_dtype, layers.config_dir,
+        rule_opts.kv_b3_warm_dtype, layers.rule_load,
         env_kv_b3_warm_dtype, std::optional<KvB3WarmDtype>{}, empty_reasons,
         KvB3WarmDtype::auto_select, r.sources.kv_b3_warm_dtype, r.source_files, r.reasons);
+
+    // Higher-precedence explicit non-paged kv-offload-mode (off/tier_a/b1_hybrid) suppresses
+    // lower-precedence tiered/cold/sparse/warm KV parameters consistently with planner resolution.
+    if (r.kv_offload_mode == KvOffloadMode::tier_a ||
+        r.kv_offload_mode == KvOffloadMode::off ||
+        r.kv_offload_mode == KvOffloadMode::b1_hybrid) {
+        const int km_rank = static_cast<int>(r.sources.kv_offload_mode);
+        if (r.kv_b3_cold_dtype != KvB3ColdDtype::off &&
+            km_rank > static_cast<int>(r.sources.kv_b3_cold_dtype)) {
+            r.kv_b3_cold_dtype = KvB3ColdDtype::off;
+            r.reasons["kv-b3-cold-dtype"] = "suppressed_by_higher_precedence_kv_offload_mode";
+        }
+        if (r.kv_b2_sparse &&
+            km_rank > static_cast<int>(r.sources.kv_b2_sparse)) {
+            r.kv_b2_sparse = false;
+            r.reasons["kv-b2-sparse"] = "suppressed_by_higher_precedence_kv_offload_mode";
+        }
+        if (r.kv_b3_warm_pages != 0u &&
+            km_rank > static_cast<int>(r.sources.kv_b3_warm_pages)) {
+            r.kv_b3_warm_pages = 0u;
+            r.reasons["kv-b3-warm-pages"] = "suppressed_by_higher_precedence_kv_offload_mode";
+        }
+    }
 
     const bool kv_mode_suppresses_env_streaming =
         (r.kv_offload_mode != KvOffloadMode::auto_select) &&
         (static_cast<int>(r.sources.kv_offload_mode) > static_cast<int>(ConfigSource::env));
+    const bool kst_cli_auto = cli_opts.kv_streaming_auto && !cli_opts.kv_streaming.has_value();
+    const bool kst_file_auto = !cli_opts.kv_streaming.has_value() && !kst_cli_auto &&
+                               file_opts.kv_streaming_auto && !file_opts.kv_streaming.has_value();
+    const bool kst_dir_auto = !cli_opts.kv_streaming.has_value() && !kst_cli_auto &&
+                              !file_opts.kv_streaming.has_value() && !kst_file_auto &&
+                              dir_opts.kv_streaming_auto && !dir_opts.kv_streaming.has_value();
+    const bool kst_rule_auto = !cli_opts.kv_streaming.has_value() && !kst_cli_auto &&
+                               !file_opts.kv_streaming.has_value() && !kst_file_auto &&
+                               !dir_opts.kv_streaming.has_value() && !kst_dir_auto &&
+                               rule_opts.kv_streaming_auto && !rule_opts.kv_streaming.has_value();
+    const bool kst_block_env = kst_cli_auto || kst_file_auto || kst_dir_auto || kst_rule_auto;
     std::optional<bool> env_kv_streaming;
     if (!cli_opts.kv_streaming.has_value() &&
         !file_opts.kv_streaming.has_value() &&
         !dir_opts.kv_streaming.has_value() &&
+        !rule_opts.kv_streaming.has_value() &&
+        !kst_block_env &&
         !kv_mode_suppresses_env_streaming) {
         if (const char * v = nonempty_env("PPR_KV_STREAMING")) {
             env_kv_streaming = parse_config_flex_bool("PPR_KV_STREAMING", v, /*allow_auto_true=*/true);
@@ -3241,11 +3907,12 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
     }
     r.kv_streaming = pick_layered_option(
         "kv-streaming", cli_opts.kv_streaming,
-        file_opts.kv_streaming, layers.files,
-        dir_opts.kv_streaming, layers.config_dir,
-        env_kv_streaming, std::optional<bool>{}, empty_reasons,
+        kst_cli_auto ? std::optional<bool>{} : file_opts.kv_streaming, layers.files,
+        (kst_cli_auto || kst_file_auto) ? std::optional<bool>{} : dir_opts.kv_streaming, layers.config_dir,
+        (kst_cli_auto || kst_file_auto || kst_dir_auto) ? std::optional<bool>{} : rule_opts.kv_streaming, layers.rule_load,
+        kst_block_env ? std::optional<bool>{} : env_kv_streaming, std::optional<bool>{}, empty_reasons,
         false, r.sources.kv_streaming, r.source_files, r.reasons);
-    // P1-10: Do not allow lower-precedence env/file/dir kv-streaming=1 to silently override ANY
+    // Do not allow lower-precedence env/rule/dir/file kv-streaming=1 to silently override ANY
     // strictly higher-precedence explicit --kv-offload-mode (off/tier_a/b1_hybrid/b2_paged).
     if (r.kv_streaming &&
         r.kv_offload_mode != KvOffloadMode::auto_select &&
@@ -3254,14 +3921,16 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         r.reasons["kv-streaming"] = "suppressed_by_higher_precedence_kv_offload_mode";
     } else if (kv_mode_suppresses_env_streaming && !r.kv_streaming &&
                !cli_opts.kv_streaming.has_value() && !file_opts.kv_streaming.has_value() &&
-               !dir_opts.kv_streaming.has_value() && nonempty_env("PPR_KV_STREAMING") != nullptr) {
+               !dir_opts.kv_streaming.has_value() && !rule_opts.kv_streaming.has_value() &&
+               nonempty_env("PPR_KV_STREAMING") != nullptr) {
         r.reasons["kv-streaming"] = "suppressed_by_higher_precedence_kv_offload_mode";
     }
 
     std::optional<KvStreamingGranularity> env_kv_stream_gran;
     if (!cli_opts.kv_streaming_granularity.has_value() &&
         !file_opts.kv_streaming_granularity.has_value() &&
-        !dir_opts.kv_streaming_granularity.has_value()) {
+        !dir_opts.kv_streaming_granularity.has_value() &&
+        !rule_opts.kv_streaming_granularity.has_value()) {
         if (const char * v = nonempty_env("PPR_KV_STREAMING_GRANULARITY")) {
             env_kv_stream_gran = parse_config_kv_streaming_granularity("PPR_KV_STREAMING_GRANULARITY", v);
         }
@@ -3270,13 +3939,26 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "kv-streaming-granularity", cli_opts.kv_streaming_granularity,
         file_opts.kv_streaming_granularity, layers.files,
         dir_opts.kv_streaming_granularity, layers.config_dir,
+        rule_opts.kv_streaming_granularity, layers.rule_load,
         env_kv_stream_gran, std::optional<KvStreamingGranularity>{}, empty_reasons,
         KvStreamingGranularity::low, r.sources.kv_streaming_granularity, r.source_files, r.reasons);
 
+    const bool cst_cli_auto = cli_opts.kv_streaming_cs_tokens_auto && !cli_opts.kv_streaming_cs_tokens.has_value();
+    const bool cst_file_auto = !cli_opts.kv_streaming_cs_tokens.has_value() && !cst_cli_auto &&
+                               file_opts.kv_streaming_cs_tokens_auto && !file_opts.kv_streaming_cs_tokens.has_value();
+    const bool cst_dir_auto = !cli_opts.kv_streaming_cs_tokens.has_value() && !cst_cli_auto &&
+                              !file_opts.kv_streaming_cs_tokens.has_value() && !cst_file_auto &&
+                              dir_opts.kv_streaming_cs_tokens_auto && !dir_opts.kv_streaming_cs_tokens.has_value();
+    const bool cst_rule_auto = !cli_opts.kv_streaming_cs_tokens.has_value() && !cst_cli_auto &&
+                               !file_opts.kv_streaming_cs_tokens.has_value() && !cst_file_auto &&
+                               !dir_opts.kv_streaming_cs_tokens.has_value() && !cst_dir_auto &&
+                               rule_opts.kv_streaming_cs_tokens_auto && !rule_opts.kv_streaming_cs_tokens.has_value();
     std::optional<std::uint32_t> env_kv_stream_cs_tokens;
     if (!cli_opts.kv_streaming_cs_tokens.has_value() &&
         !file_opts.kv_streaming_cs_tokens.has_value() &&
-        !dir_opts.kv_streaming_cs_tokens.has_value()) {
+        !dir_opts.kv_streaming_cs_tokens.has_value() &&
+        !rule_opts.kv_streaming_cs_tokens.has_value() &&
+        !(cst_cli_auto || cst_file_auto || cst_dir_auto || cst_rule_auto)) {
         if (const char * v = nonempty_env("PPR_KV_STREAMING_CS_TOKENS")) {
             env_kv_stream_cs_tokens = static_cast<std::uint32_t>(
                 parse_config_u64("PPR_KV_STREAMING_CS_TOKENS", v, 0, UINT32_MAX));
@@ -3284,15 +3966,17 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
     }
     r.kv_streaming_cs_tokens = pick_layered_option(
         "kv-streaming-cs-tokens", cli_opts.kv_streaming_cs_tokens,
-        file_opts.kv_streaming_cs_tokens, layers.files,
-        dir_opts.kv_streaming_cs_tokens, layers.config_dir,
+        cst_cli_auto ? std::optional<std::uint32_t>{} : file_opts.kv_streaming_cs_tokens, layers.files,
+        (cst_cli_auto || cst_file_auto) ? std::optional<std::uint32_t>{} : dir_opts.kv_streaming_cs_tokens, layers.config_dir,
+        (cst_cli_auto || cst_file_auto || cst_dir_auto) ? std::optional<std::uint32_t>{} : rule_opts.kv_streaming_cs_tokens, layers.rule_load,
         env_kv_stream_cs_tokens, std::optional<std::uint32_t>{}, empty_reasons,
         std::uint32_t{32768}, r.sources.kv_streaming_cs_tokens, r.source_files, r.reasons);
 
     std::optional<double> env_kv_stream_cs_ratio;
     if (!cli_opts.kv_streaming_cs_ratio.has_value() &&
         !file_opts.kv_streaming_cs_ratio.has_value() &&
-        !dir_opts.kv_streaming_cs_ratio.has_value()) {
+        !dir_opts.kv_streaming_cs_ratio.has_value() &&
+        !rule_opts.kv_streaming_cs_ratio.has_value()) {
         if (const char * v = nonempty_env("PPR_KV_STREAMING_CS_RATIO")) {
             const double rv = parse_config_double("PPR_KV_STREAMING_CS_RATIO", v, 0.0, 1.0);
             if (!(rv > 0.0 && rv <= 1.0)) {
@@ -3306,13 +3990,15 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "kv-streaming-cs-ratio", cli_opts.kv_streaming_cs_ratio,
         file_opts.kv_streaming_cs_ratio, layers.files,
         dir_opts.kv_streaming_cs_ratio, layers.config_dir,
+        rule_opts.kv_streaming_cs_ratio, layers.rule_load,
         env_kv_stream_cs_ratio, std::optional<double>{}, empty_reasons,
         0.0, r.sources.kv_streaming_cs_ratio, r.source_files, r.reasons);
 
     std::optional<bool> env_stream_kv_profile;
     if (!cli_opts.stream_kv_profile.has_value() &&
         !file_opts.stream_kv_profile.has_value() &&
-        !dir_opts.stream_kv_profile.has_value()) {
+        !dir_opts.stream_kv_profile.has_value() &&
+        !rule_opts.stream_kv_profile.has_value()) {
         if (const char * v = nonempty_env("PPR_STREAM_KV_PROFILE")) {
             env_stream_kv_profile = parse_config_flex_bool("PPR_STREAM_KV_PROFILE", v);
         }
@@ -3321,6 +4007,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "stream-kv-profile", cli_opts.stream_kv_profile,
         file_opts.stream_kv_profile, layers.files,
         dir_opts.stream_kv_profile, layers.config_dir,
+        rule_opts.stream_kv_profile, layers.rule_load,
         env_stream_kv_profile, std::optional<bool>{}, empty_reasons,
         false, r.sources.stream_kv_profile, r.source_files, r.reasons);
 
@@ -3343,6 +4030,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "kv-elastic-borrow", cli_opts.kv_elastic_borrow,
         file_opts.kv_elastic_borrow, layers.files,
         dir_opts.kv_elastic_borrow, layers.config_dir,
+        rule_opts.kv_elastic_borrow, layers.rule_load,
         env_kv_elastic_borrow, preset.kv_elastic_borrow, preset_reasons,
         ElasticKvBorrowMode::off, r.sources.kv_elastic_borrow, r.source_files, r.reasons);
 
@@ -3354,6 +4042,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "kv-elastic-floor-pct", cli_opts.kv_elastic_floor_pct,
         file_opts.kv_elastic_floor_pct, layers.files,
         dir_opts.kv_elastic_floor_pct, layers.config_dir,
+        rule_opts.kv_elastic_floor_pct, layers.rule_load,
         env_kv_elastic_floor_pct, std::optional<std::uint32_t>{}, empty_reasons,
         std::uint32_t{20}, r.sources.kv_elastic_floor_pct, r.source_files, r.reasons);
 
@@ -3365,6 +4054,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "kv-elastic-step-pct", cli_opts.kv_elastic_step_pct,
         file_opts.kv_elastic_step_pct, layers.files,
         dir_opts.kv_elastic_step_pct, layers.config_dir,
+        rule_opts.kv_elastic_step_pct, layers.rule_load,
         env_kv_elastic_step_pct, std::optional<std::uint32_t>{}, empty_reasons,
         std::uint32_t{5}, r.sources.kv_elastic_step_pct, r.source_files, r.reasons);
 
@@ -3376,6 +4066,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "kv-elastic-headroom-pct", cli_opts.kv_elastic_headroom_pct,
         file_opts.kv_elastic_headroom_pct, layers.files,
         dir_opts.kv_elastic_headroom_pct, layers.config_dir,
+        rule_opts.kv_elastic_headroom_pct, layers.rule_load,
         env_kv_elastic_headroom_pct, std::optional<std::uint32_t>{}, empty_reasons,
         std::uint32_t{5}, r.sources.kv_elastic_headroom_pct, r.source_files, r.reasons);
 
@@ -3387,6 +4078,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "kv-elastic-reclaim-hyst-pct", cli_opts.kv_elastic_reclaim_hyst_pct,
         file_opts.kv_elastic_reclaim_hyst_pct, layers.files,
         dir_opts.kv_elastic_reclaim_hyst_pct, layers.config_dir,
+        rule_opts.kv_elastic_reclaim_hyst_pct, layers.rule_load,
         env_kv_elastic_reclaim_hyst_pct, std::optional<std::uint32_t>{}, empty_reasons,
         std::uint32_t{15}, r.sources.kv_elastic_reclaim_hyst_pct, r.source_files, r.reasons);
 
@@ -3398,6 +4090,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "kv-elastic-reclaim-hold-ms", cli_opts.kv_elastic_reclaim_hold_ms,
         file_opts.kv_elastic_reclaim_hold_ms, layers.files,
         dir_opts.kv_elastic_reclaim_hold_ms, layers.config_dir,
+        rule_opts.kv_elastic_reclaim_hold_ms, layers.rule_load,
         env_kv_elastic_reclaim_hold_ms, std::optional<std::uint32_t>{}, empty_reasons,
         std::uint32_t{30000}, r.sources.kv_elastic_reclaim_hold_ms, r.source_files, r.reasons);
 
@@ -3409,6 +4102,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "async-overlap", cli_opts.async_overlap,
         file_opts.async_overlap, layers.files,
         dir_opts.async_overlap, layers.config_dir,
+        rule_opts.async_overlap, layers.rule_load,
         env_async_overlap, preset.async_overlap, preset_reasons,
         AsyncOverlapMode::auto_select, r.sources.async_overlap, r.source_files, r.reasons);
 
@@ -3420,6 +4114,7 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "async-h2d", cli_opts.async_h2d,
         file_opts.async_h2d, layers.files,
         dir_opts.async_h2d, layers.config_dir,
+        rule_opts.async_h2d, layers.rule_load,
         env_async_h2d, preset.async_h2d, preset_reasons,
         AsyncOverlapMode::auto_select, r.sources.async_h2d, r.source_files, r.reasons);
     if (r.async_overlap == AsyncOverlapMode::off) {
@@ -3447,13 +4142,20 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "l1l2-antipingpong", cli_opts.l1l2_antipingpong,
         file_opts.l1l2_antipingpong, layers.files,
         dir_opts.l1l2_antipingpong, layers.config_dir,
+        rule_opts.l1l2_antipingpong, layers.rule_load,
         parse_flex_bool_env("PPR_L1L2_ANTIPINGPONG"), preset.l1l2_antipingpong, preset_reasons,
         true, r.sources.l1l2_antipingpong, r.source_files, r.reasons);
+    if (vram_policy_excluded_in_request) {
+        r.l1l2_antipingpong = false;
+        r.sources.l1l2_antipingpong = ConfigSource::cli;
+        r.reasons["l1l2-antipingpong"] = "excluded_fallback_base_lru";
+    }
 
     std::optional<std::string> env_spec_adaptive_d;
     if (!cli_opts.spec_adaptive_d.has_value() &&
         !file_opts.spec_adaptive_d.has_value() &&
-        !dir_opts.spec_adaptive_d.has_value()) {
+        !dir_opts.spec_adaptive_d.has_value() &&
+        !rule_opts.spec_adaptive_d.has_value()) {
         if (const char * v = nonempty_env("PPR_SPEC_ADAPTIVE_D")) {
             env_spec_adaptive_d = parse_config_tri_mode_str("PPR_SPEC_ADAPTIVE_D", v);
         }
@@ -3462,13 +4164,15 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "spec-adaptive-d", cli_opts.spec_adaptive_d,
         file_opts.spec_adaptive_d, layers.files,
         dir_opts.spec_adaptive_d, layers.config_dir,
+        rule_opts.spec_adaptive_d, layers.rule_load,
         env_spec_adaptive_d, preset.spec_adaptive_d, preset_reasons,
         std::string{"auto"}, r.sources.spec_adaptive_d, r.source_files, r.reasons);
 
     std::optional<std::string> env_spec_auto;
     if (!cli_opts.spec_auto.has_value() &&
         !file_opts.spec_auto.has_value() &&
-        !dir_opts.spec_auto.has_value()) {
+        !dir_opts.spec_auto.has_value() &&
+        !rule_opts.spec_auto.has_value()) {
         if (const char * v = nonempty_env("PPR_SPEC_AUTO")) {
             env_spec_auto = parse_config_tri_mode_str("PPR_SPEC_AUTO", v);
         }
@@ -3477,13 +4181,30 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "spec-auto", cli_opts.spec_auto,
         file_opts.spec_auto, layers.files,
         dir_opts.spec_auto, layers.config_dir,
+        rule_opts.spec_auto, layers.rule_load,
         env_spec_auto, preset.spec_auto, preset_reasons,
         std::string{"off"}, r.sources.spec_auto, r.source_files, r.reasons);
+    if (strict_manual_mode &&
+        r.spec_auto == "auto" &&
+        static_cast<int>(r.sources.spec_auto) < static_cast<int>(entry_mode_src)) {
+        r.spec_auto = "off";
+        r.reasons["spec-auto"] = "suppressed_by_manual_entry_mode";
+    }
+
+    ConfigSource spec_strategy_src = ConfigSource::default_value;
+    r.spec_strategy = pick_layered_option(
+        "spec-strategy", cli_opts.spec_strategy,
+        file_opts.spec_strategy, layers.files,
+        dir_opts.spec_strategy, layers.config_dir,
+        rule_opts.spec_strategy, layers.rule_load,
+        std::optional<std::string>{}, std::optional<std::string>{}, empty_reasons,
+        std::string{"auto"}, spec_strategy_src, r.source_files, r.reasons);
 
     std::optional<std::string> env_spec_concurrency_gate;
     if (!cli_opts.spec_concurrency_gate.has_value() &&
         !file_opts.spec_concurrency_gate.has_value() &&
-        !dir_opts.spec_concurrency_gate.has_value()) {
+        !dir_opts.spec_concurrency_gate.has_value() &&
+        !rule_opts.spec_concurrency_gate.has_value()) {
         if (const char * v = nonempty_env("PPR_SPEC_CONCURRENCY_GATE")) {
             env_spec_concurrency_gate = parse_config_tri_mode_str("PPR_SPEC_CONCURRENCY_GATE", v);
         }
@@ -3492,13 +4213,15 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "spec-concurrency-gate", cli_opts.spec_concurrency_gate,
         file_opts.spec_concurrency_gate, layers.files,
         dir_opts.spec_concurrency_gate, layers.config_dir,
+        rule_opts.spec_concurrency_gate, layers.rule_load,
         env_spec_concurrency_gate, preset.spec_concurrency_gate, preset_reasons,
         std::string{"auto"}, r.sources.spec_concurrency_gate, r.source_files, r.reasons);
 
     std::optional<std::string> env_mixed_prefill_cap;
     if (!cli_opts.mixed_batch_prefill_cap.has_value() &&
         !file_opts.mixed_batch_prefill_cap.has_value() &&
-        !dir_opts.mixed_batch_prefill_cap.has_value()) {
+        !dir_opts.mixed_batch_prefill_cap.has_value() &&
+        !rule_opts.mixed_batch_prefill_cap.has_value()) {
         std::optional<std::string> env_cap_primary;
         std::optional<std::string> env_cap_alias;
         if (const char * v = nonempty_env("PPR_MIXED_PREFILL_CAP")) {
@@ -3518,13 +4241,23 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "mixed-batch-prefill-cap", cli_opts.mixed_batch_prefill_cap,
         file_opts.mixed_batch_prefill_cap, layers.files,
         dir_opts.mixed_batch_prefill_cap, layers.config_dir,
+        rule_opts.mixed_batch_prefill_cap, layers.rule_load,
         env_mixed_prefill_cap, preset.mixed_batch_prefill_cap, preset_reasons,
         std::string{"auto"}, r.sources.mixed_batch_prefill_cap, r.source_files, r.reasons);
+
+    r.mixed_prefill_cap_tighten_only = pick_layered_option(
+        "mixed-prefill-cap-tighten-only", cli_opts.mixed_prefill_cap_tighten_only,
+        file_opts.mixed_prefill_cap_tighten_only, layers.files,
+        dir_opts.mixed_prefill_cap_tighten_only, layers.config_dir,
+        rule_opts.mixed_prefill_cap_tighten_only, layers.rule_load,
+        std::optional<bool>{}, preset.mixed_prefill_cap_tighten_only, preset_reasons,
+        false, r.sources.mixed_prefill_cap_tighten_only, r.source_files, r.reasons);
 
     std::optional<std::string> env_slot_sched;
     if (!cli_opts.slot_sched_expert_aware.has_value() &&
         !file_opts.slot_sched_expert_aware.has_value() &&
-        !dir_opts.slot_sched_expert_aware.has_value()) {
+        !dir_opts.slot_sched_expert_aware.has_value() &&
+        !rule_opts.slot_sched_expert_aware.has_value()) {
         if (const char * v = nonempty_env("PPR_SLOT_SCHED_EXPERT_AWARE")) {
             env_slot_sched = parse_config_tri_mode_str("PPR_SLOT_SCHED_EXPERT_AWARE", v);
         }
@@ -3533,13 +4266,16 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "slot-sched-expert-aware", cli_opts.slot_sched_expert_aware,
         file_opts.slot_sched_expert_aware, layers.files,
         dir_opts.slot_sched_expert_aware, layers.config_dir,
+        rule_opts.slot_sched_expert_aware, layers.rule_load,
         env_slot_sched, preset.slot_sched_expert_aware, preset_reasons,
         std::string{"off"}, r.sources.slot_sched_expert_aware, r.source_files, r.reasons);
 
     std::optional<bool> env_pinned_sync;
     if (!cli_opts.pinned_sync.has_value() &&
         !file_opts.pinned_sync.has_value() &&
-        !dir_opts.pinned_sync.has_value()) {
+        !dir_opts.pinned_sync.has_value() &&
+        !rule_opts.pinned_sync.has_value() &&
+        !layers.has_deferred_config_dir_matches) {
         std::optional<bool> env_hip_ps = parse_flex_bool_env("PPR_HIP_PINNED_SYNC");
         std::optional<bool> env_cuda_ps = parse_flex_bool_env("PPR_CUDA_PINNED_SYNC");
         if (env_hip_ps.has_value() && env_cuda_ps.has_value() &&
@@ -3553,8 +4289,107 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
         "pinned-sync", cli_opts.pinned_sync,
         file_opts.pinned_sync, layers.files,
         dir_opts.pinned_sync, layers.config_dir,
+        rule_opts.pinned_sync, layers.rule_load,
         env_pinned_sync, preset.pinned_sync, preset_reasons,
         false, r.sources.pinned_sync, r.source_files, r.reasons);
+
+    // Merge per-instance overrides (CLI > file > config_dir; Unset leaves live env fallback intact).
+    {
+        auto apply_tri = [](auto & dst, const auto & src) {
+            if (!src.is_unset()) {
+                dst = src;
+            }
+        };
+        auto apply_scattered = [&](const RuntimeOptions::ScatteredConfigOverrides & src) {
+            apply_tri(r.scattered.adreno_max_ubatch, src.adreno_max_ubatch);
+            apply_tri(r.scattered.async_dual_branch, src.async_dual_branch);
+            apply_tri(r.scattered.cold_hs_cost_route, src.cold_hs_cost_route);
+            apply_tri(r.scattered.cold_nvme_async_path, src.cold_nvme_async_path);
+            apply_tri(r.scattered.cs_budget, src.cs_budget);
+            apply_tri(r.scattered.hs_budget, src.hs_budget);
+            apply_tri(r.scattered.multi_seq_place, src.multi_seq_place);
+            apply_tri(r.scattered.slot_rebalance, src.slot_rebalance);
+            apply_tri(r.scattered.hetero_stage_trace, src.hetero_stage_trace);
+            apply_tri(r.scattered.hetero_trace_out, src.hetero_trace_out);
+            apply_tri(r.scattered.hetero_trace_roctx, src.hetero_trace_roctx);
+            apply_tri(r.scattered.hotspot_prefill_vram, src.hotspot_prefill_vram);
+            apply_tri(r.scattered.hotspot_profile, src.hotspot_profile);
+            apply_tri(r.scattered.hs_warmer, src.hs_warmer);
+            apply_tri(r.scattered.l2_device_timing, src.l2_device_timing);
+            apply_tri(r.scattered.metal_direct_shared, src.metal_direct_shared);
+            apply_tri(r.scattered.pinned_hs_cap_mib, src.pinned_hs_cap_mib);
+            apply_tri(r.scattered.route_block_trace, src.route_block_trace);
+            apply_tri(r.scattered.slot_sched_cluster_quantum, src.slot_sched_cluster_quantum);
+            apply_tri(r.scattered.slot_sched_max_decode_batch, src.slot_sched_max_decode_batch);
+            apply_tri(r.scattered.slot_sched_max_prefill_wait, src.slot_sched_max_prefill_wait);
+            apply_tri(r.scattered.slot_sched_max_wait, src.slot_sched_max_wait);
+            apply_tri(r.scattered.spec_adaptive_cap_d, src.spec_adaptive_cap_d);
+            apply_tri(r.scattered.spec_adaptive_policy, src.spec_adaptive_policy);
+            apply_tri(r.scattered.spec_cold_cpu, src.spec_cold_cpu);
+            apply_tri(r.scattered.spec_sleep_mode, src.spec_sleep_mode);
+            apply_tri(r.scattered.vk_async_h2d_min_bytes, src.vk_async_h2d_min_bytes);
+            apply_tri(r.scattered.ppr_experts, src.ppr_experts);
+            apply_tri(r.scattered.internal_auto_draft, src.internal_auto_draft);
+            apply_tri(r.scattered.kv_pinned_scratch, src.kv_pinned_scratch);
+        };
+        apply_scattered(rule_opts.scattered);
+        apply_scattered(dir_opts.scattered);
+        apply_scattered(file_opts.scattered);
+        apply_scattered(cli_opts.scattered);
+    }
+
+    // Apply final post-merge strict_exact enforcement (multi-file true -> false leaves zero leakage).
+    {
+        bool eff_strict_exact = false;
+        ConfigSource strict_src = ConfigSource::default_value;
+        if (cli_opts.strict_exact.has_value()) {
+            eff_strict_exact = *cli_opts.strict_exact;
+            strict_src = ConfigSource::cli;
+        } else if (file_opts.strict_exact.has_value()) {
+            eff_strict_exact = *file_opts.strict_exact;
+            strict_src = ConfigSource::file;
+        } else if (dir_opts.strict_exact.has_value()) {
+            eff_strict_exact = *dir_opts.strict_exact;
+            strict_src = ConfigSource::config_dir;
+        } else if (rule_opts.strict_exact.has_value()) {
+            eff_strict_exact = *rule_opts.strict_exact;
+            strict_src = ConfigSource::rule_load;
+        } else if (layers.requested_config != nullptr && layers.requested_config->strict_exact_explicit) {
+            eff_strict_exact = layers.requested_config->strict_exact;
+            strict_src = ConfigSource::file;
+        }
+        r.strict_exact = eff_strict_exact;
+        if (r.strict_exact) {
+            r.kv_auto_exact = true;
+            if (r.sources.kv_auto_exact == ConfigSource::default_value ||
+                r.sources.kv_auto_exact == ConfigSource::auto_preset) {
+                r.sources.kv_auto_exact = strict_src;
+            }
+            r.reasons["kv-auto-exact"] = "enforced_by_strict_exact";
+            if (r.hetero_cold_cpu == HeteroColdCpuMode::auto_select) {
+                r.hetero_cold_cpu = HeteroColdCpuMode::off;
+                r.reasons["hetero-cold-cpu"] = "forced_off_by_strict_exact";
+            }
+            if (r.kv_elastic_borrow == ElasticKvBorrowMode::auto_select) {
+                r.kv_elastic_borrow = ElasticKvBorrowMode::off;
+                r.reasons["kv-elastic-borrow"] = "forced_off_by_strict_exact";
+            }
+            if (r.sources.kv_b2_sparse == ConfigSource::default_value ||
+                r.sources.kv_b2_sparse == ConfigSource::auto_preset) {
+                r.kv_b2_sparse = false;
+            }
+            if (r.sources.kv_b3_cold_dtype == ConfigSource::default_value ||
+                r.sources.kv_b3_cold_dtype == ConfigSource::auto_preset) {
+                r.kv_b3_cold_dtype = KvB3ColdDtype::off;
+            }
+            if (r.scattered.spec_cold_cpu.is_unset() || r.scattered.spec_cold_cpu.is_auto()) {
+                r.scattered.spec_cold_cpu.set_value(false);
+            }
+            if (r.scattered.async_dual_branch.is_unset() || r.scattered.async_dual_branch.is_auto()) {
+                r.scattered.async_dual_branch.set_value(AsyncOverlapMode::off);
+            }
+        }
+    }
 
     if (resolve_io_backend) {
         IoEngineConfig io_cfg{r.io_engine_requested, r.io_uring_qd, r.io_uring_direct, r.io_uring_direct_slots};
@@ -3570,6 +4405,17 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
     }
 
     return r;
+}
+
+ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
+                                             const AutoPresetContext & auto_ctx,
+                                             bool resolve_io_backend,
+                                             const std::map<std::string, std::string> * env_override) {
+    if (env_override == nullptr) {
+        return resolve_runtime_config(layers, auto_ctx, resolve_io_backend);
+    }
+    ScopedResolveEnvOverride guard(env_override);
+    return resolve_runtime_config(layers, auto_ctx, resolve_io_backend);
 }
 
 ResolvedRuntimeConfig resolve_runtime_config(const RuntimeOptions & cli_opts,
@@ -3613,6 +4459,1508 @@ void clear_server_runtime_layers() {
     std::lock_guard<std::mutex> lk(server_runtime_layers_mu());
     server_runtime_layers_store() = RuntimeConfigLayers{};
     server_runtime_layers_set_flag() = false;
+}
+
+std::optional<RuntimeConfigLayers> get_server_runtime_layers() {
+    std::lock_guard<std::mutex> lk(server_runtime_layers_mu());
+    if (!server_runtime_layers_set_flag()) {
+        return std::nullopt;
+    }
+    return server_runtime_layers_store();
+}
+
+std::map<std::string, std::string> collect_runtime_ppr_env_map() {
+    std::map<std::string, std::string> out;
+#if defined(_WIN32)
+    char ** envp = _environ;
+#elif defined(__APPLE__)
+    char ** envp = *_NSGetEnviron();
+#else
+    char ** envp = environ;
+#endif
+    if (envp != nullptr) {
+        for (char ** cur = envp; *cur != nullptr; ++cur) {
+            const std::string_view entry(*cur);
+            const auto eq = entry.find('=');
+            if (eq == std::string_view::npos) {
+                continue;
+            }
+            const std::string_view name = entry.substr(0, eq);
+            const std::string_view value = entry.substr(eq + 1);
+            if (name.size() > 4u && name.compare(0u, 4u, "PPR_") == 0 && !value.empty()) {
+                out.emplace(std::string(name), std::string(value));
+            }
+        }
+    }
+    return out;
+}
+
+bool check_export_path_collision(const std::string & out_path,
+                                 const std::vector<std::string> & protected_paths,
+                                 std::string & out_error) {
+    out_error.clear();
+    if (out_path.empty() || out_path == "-") {
+        return true;
+    }
+    std::error_code ec;
+    const std::filesystem::path out_p(out_path);
+    const std::filesystem::path out_weak = std::filesystem::weakly_canonical(out_p, ec);
+    const std::filesystem::path out_abs = ec ? std::filesystem::absolute(out_p, ec) : out_weak;
+
+#if !defined(_WIN32)
+    struct stat out_st{};
+    struct stat out_lst{};
+    const bool has_out_st = (::stat(out_path.c_str(), &out_st) == 0);
+    const bool has_out_lst = (::lstat(out_path.c_str(), &out_lst) == 0);
+    if (has_out_st && S_ISDIR(out_st.st_mode)) {
+        out_error = "export_path_is_directory: output path '" + out_path + "' is a directory";
+        return false;
+    }
+#endif
+
+    for (const std::string & prot : protected_paths) {
+        if (prot.empty() || prot == "-") {
+            continue;
+        }
+        std::error_code pec;
+        const std::filesystem::path prot_p(prot);
+        const std::filesystem::path prot_weak = std::filesystem::weakly_canonical(prot_p, pec);
+        const std::filesystem::path prot_abs = pec ? std::filesystem::absolute(prot_p, pec) : prot_weak;
+        if (!out_abs.empty() && !prot_abs.empty() && out_abs == prot_abs) {
+            out_error = "export_path_collision: refusing to overwrite protected path '" + prot +
+                        "' via output path '" + out_path + "'";
+            return false;
+        }
+#if !defined(_WIN32)
+        struct stat prot_st{};
+        struct stat prot_lst{};
+        const bool has_prot_st = (::stat(prot.c_str(), &prot_st) == 0);
+        const bool has_prot_lst = (::lstat(prot.c_str(), &prot_lst) == 0);
+        auto same_inode = [](const struct stat & a, const struct stat & b) noexcept {
+            return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+        };
+        if ((has_out_st && has_prot_st && same_inode(out_st, prot_st)) ||
+            (has_out_lst && has_prot_st && same_inode(out_lst, prot_st)) ||
+            (has_out_st && has_prot_lst && same_inode(out_st, prot_lst)) ||
+            (has_out_lst && has_prot_lst && same_inode(out_lst, prot_lst))) {
+            out_error = "export_path_collision: output path '" + out_path +
+                        "' aliases protected file '" + prot + "' (same device/inode)";
+            return false;
+        }
+#else
+        std::error_code eq_ec;
+        if (std::filesystem::equivalent(out_p, prot_p, eq_ec) && !eq_ec) {
+            out_error = "export_path_collision: output path '" + out_path +
+                        "' aliases protected file '" + prot + "'";
+            return false;
+        }
+#endif
+    }
+    return true;
+}
+
+bool write_text_to_path_or_stdout(const std::string & path,
+                                  const std::string & content,
+                                  std::string & out_error,
+                                  const std::vector<std::string> & protected_paths) {
+    out_error.clear();
+    if (path.empty() || path == "-") {
+        std::cout << content;
+        if (!content.empty() && content.back() != '\n') {
+            std::cout << '\n';
+        }
+        std::cout.flush();
+        if (!std::cout) {
+            out_error = "failed to write output to stdout";
+            return false;
+        }
+        return true;
+    }
+    if (!check_export_path_collision(path, protected_paths, out_error)) {
+        return false;
+    }
+    std::string payload = content;
+    if (!payload.empty() && payload.back() != '\n') {
+        payload.push_back('\n');
+    }
+#if !defined(_WIN32)
+    // Atomic same-directory temp file + rename so target is never truncated in place.
+    const std::filesystem::path target_path(path);
+    const std::filesystem::path parent_dir = target_path.has_parent_path()
+        ? target_path.parent_path()
+        : std::filesystem::path(".");
+    std::string tmpl = (parent_dir / ".ppr_export_tmp_XXXXXX").string();
+    std::vector<char> tmpl_buf(tmpl.begin(), tmpl.end());
+    tmpl_buf.push_back('\0');
+    const int fd = ::mkstemp(tmpl_buf.data());
+    if (fd < 0) {
+        out_error = "failed to create atomic temp file for '" + path + "': " + std::strerror(errno);
+        return false;
+    }
+    const std::string tmp_path(tmpl_buf.data());
+    const char * ptr = payload.data();
+    std::size_t rem = payload.size();
+    bool write_ok = true;
+    while (rem > 0u) {
+        const ssize_t n = ::write(fd, ptr, rem);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            write_ok = false;
+            break;
+        }
+        ptr += static_cast<std::size_t>(n);
+        rem -= static_cast<std::size_t>(n);
+    }
+    const bool close_ok = (::close(fd) == 0);
+    if (!write_ok || !close_ok) {
+        ::unlink(tmp_path.c_str());
+        out_error = "failed to write output file '" + path + "'";
+        return false;
+    }
+    // Re-check collision immediately prior to atomic rename.
+    if (!check_export_path_collision(path, protected_paths, out_error)) {
+        ::unlink(tmp_path.c_str());
+        return false;
+    }
+    if (::rename(tmp_path.c_str(), path.c_str()) != 0) {
+        const int err_no = errno;
+        ::unlink(tmp_path.c_str());
+        out_error = "failed to atomically replace output file '" + path + "': " + std::strerror(err_no);
+        return false;
+    }
+    return true;
+#else
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+        out_error = "failed to open output file '" + path + "' for writing";
+        return false;
+    }
+    ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    ofs.flush();
+    if (!ofs) {
+        out_error = "failed to write output file '" + path + "'";
+        return false;
+    }
+    return true;
+#endif
+}
+
+namespace {
+
+std::string format_toml_scalar_for_legacy_option(const TomlValue & val,
+                                                 std::string_view qualified_key) {
+    if (std::holds_alternative<bool>(val)) {
+        return std::get<bool>(val) ? "1" : "0";
+    }
+    if (std::holds_alternative<std::int64_t>(val)) {
+        return std::to_string(std::get<std::int64_t>(val));
+    }
+    if (std::holds_alternative<double>(val)) {
+        std::ostringstream oss;
+        oss.imbue(std::locale::classic());
+        oss.precision(12);
+        oss << std::get<double>(val);
+        return oss.str();
+    }
+    if (std::holds_alternative<std::string>(val)) {
+        const std::string & s = std::get<std::string>(val);
+        // Normalize TriMode/AutoOrInt fields whose legacy RuntimeOptions representation is bool/int.
+        if (qualified_key == "pass.guard.hw_compat.uma_host_hs" ||
+            qualified_key == "pass.io.storage_engine.prefetch_direct" ||
+            qualified_key == "pass.moe.paged_pool.slot_pool") {
+            if (s == "on") return "1";
+            if (s == "off") return "0";
+        }
+        if (qualified_key == "pass.moe.paged_pool.adaptive_ubatch") {
+            if (s == "on" || s == "auto") return "1";
+            if (s == "off") return "0";
+        }
+        if (qualified_key == "pass.kv.disk_spill.direct_io" ||
+            qualified_key == "pass.kv.streaming_qsa.mode") {
+            if (s == "on") return "1";
+            if (s == "off") return "0";
+        }
+        if (qualified_key == "pass.kv.tiered_m3.hot_pages" ||
+            qualified_key == "pass.kv.warm_cache.pages") {
+            if (s == "off") return "0";
+        }
+        if (qualified_key == "pass.cap.joint_solver.kv_ram_budget" ||
+            qualified_key == "pass.kv.disk_spill.budget" ||
+            qualified_key == "pass.guard.desktop_vram.driver_reserve" ||
+            qualified_key == "pass.io.storage_engine.aos_pack_min_free_bytes") {
+            std::uint64_t bytes = 0ULL;
+            std::string err;
+            if (parse_byte_size_strict(s, bytes, err)) {
+                return std::to_string(bytes);
+            }
+        }
+        return s;
+    }
+    if (std::holds_alternative<std::vector<std::int64_t>>(val)) {
+        const auto & arr = std::get<std::vector<std::int64_t>>(val);
+        std::string joined;
+        for (std::size_t i = 0u; i < arr.size(); ++i) {
+            if (i > 0u) joined.push_back(',');
+            joined += std::to_string(arr[i]);
+        }
+        return joined;
+    }
+    if (std::holds_alternative<std::vector<double>>(val)) {
+        const auto & arr = std::get<std::vector<double>>(val);
+        std::ostringstream oss;
+        oss.imbue(std::locale::classic());
+        oss.precision(12);
+        for (std::size_t i = 0u; i < arr.size(); ++i) {
+            if (i > 0u) oss << ',';
+            oss << arr[i];
+        }
+        return oss.str();
+    }
+    if (std::holds_alternative<std::vector<std::string>>(val)) {
+        const auto & arr = std::get<std::vector<std::string>>(val);
+        std::string joined;
+        for (std::size_t i = 0u; i < arr.size(); ++i) {
+            if (i > 0u) joined.push_back(',');
+            joined += arr[i];
+        }
+        return joined;
+    }
+    return {};
+}
+
+bool project_canonical_kv_to_options(std::string_view qualified_key,
+                                     const TomlValue & val,
+                                     RuntimeOptions & opts,
+                                     std::unordered_map<std::string, std::string> * source_files,
+                                     const std::string & source_path) {
+    auto clear_src = [&](const char * canon_key) {
+        if (source_files) {
+            source_files->erase(canon_key);
+        }
+    };
+    auto is_auto_str = [&]() -> bool {
+        return std::holds_alternative<std::string>(val) && equals_ci(std::get<std::string>(val), "auto");
+    };
+    auto parse_bool_val = [&](bool & out_b) -> bool {
+        if (std::holds_alternative<bool>(val)) {
+            out_b = std::get<bool>(val);
+            return true;
+        }
+        if (std::holds_alternative<std::int64_t>(val)) {
+            const auto n = std::get<std::int64_t>(val);
+            if (n == 0 || n == 1) {
+                out_b = (n == 1);
+                return true;
+            }
+            return false;
+        }
+        if (std::holds_alternative<std::string>(val)) {
+            const std::string & s = std::get<std::string>(val);
+            if (equals_ci(s, "on") || equals_ci(s, "true") || s == "1" || equals_ci(s, "yes")) {
+                out_b = true;
+                return true;
+            }
+            if (equals_ci(s, "off") || equals_ci(s, "false") || s == "0" || equals_ci(s, "no")) {
+                out_b = false;
+                return true;
+            }
+        }
+        return false;
+    };
+    auto parse_u64_val = [&](std::uint64_t & out_u, bool allow_byte_size) -> bool {
+        if (std::holds_alternative<std::int64_t>(val)) {
+            const auto n = std::get<std::int64_t>(val);
+            if (n < 0) return false;
+            out_u = static_cast<std::uint64_t>(n);
+            return true;
+        }
+        if (std::holds_alternative<std::string>(val)) {
+            const std::string & s = std::get<std::string>(val);
+            if (equals_ci(s, "off")) {
+                out_u = 0ULL;
+                return true;
+            }
+            if (allow_byte_size) {
+                std::string err;
+                return parse_byte_size_strict(s, out_u, err);
+            }
+            std::uint64_t tmp = 0ULL;
+            const auto r = std::from_chars(s.data(), s.data() + s.size(), tmp);
+            if (r.ec == std::errc() && r.ptr == s.data() + s.size()) {
+                out_u = tmp;
+                return true;
+            }
+        }
+        return false;
+    };
+    auto parse_tri_str = [&](std::string & out_s) -> bool {
+        if (std::holds_alternative<bool>(val)) {
+            out_s = std::get<bool>(val) ? "on" : "off";
+            return true;
+        }
+        if (std::holds_alternative<std::int64_t>(val)) {
+            const auto n = std::get<std::int64_t>(val);
+            if (n == 0) { out_s = "off"; return true; }
+            if (n == 1) { out_s = "on"; return true; }
+            return false;
+        }
+        if (std::holds_alternative<std::string>(val)) {
+            const std::string & s = std::get<std::string>(val);
+            if (equals_ci(s, "auto")) { out_s = "auto"; return true; }
+            if (equals_ci(s, "on") || equals_ci(s, "true") || s == "1") { out_s = "on"; return true; }
+            if (equals_ci(s, "off") || equals_ci(s, "false") || s == "0") { out_s = "off"; return true; }
+            out_s = s;
+            return true;
+        }
+        return false;
+    };
+
+    // Explicit-"auto" guards on AutoOrInt / TriMode fields that have optional legacy storage.
+    if (is_auto_str()) {
+        if (qualified_key == "pass.cap.joint_solver.kv_b1_cpu_layers") {
+            opts.kv_b1_cpu_layers.reset();
+            opts.kv_b1_cpu_layers_auto = true;
+            clear_src("kv-b1-cpu-layers");
+            return true;
+        }
+        if (qualified_key == "pass.kv.warm_cache.pages") {
+            opts.kv_b3_warm_pages.reset();
+            opts.kv_b3_warm_pages_auto = true;
+            clear_src("kv-b3-warm-pages");
+            return true;
+        }
+        if (qualified_key == "pass.kv.tiered_m3.hot_pages") {
+            opts.kv_b3_hot_pages.reset();
+            opts.kv_b3_hot_pages_auto = true;
+            clear_src("kv-b3-hot-pages");
+            return true;
+        }
+        if (qualified_key == "pass.kv.streaming_qsa.cs_tokens") {
+            opts.kv_streaming_cs_tokens.reset();
+            opts.kv_streaming_cs_tokens_auto = true;
+            clear_src("kv-streaming-cs-tokens");
+            return true;
+        }
+        if (qualified_key == "pass.moe.paged_pool.slot_pool") {
+            opts.slot_pool.enabled.reset();
+            opts.slot_pool_auto = true;
+            clear_src("slot-pool");
+            return true;
+        }
+        if (qualified_key == "pass.guard.hw_compat.uma_host_hs") {
+            opts.hetero_uma_host_hs.reset();
+            opts.hetero_uma_host_hs_auto = true;
+            clear_src("hetero-uma-host-hs");
+            return true;
+        }
+        if (qualified_key == "pass.io.storage_engine.prefetch_direct") {
+            opts.prefetch_direct.reset();
+            opts.prefetch_direct_auto = true;
+            clear_src("prefetch-direct");
+            return true;
+        }
+        if (qualified_key == "pass.kv.disk_spill.direct_io") {
+            opts.kv_spill_direct_io.reset();
+            opts.kv_spill_direct_io_auto = true;
+            clear_src("kv-spill-direct-io");
+            return true;
+        }
+        if (qualified_key == "pass.kv.streaming_qsa.mode") {
+            opts.kv_streaming.reset();
+            opts.kv_streaming_auto = true;
+            clear_src("kv-streaming");
+            return true;
+        }
+    }
+
+    // Direct projection for all 30 per-instance scattered tuning fields (no env-name bypass).
+    if (qualified_key == "pass.guard.hw_compat.adreno_max_ubatch") {
+        if (is_auto_str()) { opts.scattered.adreno_max_ubatch.set_auto(); return true; }
+        std::uint64_t u = 0;
+        if (parse_u64_val(u, false)) {
+            opts.scattered.adreno_max_ubatch.set_value(static_cast<std::uint32_t>(std::min<std::uint64_t>(u, 512ULL)));
+            return true;
+        }
+        return false;
+    }
+    if (qualified_key == "pass.moe.async_pipeline.dual_branch") {
+        if (is_auto_str()) { opts.scattered.async_dual_branch.set_auto(); return true; }
+        bool b = false;
+        if (parse_bool_val(b)) {
+            opts.scattered.async_dual_branch.set_value(b ? AsyncOverlapMode::on : AsyncOverlapMode::off);
+            return true;
+        }
+        return false;
+    }
+    if (qualified_key == "pass.moe.cold_cpu.hs_cost_route") {
+        if (is_auto_str()) { opts.scattered.cold_hs_cost_route.set_auto(); return true; }
+        std::string s;
+        if (parse_tri_str(s)) { opts.scattered.cold_hs_cost_route.set_value(std::move(s)); return true; }
+        return false;
+    }
+    if (qualified_key == "pass.moe.cold_cpu.nvme_async_path") {
+        if (is_auto_str()) { opts.scattered.cold_nvme_async_path.set_auto(); return true; }
+        if (std::holds_alternative<std::string>(val)) {
+            opts.scattered.cold_nvme_async_path.set_value(std::get<std::string>(val));
+            return true;
+        }
+        return false;
+    }
+    if (qualified_key == "pass.cap.joint_solver.cs_budget") {
+        if (is_auto_str()) { opts.scattered.cs_budget.set_auto(); return true; }
+        std::uint64_t u = 0;
+        if (parse_u64_val(u, true)) { opts.scattered.cs_budget.set_value(u); return true; }
+        return false;
+    }
+    if (qualified_key == "pass.cap.joint_solver.hs_budget") {
+        if (is_auto_str()) { opts.scattered.hs_budget.set_auto(); return true; }
+        std::uint64_t u = 0;
+        if (parse_u64_val(u, true)) { opts.scattered.hs_budget.set_value(u); return true; }
+        return false;
+    }
+    if (qualified_key == "pass.moe.paged_pool.paged_floor_pct") {
+        std::uint64_t u = 0;
+        if (parse_u64_val(u, false) && (u == 0ULL || (u >= 20ULL && u <= 95ULL))) {
+            opts.hetero_paged_floor_pct = static_cast<std::uint32_t>(u);
+            if (source_files && !source_path.empty()) {
+                (*source_files)["hetero-paged-floor-pct"] = source_path;
+            }
+            return true;
+        }
+        return false;
+    }
+    if (qualified_key == "pass.moe.paged_pool.multi_seq_place") {
+        if (is_auto_str()) { opts.scattered.multi_seq_place.set_auto(); return true; }
+        bool b = false;
+        if (parse_bool_val(b)) { opts.scattered.multi_seq_place.set_value(b); return true; }
+        return false;
+    }
+    if (qualified_key == "pass.moe.paged_pool.slot_rebalance") {
+        if (is_auto_str()) { opts.scattered.slot_rebalance.set_auto(); return true; }
+        bool b = false;
+        if (parse_bool_val(b)) { opts.scattered.slot_rebalance.set_value(b); return true; }
+        return false;
+    }
+    if (qualified_key == "obs.telemetry.hetero_stage_trace") {
+        if (is_auto_str()) { opts.scattered.hetero_stage_trace.set_auto(); return true; }
+        bool b = false;
+        if (parse_bool_val(b)) { opts.scattered.hetero_stage_trace.set_value(b); return true; }
+        return false;
+    }
+    if (qualified_key == "obs.telemetry.hetero_trace_out") {
+        if (std::holds_alternative<std::string>(val)) {
+            opts.scattered.hetero_trace_out.set_value(std::get<std::string>(val));
+            return true;
+        }
+        return false;
+    }
+    if (qualified_key == "obs.telemetry.hetero_trace_roctx") {
+        if (is_auto_str()) { opts.scattered.hetero_trace_roctx.set_auto(); return true; }
+        bool b = false;
+        if (parse_bool_val(b)) { opts.scattered.hetero_trace_roctx.set_value(b); return true; }
+        return false;
+    }
+    if (qualified_key == "pass.moe.vram_policy.hotspot_prefill_vram") {
+        if (is_auto_str()) { opts.scattered.hotspot_prefill_vram.set_auto(); return true; }
+        bool b = false;
+        if (parse_bool_val(b)) { opts.scattered.hotspot_prefill_vram.set_value(b); return true; }
+        return false;
+    }
+    if (qualified_key == "pass.moe.vram_policy.hotspot_profile") {
+        if (std::holds_alternative<std::string>(val)) {
+            opts.scattered.hotspot_profile.set_value(std::get<std::string>(val));
+            return true;
+        }
+        return false;
+    }
+    if (qualified_key == "pass.moe.vram_policy.hs_warmer") {
+        if (is_auto_str()) { opts.scattered.hs_warmer.set_auto(); return true; }
+        std::string s;
+        if (parse_tri_str(s)) { opts.scattered.hs_warmer.set_value(std::move(s)); return true; }
+        return false;
+    }
+    if (qualified_key == "obs.telemetry.l2_device_timing") {
+        if (is_auto_str()) { opts.scattered.l2_device_timing.set_auto(); return true; }
+        bool b = false;
+        if (parse_bool_val(b)) { opts.scattered.l2_device_timing.set_value(b); return true; }
+        return false;
+    }
+    if (qualified_key == "pass.guard.hw_compat.metal_direct_shared") {
+        if (is_auto_str()) { opts.scattered.metal_direct_shared.set_auto(); return true; }
+        bool b = false;
+        if (parse_bool_val(b)) { opts.scattered.metal_direct_shared.set_value(b); return true; }
+        return false;
+    }
+    if (qualified_key == "pass.moe.async_pipeline.pinned_hs_cap_mib") {
+        if (is_auto_str()) { opts.scattered.pinned_hs_cap_mib.set_auto(); return true; }
+        std::uint64_t u = 0;
+        if (parse_u64_val(u, false)) { opts.scattered.pinned_hs_cap_mib.set_value(u); return true; }
+        return false;
+    }
+    if (qualified_key == "obs.telemetry.route_block_trace") {
+        if (is_auto_str()) { opts.scattered.route_block_trace.set_auto(); return true; }
+        bool b = false;
+        if (parse_bool_val(b)) { opts.scattered.route_block_trace.set_value(b); return true; }
+        return false;
+    }
+    if (qualified_key == "pass.sched.slot_batching.cluster_quantum") {
+        if (is_auto_str()) { opts.scattered.slot_sched_cluster_quantum.set_auto(); return true; }
+        std::uint64_t u = 0;
+        if (parse_u64_val(u, false)) {
+            opts.scattered.slot_sched_cluster_quantum.set_value(static_cast<std::uint32_t>(std::clamp<std::uint64_t>(u, 1ULL, 8ULL)));
+            return true;
+        }
+        return false;
+    }
+    if (qualified_key == "pass.sched.slot_batching.max_decode_batch") {
+        if (is_auto_str()) { opts.scattered.slot_sched_max_decode_batch.set_auto(); return true; }
+        std::uint64_t u = 0;
+        if (parse_u64_val(u, false)) {
+            opts.scattered.slot_sched_max_decode_batch.set_value(static_cast<std::uint32_t>(std::clamp<std::uint64_t>(u, 1ULL, 16ULL)));
+            return true;
+        }
+        return false;
+    }
+    if (qualified_key == "pass.sched.slot_batching.max_prefill_wait") {
+        if (is_auto_str()) { opts.scattered.slot_sched_max_prefill_wait.set_auto(); return true; }
+        std::uint64_t u = 0;
+        if (parse_u64_val(u, false)) {
+            opts.scattered.slot_sched_max_prefill_wait.set_value(static_cast<std::uint32_t>(std::clamp<std::uint64_t>(u, 1ULL, 16ULL)));
+            return true;
+        }
+        return false;
+    }
+    if (qualified_key == "pass.sched.slot_batching.max_wait") {
+        if (is_auto_str()) { opts.scattered.slot_sched_max_wait.set_auto(); return true; }
+        std::uint64_t u = 0;
+        if (parse_u64_val(u, false)) {
+            opts.scattered.slot_sched_max_wait.set_value(static_cast<std::uint32_t>(std::clamp<std::uint64_t>(u, 1ULL, 16ULL)));
+            return true;
+        }
+        return false;
+    }
+    if (qualified_key == "pass.spec.runtime_control.adaptive_cap_d") {
+        if (is_auto_str()) { opts.scattered.spec_adaptive_cap_d.set_auto(); return true; }
+        std::uint64_t u = 0;
+        if (parse_u64_val(u, false)) {
+            opts.scattered.spec_adaptive_cap_d.set_value(static_cast<std::uint32_t>(std::min<std::uint64_t>(u, 15ULL)));
+            return true;
+        }
+        return false;
+    }
+    if (qualified_key == "pass.spec.runtime_control.adaptive_policy") {
+        if (is_auto_str()) { opts.scattered.spec_adaptive_policy.set_auto(); return true; }
+        if (std::holds_alternative<std::string>(val)) {
+            opts.scattered.spec_adaptive_policy.set_value(std::get<std::string>(val));
+            return true;
+        }
+        return false;
+    }
+    if (qualified_key == "pass.moe.cold_cpu.spec_cold_cpu") {
+        if (is_auto_str()) { opts.scattered.spec_cold_cpu.set_auto(); return true; }
+        bool b = false;
+        if (parse_bool_val(b)) { opts.scattered.spec_cold_cpu.set_value(b); return true; }
+        return false;
+    }
+    if (qualified_key == "pass.spec.runtime_control.sleep_mode") {
+        if (is_auto_str()) { opts.scattered.spec_sleep_mode.set_auto(); return true; }
+        std::string s;
+        if (parse_tri_str(s)) { opts.scattered.spec_sleep_mode.set_value(std::move(s)); return true; }
+        return false;
+    }
+    if (qualified_key == "pass.moe.async_pipeline.vk_async_h2d_min_bytes") {
+        if (is_auto_str()) { opts.scattered.vk_async_h2d_min_bytes.set_auto(); return true; }
+        std::uint64_t u = 0;
+        if (parse_u64_val(u, true)) { opts.scattered.vk_async_h2d_min_bytes.set_value(u); return true; }
+        return false;
+    }
+    if (qualified_key == "pass.guard.device_placement.ppr_experts") {
+        if (is_auto_str()) { opts.scattered.ppr_experts.set_auto(); return true; }
+        bool b = false;
+        if (parse_bool_val(b)) { opts.scattered.ppr_experts.set_value(b); return true; }
+        return false;
+    }
+    if (qualified_key == "pass.spec.auto_select.strategy") {
+        if (std::holds_alternative<std::string>(val)) {
+            opts.spec_strategy = std::get<std::string>(val);
+            if (source_files && !source_path.empty()) {
+                (*source_files)["spec-strategy"] = source_path;
+            }
+            return true;
+        }
+        return false;
+    }
+    if (qualified_key == "pass.sched.slot_batching.mixed_prefill_cap_tighten_only") {
+        bool b = false;
+        if (parse_bool_val(b)) {
+            opts.mixed_prefill_cap_tighten_only = b;
+            if (source_files && !source_path.empty()) {
+                (*source_files)["mixed-prefill-cap-tighten-only"] = source_path;
+            }
+            return true;
+        }
+        return false;
+    }
+    if (qualified_key == "pass.spec.auto_select.internal_auto_draft") {
+        if (is_auto_str()) { opts.scattered.internal_auto_draft.set_auto(); return true; }
+        bool b = false;
+        if (parse_bool_val(b)) { opts.scattered.internal_auto_draft.set_value(b); return true; }
+        return false;
+    }
+    if (qualified_key == "pass.kv.tiered_m3.pinned_scratch") {
+        if (is_auto_str()) { opts.scattered.kv_pinned_scratch.set_auto(); return true; }
+        bool b = false;
+        if (parse_bool_val(b)) { opts.scattered.kv_pinned_scratch.set_value(b); return true; }
+        return false;
+    }
+    if (qualified_key == "pass.moe.vram_policy.prefetch") {
+        // Deprecated no-op option; warning already emitted by parser/merger.
+        return true;
+    }
+    if (qualified_key == "pass.guard.device_placement.ngl") {
+        if (std::holds_alternative<std::int64_t>(val)) {
+            const auto n = std::get<std::int64_t>(val);
+            if (n >= -1 && n <= 10000) {
+                opts.n_gpu_layers = static_cast<std::int32_t>(n);
+                if (source_files && !source_path.empty()) {
+                    (*source_files)["n-gpu-layers"] = source_path;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+    if (qualified_key == "pass.cap.joint_solver.capacity_config") {
+        return true;
+    }
+
+    const auto aliases = find_legacy_aliases_by_target(qualified_key);
+    for (const LegacyAliasEntry * alias : aliases) {
+        if (!alias || alias->legacy_key.empty() || alias->legacy_key == "-fa") {
+            continue;
+        }
+        const std::string flag = "--" + std::string(alias->legacy_key);
+        const std::string lit = format_toml_scalar_for_legacy_option(val, qualified_key);
+        if (lit.empty() && qualified_key != "obs.telemetry.slot_pool_stats_out" &&
+            qualified_key != "pass.kv.disk_spill.dir") {
+            continue;
+        }
+        if (lit.empty() && qualified_key == "obs.telemetry.slot_pool_stats_out") {
+            opts.slot_pool.stats_out = std::string();
+            return true;
+        }
+        if (lit.empty() && qualified_key == "pass.kv.disk_spill.dir") {
+            opts.kv_disk_dir = std::string();
+            return true;
+        }
+        if (opts.parse_option(flag, lit)) {
+            // Clear matching explicit-auto guard when an explicit value wins in the same layer.
+            if (qualified_key == "pass.cap.joint_solver.kv_b1_cpu_layers") opts.kv_b1_cpu_layers_auto = false;
+            else if (qualified_key == "pass.kv.warm_cache.pages") opts.kv_b3_warm_pages_auto = false;
+            else if (qualified_key == "pass.kv.tiered_m3.hot_pages") opts.kv_b3_hot_pages_auto = false;
+            else if (qualified_key == "pass.kv.streaming_qsa.cs_tokens") opts.kv_streaming_cs_tokens_auto = false;
+            else if (qualified_key == "pass.moe.paged_pool.slot_pool") opts.slot_pool_auto = false;
+            else if (qualified_key == "pass.guard.hw_compat.uma_host_hs") opts.hetero_uma_host_hs_auto = false;
+            else if (qualified_key == "pass.io.storage_engine.prefetch_direct") opts.prefetch_direct_auto = false;
+            else if (qualified_key == "pass.kv.disk_spill.direct_io") opts.kv_spill_direct_io_auto = false;
+            else if (qualified_key == "pass.kv.streaming_qsa.mode") opts.kv_streaming_auto = false;
+            if (source_files && !source_path.empty()) {
+                std::string canon(canonical_config_key(flag));
+                if (canon.size() >= 2u && canon[0] == '-' && canon[1] == '-') {
+                    canon.erase(0u, 2u);
+                }
+                (*source_files)[std::move(canon)] = source_path;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+void apply_pass_directive_to_options(PassId pass_id,
+                                     bool is_enable,
+                                     RuntimeOptions & opts,
+                                     std::unordered_map<std::string, std::string> * source_files,
+                                     const std::string & source_path) {
+    auto record_src = [&](const char * canon_key) {
+        if (source_files && !source_path.empty()) {
+            (*source_files)[canon_key] = source_path;
+        }
+    };
+    switch (pass_id) {
+        case PassId::MoePagedPool:
+            opts.scattered.ppr_experts.set_value(is_enable);
+            break;
+        case PassId::MoeColdCpu:
+            opts.hetero_cold_cpu = is_enable ? HeteroColdCpuMode::always_on : HeteroColdCpuMode::off;
+            record_src("hetero-cold-cpu");
+            break;
+        case PassId::MoeAsyncPipeline:
+            if (!is_enable) {
+                opts.async_overlap = AsyncOverlapMode::off;
+                record_src("async-overlap");
+            } else if (!opts.async_overlap.has_value() || *opts.async_overlap == AsyncOverlapMode::off) {
+                opts.async_overlap = AsyncOverlapMode::auto_select;
+                record_src("async-overlap");
+            }
+            break;
+        case PassId::SchedSlotBatching:
+            opts.slot_sched_expert_aware = is_enable ? "on" : "off";
+            record_src("slot-sched-expert-aware");
+            break;
+        case PassId::SpecAutoSelect:
+            if (!is_enable) {
+                opts.spec_auto = "off";
+                record_src("spec-auto");
+            } else if (!opts.spec_auto.has_value() || *opts.spec_auto == "off") {
+                opts.spec_auto = "auto";
+                record_src("spec-auto");
+            }
+            break;
+        case PassId::SpecRuntimeControl:
+            if (!is_enable) {
+                opts.spec_concurrency_gate = "off";
+                opts.spec_adaptive_d = "off";
+                record_src("spec-concurrency-gate");
+                record_src("spec-adaptive-d");
+            } else if (!opts.spec_concurrency_gate.has_value() || *opts.spec_concurrency_gate == "off") {
+                opts.spec_concurrency_gate = "auto";
+                record_src("spec-concurrency-gate");
+            }
+            break;
+        case PassId::KvElasticTail:
+            opts.kv_elastic_borrow = is_enable ? ElasticKvBorrowMode::on : ElasticKvBorrowMode::off;
+            record_src("kv-elastic-borrow");
+            break;
+        case PassId::KvStreamingQsa:
+            opts.kv_streaming = is_enable;
+            opts.kv_streaming_auto = false;
+            record_src("kv-streaming");
+            break;
+        case PassId::KvTieredM3:
+            if (is_enable) {
+                if (!opts.kv_offload_mode.has_value() || *opts.kv_offload_mode == KvOffloadMode::tier_a) {
+                    opts.kv_offload_mode = KvOffloadMode::b2_paged;
+                    record_src("kv-offload-mode");
+                }
+            } else {
+                opts.kv_offload_mode = KvOffloadMode::tier_a;
+                opts.kv_b2_sparse = false;
+                opts.kv_b3_cold_dtype = KvB3ColdDtype::off;
+                opts.kv_b3_warm_pages = 0u;
+                opts.kv_b3_warm_lag1 = false;
+                record_src("kv-offload-mode");
+                record_src("kv-b2-sparse");
+                record_src("kv-b3-cold-dtype");
+                record_src("kv-b3-warm-pages");
+                record_src("kv-b3-warm-lag1");
+            }
+            break;
+        case PassId::KvWarmCache:
+            if (!is_enable) {
+                opts.kv_b3_warm_pages = 0u;
+                opts.kv_b3_warm_lag1 = false;
+                record_src("kv-b3-warm-pages");
+                record_src("kv-b3-warm-lag1");
+            }
+            break;
+        case PassId::KvDiskSpill:
+            if (!is_enable) {
+                opts.kv_disk_dir = std::string();
+                record_src("kv-disk-dir");
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+void project_match_table_to_profile_spec(const TomlDocument & doc, ProfileMatchSpec & spec) {
+    spec = ProfileMatchSpec{};
+    spec.source_file = doc.source_path;
+    const auto it = doc.tables.find("match");
+    if (it == doc.tables.end()) {
+        return;
+    }
+    for (const auto & kv : it->second) {
+        const std::string & k = kv.first;
+        const TomlValue & v = kv.second.value;
+        if (k == "arch" && std::holds_alternative<std::string>(v)) {
+            const std::string & s = std::get<std::string>(v);
+            if (s != "*") {
+                spec.arch = s;
+            }
+        } else if (k == "layers" && std::holds_alternative<std::int64_t>(v)) {
+            const auto n = std::get<std::int64_t>(v);
+            if (n > 0) spec.layers = static_cast<std::size_t>(n);
+        } else if (k == "experts" && std::holds_alternative<std::int64_t>(v)) {
+            const auto n = std::get<std::int64_t>(v);
+            if (n >= 0) spec.experts = static_cast<std::size_t>(n);
+        } else if (k == "topk" && std::holds_alternative<std::int64_t>(v)) {
+            const auto n = std::get<std::int64_t>(v);
+            if (n >= 0) spec.top_k = static_cast<std::size_t>(n);
+        } else if (k == "backend" && std::holds_alternative<std::string>(v)) {
+            spec.backend = parse_config_backend_preference("[match].backend", std::get<std::string>(v), false);
+        } else if (k == "topology" && std::holds_alternative<std::string>(v)) {
+            const std::string & s = std::get<std::string>(v);
+            if (s == "weak_igpu") {
+                spec.topology = DeviceTopologyClass::weak_igpu;
+            } else {
+                spec.topology = parse_device_topology_class(s);
+            }
+        } else if (k == "os" && std::holds_alternative<std::string>(v)) {
+            spec.os = parse_config_match_os("[match].os", std::get<std::string>(v));
+        } else if (k == "env" && std::holds_alternative<std::string>(v)) {
+            const std::string & s = std::get<std::string>(v);
+            if (s == "cpu") {
+                spec.env_class = EnvClass::cpu_fallback;
+            } else {
+                spec.env_class = parse_config_env_class("[match].env", s);
+            }
+        }
+    }
+}
+
+void project_toml_document_to_layered_options(const TomlDocument & doc,
+                                              LayeredRuntimeOptions & target,
+                                              ProfileMatchSpec * match_out) {
+    if (match_out != nullptr) {
+        project_match_table_to_profile_spec(doc, *match_out);
+    }
+
+    // 1. Project [plan] directives & preset base first (so explicit [pass.*] overrides win).
+    if (const auto plan_it = doc.tables.find("plan"); plan_it != doc.tables.end()) {
+        const auto & ptbl = plan_it->second;
+        const auto em_it = ptbl.find("entry_mode");
+        const auto ep_it = ptbl.find("entry_pass");
+        const bool has_em = (em_it != ptbl.end() && std::holds_alternative<std::string>(em_it->second.value));
+        const bool has_ep = (ep_it != ptbl.end() && std::holds_alternative<std::string>(ep_it->second.value));
+        if (has_em) {
+            const std::string & em = std::get<std::string>(em_it->second.value);
+            target.options.entry_mode = em;
+            target.source_files["entry-mode"] = doc.source_path;
+            if (!has_ep) {
+                target.options.entry_pass = (em == "manual") ? "entry.manual" : "entry.auto";
+                target.source_files["entry-pass"] = doc.source_path;
+            }
+        }
+        if (has_ep) {
+            const std::string & ep = std::get<std::string>(ep_it->second.value);
+            target.options.entry_pass = ep;
+            target.source_files["entry-pass"] = doc.source_path;
+            if (!has_em) {
+                target.options.entry_mode = (ep == "entry.manual") ? "manual" : "auto";
+                target.source_files["entry-mode"] = doc.source_path;
+            }
+        }
+        if (const auto ao_it = ptbl.find("auto_opt");
+            ao_it != ptbl.end() && std::holds_alternative<std::string>(ao_it->second.value)) {
+            const std::string & s = std::get<std::string>(ao_it->second.value);
+            target.options.auto_opt = parse_config_auto_opt("[plan].auto_opt", s);
+            target.source_files["auto-opt"] = doc.source_path;
+        }
+        if (const auto se_it = ptbl.find("strict_exact");
+            se_it != ptbl.end() && std::holds_alternative<bool>(se_it->second.value)) {
+            target.options.strict_exact = std::get<bool>(se_it->second.value);
+            target.source_files["strict-exact"] = doc.source_path;
+        }
+        if (const auto p_it = ptbl.find("passes");
+            p_it != ptbl.end() && std::holds_alternative<std::vector<std::string>>(p_it->second.value)) {
+            for (const std::string & tok : std::get<std::vector<std::string>>(p_it->second.value)) {
+                if (tok == "exact") {
+                    target.options.ppr_preset = PprPresetMode::exact;
+                    target.options.plan_base_token = "exact";
+                    target.source_files["ppr-preset"] = doc.source_path;
+                    target.source_files["plan-base"] = doc.source_path;
+                } else if (tok == "balanced") {
+                    target.options.ppr_preset = PprPresetMode::balanced;
+                    target.options.plan_base_token = "balanced";
+                    target.source_files["ppr-preset"] = doc.source_path;
+                    target.source_files["plan-base"] = doc.source_path;
+                } else if (tok == "throughput") {
+                    target.options.ppr_preset = PprPresetMode::throughput;
+                    target.options.plan_base_token = "throughput";
+                    target.source_files["ppr-preset"] = doc.source_path;
+                    target.source_files["plan-base"] = doc.source_path;
+                } else if (tok == "none") {
+                    target.options.ppr_preset = PprPresetMode::none;
+                    target.options.plan_base_token = "none";
+                    target.source_files["ppr-preset"] = doc.source_path;
+                    target.source_files["plan-base"] = doc.source_path;
+                } else if (tok == "auto") {
+                    target.options.ppr_preset = PprPresetMode::none;
+                    target.options.plan_base_token = "auto";
+                    target.source_files["ppr-preset"] = doc.source_path;
+                    target.source_files["plan-base"] = doc.source_path;
+                } else if (!tok.empty() && (tok[0] == '+' || tok[0] == '-')) {
+                    const bool is_en = (tok[0] == '+');
+                    if (const auto pid = parse_pass_id(std::string_view(tok).substr(1u))) {
+                        apply_pass_directive_to_options(
+                            *pid, is_en, target.options, &target.source_files, doc.source_path);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Project all [pass.*] and [obs.telemetry] keys deterministically.
+    std::vector<std::string> sorted_tables;
+    sorted_tables.reserve(doc.tables.size());
+    for (const auto & tkv : doc.tables) {
+        if (tkv.first != "match" && tkv.first != "plan") {
+            sorted_tables.push_back(tkv.first);
+        }
+    }
+    std::sort(sorted_tables.begin(), sorted_tables.end());
+    for (const std::string & tname : sorted_tables) {
+        const auto & tbl = doc.tables.at(tname);
+        std::vector<std::string> keys;
+        keys.reserve(tbl.size());
+        for (const auto & kv : tbl) {
+            keys.push_back(kv.first);
+        }
+        std::sort(keys.begin(), keys.end());
+        for (const std::string & k : keys) {
+            const std::string qk = tname + "." + k;
+            project_canonical_kv_to_options(
+                qk, tbl.at(k).value, target.options, &target.source_files, doc.source_path);
+        }
+    }
+}
+
+void project_cli_passes_to_runtime_options(const CliPassesParseResult & parsed,
+                                           RuntimeOptions & cli_opts) {
+    if (parsed.meta_preset_base == "exact") {
+        cli_opts.ppr_preset = PprPresetMode::exact;
+        cli_opts.plan_base_token = "exact";
+    } else if (parsed.meta_preset_base == "balanced") {
+        cli_opts.ppr_preset = PprPresetMode::balanced;
+        cli_opts.plan_base_token = "balanced";
+    } else if (parsed.meta_preset_base == "throughput") {
+        cli_opts.ppr_preset = PprPresetMode::throughput;
+        cli_opts.plan_base_token = "throughput";
+    } else if (parsed.meta_preset_base == "none") {
+        cli_opts.ppr_preset = PprPresetMode::none;
+        cli_opts.plan_base_token = "none";
+    } else if (parsed.meta_preset_base == "auto") {
+        cli_opts.ppr_preset = PprPresetMode::none;
+        cli_opts.plan_base_token = "auto";
+    }
+    for (const auto & dir : parsed.directives) {
+        apply_pass_directive_to_options(dir.pass_id, dir.is_enable, cli_opts, nullptr, "");
+        const std::string table = std::string("pass.") + pass_id_name(dir.pass_id);
+        for (const auto & tun : dir.tunings) {
+            project_canonical_kv_to_options(
+                table + "." + tun.key, tun.value, cli_opts, nullptr, "");
+        }
+    }
+}
+
+std::string first_error_diagnostic_message(const std::vector<ParseDiagnostic> & diags) {
+    for (const auto & d : diags) {
+        if (!d.is_warning) {
+            return format_parse_diagnostic(d);
+        }
+    }
+    return "configuration validation failed";
+}
+
+std::mutex & process_policy_state_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+std::vector<std::string> & process_trusted_host_policy_files_store() {
+    static std::vector<std::string> files;
+    return files;
+}
+
+std::optional<std::string> & process_system_policy_override_store() {
+    static std::optional<std::string> path_override;
+    return path_override;
+}
+
+bool has_forbidden_cfg_policy_extension(std::string_view path) noexcept {
+    if (path.size() < 4u) {
+        return false;
+    }
+    const std::string_view tail = path.substr(path.size() - 4u);
+    auto eq_ci = [](char a, char b) noexcept -> bool {
+        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+        return a == b;
+    };
+    return tail[0] == '.' && eq_ci(tail[1], 'c') && eq_ci(tail[2], 'f') && eq_ci(tail[3], 'g');
+}
+
+} // namespace
+
+void set_process_trusted_host_policy_files(std::vector<std::string> paths) {
+    std::lock_guard<std::mutex> lk(process_policy_state_mutex());
+    process_trusted_host_policy_files_store() = std::move(paths);
+}
+
+std::vector<std::string> get_process_trusted_host_policy_files() {
+    std::lock_guard<std::mutex> lk(process_policy_state_mutex());
+    return process_trusted_host_policy_files_store();
+}
+
+void set_process_system_policy_path_override(std::optional<std::string> path_override) {
+    std::lock_guard<std::mutex> lk(process_policy_state_mutex());
+    process_system_policy_override_store() = std::move(path_override);
+}
+
+std::optional<std::string> get_process_system_policy_path_override() {
+    std::lock_guard<std::mutex> lk(process_policy_state_mutex());
+    return process_system_policy_override_store();
+}
+
+bool load_policy_files_into_merge_input(const PolicyLoadOptions & opts,
+                                        ConfigMergeInput & mi,
+                                        std::vector<ParseDiagnostic> & diags) {
+    auto check_extension_ok = [&](const std::string & ppath) -> bool {
+        if (has_forbidden_cfg_policy_extension(ppath)) {
+            diags.push_back(ParseDiagnostic{
+                ppath, 0u, 0u, "policy_invalid_extension",
+                "flat .cfg policy files are rejected ('" + ppath + "'); policy files must use strict .toml",
+                false});
+            return false;
+        }
+        return true;
+    };
+
+    // 1. Default system policy (e.g. /etc/ppr/policy.toml or <SysDrive>\ProgramData\ppr\policy.toml).
+    //    TrustedSystem ONLY when OS-level path/ownership/permission verification succeeds.
+    std::string sys_policy_path;
+    if (opts.system_policy_path_override.has_value()) {
+        sys_policy_path = *opts.system_policy_path_override;
+    } else if (const auto proc_ov = get_process_system_policy_path_override(); proc_ov.has_value()) {
+        sys_policy_path = *proc_ov;
+    } else {
+        sys_policy_path = default_system_policy_path();
+    }
+
+    if (!sys_policy_path.empty()) {
+        std::error_code ec;
+        const std::filesystem::file_status st = std::filesystem::symlink_status(sys_policy_path, ec);
+        if (ec) {
+            if (ec != std::errc::no_such_file_or_directory) {
+                diags.push_back(ParseDiagnostic{
+                    sys_policy_path, 0u, 0u, "policy_system_stat_failed",
+                    "failed to inspect system policy file '" + sys_policy_path + "': " + ec.message(),
+                    false});
+                return false;
+            }
+        } else if (std::filesystem::exists(st) || std::filesystem::is_symlink(st)) {
+            if (!check_extension_ok(sys_policy_path)) {
+                return false;
+            }
+            std::string raw_text;
+            PolicySourceTrust trust = PolicySourceTrust::UntrustedUser;
+            std::string trust_reason;
+            if (!read_policy_file_with_trust_check(sys_policy_path, raw_text, trust, &trust_reason)) {
+                diags.push_back(ParseDiagnostic{
+                    sys_policy_path, 0u, 0u, "io_error",
+                    "failed to open or read system policy file '" + sys_policy_path + "' (" + trust_reason + ")",
+                    false});
+                return false;
+            }
+            if (trust != PolicySourceTrust::TrustedSystem) {
+                diags.push_back(ParseDiagnostic{
+                    sys_policy_path, 0u, 0u, "system_policy_untrusted_tighten_only",
+                    "system policy file '" + sys_policy_path + "' failed OS trust check (" +
+                        trust_reason + "); applying as tighten-only UntrustedUser",
+                    true});
+                trust = PolicySourceTrust::UntrustedUser;
+            }
+            TomlDocument doc{};
+            if (!parse_config_text(raw_text, sys_policy_path, ConfigFormat::StrictToml, doc, diags)) {
+                return false;
+            }
+            mi.policy_docs.push_back(PolicyFileInput{std::move(doc), trust, sys_policy_path});
+        }
+    }
+
+    // 2. Trusted host-passed policy files (controlled host/router API only; never populated by CLI flags).
+    std::vector<std::string> host_files = get_process_trusted_host_policy_files();
+    for (const auto & p : opts.trusted_host_policy_files) {
+        if (std::find(host_files.begin(), host_files.end(), p) == host_files.end()) {
+            host_files.push_back(p);
+        }
+    }
+    for (const std::string & ppath : host_files) {
+        if (!check_extension_ok(ppath)) {
+            return false;
+        }
+        std::string raw_text;
+        PolicySourceTrust file_trust = PolicySourceTrust::UntrustedUser;
+        std::string trust_reason;
+        if (!read_policy_file_with_trust_check(ppath, raw_text, file_trust, &trust_reason)) {
+            diags.push_back(ParseDiagnostic{
+                ppath, 0u, 0u, "io_error",
+                "failed to open trusted host policy file '" + ppath + "'",
+                false});
+            return false;
+        }
+        TomlDocument doc{};
+        if (!parse_config_text(raw_text, ppath, ConfigFormat::StrictToml, doc, diags)) {
+            return false;
+        }
+        mi.policy_docs.push_back(PolicyFileInput{std::move(doc), PolicySourceTrust::TrustedHost, ppath});
+    }
+
+    // 3. Unprivileged CLI --ppr-policy-file entries: ALWAYS forced to PolicySourceTrust::UntrustedUser
+    //    (strictly tighten-only regardless of file ownership or permissions!).
+    for (const std::string & ppath : opts.cli_policy_files) {
+        if (!check_extension_ok(ppath)) {
+            return false;
+        }
+        std::string raw_text;
+        PolicySourceTrust unused_trust = PolicySourceTrust::UntrustedUser;
+        std::string trust_reason;
+        if (!read_policy_file_with_trust_check(ppath, raw_text, unused_trust, &trust_reason)) {
+            diags.push_back(ParseDiagnostic{
+                ppath, 0u, 0u, "io_error",
+                "failed to open policy file '" + ppath + "'",
+                false});
+            return false;
+        }
+        TomlDocument doc{};
+        if (!parse_config_text(raw_text, ppath, ConfigFormat::StrictToml, doc, diags)) {
+            return false;
+        }
+        mi.policy_docs.push_back(PolicyFileInput{std::move(doc), PolicySourceTrust::UntrustedUser, ppath});
+    }
+    return true;
+}
+
+ResolvedDesktopVramGuard resolve_authorized_device_desktop_guard(
+    const ResolvedRuntimeConfig & rt_cfg,
+    const DeviceInfo & dev_info,
+    const DeviceDisplayProbe & dev_probe,
+    std::int32_t logical_device_idx,
+    std::uint64_t custom_headroom_bytes,
+    std::optional<std::uint64_t> * out_authorized_uma_cap_d,
+    std::optional<std::uint64_t> * out_uma_reserved_floor,
+    AuthorizedDeviceBudgetSnapshot * out_budget_snapshot) {
+    if (out_authorized_uma_cap_d) {
+        out_authorized_uma_cap_d->reset();
+    }
+    if (out_uma_reserved_floor) {
+        out_uma_reserved_floor->reset();
+    }
+    if (out_budget_snapshot) {
+        *out_budget_snapshot = AuthorizedDeviceBudgetSnapshot{};
+    }
+    if (!rt_cfg.has_authorized_desktop_policy) {
+        return resolve_device_desktop_vram_guard(rt_cfg.desktop_vram_guard, dev_probe, custom_headroom_bytes);
+    }
+
+    const std::string probe_cid = !dev_probe.stable_device_id.empty()
+        ? canonicalize_stable_device_id(dev_probe.stable_device_id)
+        : canonicalize_stable_device_id(dev_info.pci_bus_id);
+
+    const ResolvedRuntimeConfig::AuthorizedDeviceGuard * matched = nullptr;
+    if (!probe_cid.empty()) {
+        // Strict stable_device_id matching: when queried device carries a non-empty stable ID,
+        // NEVER fall back to logical device_idx matching (prevents stale headless authorization
+        // from migrating onto a hotplugged/reordered active display GPU!).
+        for (const auto & entry : rt_cfg.authorized_device_guards) {
+            if (!entry.stable_device_id.empty() &&
+                stable_device_ids_match(entry.stable_device_id, probe_cid)) {
+                matched = &entry;
+                break;
+            }
+        }
+    } else if (logical_device_idx >= 0) {
+        // Only fall back to logical index when BOTH sides genuinely lack a stable_device_id.
+        for (const auto & entry : rt_cfg.authorized_device_guards) {
+            if (entry.stable_device_id.empty() && entry.device_idx == logical_device_idx) {
+                matched = &entry;
+                break;
+            }
+        }
+    }
+    if (!matched) {
+        // Conservative fallback under active policy: never allow unverified raw off on Active/Unknown devices.
+        const DesktopVramGuardMode safe_mode =
+            (rt_cfg.desktop_vram_guard == DesktopVramGuardMode::off && dev_probe.requires_default_protection())
+                ? DesktopVramGuardMode::auto_detect
+                : rt_cfg.desktop_vram_guard;
+        return resolve_device_desktop_vram_guard(safe_mode, dev_probe, custom_headroom_bytes);
+    }
+
+    if (out_budget_snapshot) {
+        out_budget_snapshot->matched = true;
+        out_budget_snapshot->mem_pool_id = matched->mem_pool_id;
+        out_budget_snapshot->is_unified_memory = matched->is_unified_memory;
+        out_budget_snapshot->has_authorized_pool_cap_d = matched->has_authorized_pool_cap_d;
+        out_budget_snapshot->authorized_pool_cap_d_bytes = matched->authorized_pool_cap_d_bytes;
+        out_budget_snapshot->authorized_device_cap_d_bytes = matched->authorized_device_cap_d_bytes;
+        out_budget_snapshot->pool_committed_bytes = matched->pool_committed_bytes;
+        out_budget_snapshot->pool_remaining_bytes = matched->pool_remaining_bytes;
+        out_budget_snapshot->uma_reserved_floor_bytes = matched->uma_reserved_floor_bytes;
+        out_budget_snapshot->cgroup_reserved_floor_bytes = matched->cgroup_reserved_floor_bytes;
+        out_budget_snapshot->sample_epoch = matched->sample_epoch;
+        out_budget_snapshot->explicit_max_pct = matched->explicit_max_pct;
+        out_budget_snapshot->model_weights_already_in_baseline = matched->model_weights_already_in_baseline;
+    }
+
+    if (matched->is_unified_memory && matched->has_authorized_pool_cap_d) {
+        if (out_authorized_uma_cap_d) {
+            *out_authorized_uma_cap_d = matched->authorized_pool_cap_d_bytes;
+        }
+        if (out_uma_reserved_floor) {
+            // Preserve exact domain-separated host vs. cgroup reserve protection for 4-argument
+            // compute_uma_post_model_remaining_bytes() callers when running under an active cgroup limit.
+            std::uint64_t eff_floor = matched->uma_reserved_floor_bytes;
+            if (matched->cgroup_reserved_floor_bytes.has_value()) {
+                const HostMemory live_host = inspect_host_memory();
+                if (live_host.cgroup_available.has_value()) {
+                    const std::uint64_t h_avail = live_host.available.value_or(0ULL);
+                    const std::uint64_t c_avail = *live_host.cgroup_available;
+                    const std::uint64_t h_rem = (h_avail > matched->uma_reserved_floor_bytes)
+                        ? (h_avail - matched->uma_reserved_floor_bytes)
+                        : 0ULL;
+                    const std::uint64_t c_rem = (c_avail > *matched->cgroup_reserved_floor_bytes)
+                        ? (c_avail - *matched->cgroup_reserved_floor_bytes)
+                        : 0ULL;
+                    const std::uint64_t min_avail = (h_avail > 0ULL) ? std::min(h_avail, c_avail) : c_avail;
+                    const std::uint64_t min_rem = (h_avail > 0ULL) ? std::min(h_rem, c_rem) : c_rem;
+                    eff_floor = (min_avail > min_rem) ? (min_avail - min_rem) : 0ULL;
+                }
+            }
+            *out_uma_reserved_floor = eff_floor;
+        }
+    }
+
+    const DesktopVramGuardMode effective_mode = matched->gui_delta_active
+        ? DesktopVramGuardMode::always_on
+        : DesktopVramGuardMode::off;
+    const std::uint64_t eff_custom = (custom_headroom_bytes > 0ULL)
+        ? custom_headroom_bytes
+        : (matched->gui_delta_active && matched->gui_delta_bytes > 0ULL ? matched->gui_delta_bytes : 0ULL);
+    return resolve_device_desktop_vram_guard(effective_mode, dev_probe, eff_custom);
+}
+
+bool materialize_runtime_layers_for_snapshot(RuntimeConfigLayers & layers,
+                                             const MatchSnapshot & snapshot,
+                                             std::vector<ParseDiagnostic> * out_diags) {
+    std::vector<ParseDiagnostic> local_diags;
+    std::vector<ParseDiagnostic> & diags = out_diags ? *out_diags : local_diags;
+
+    // Recompute syntax mode strictly from CLI --ppr-passes/--ppr-entry-mode/--ppr-entry-pass,
+    // explicit --config files, and MATCHED --config-dir files (never from skipped directory entries).
+    layers.has_toml_or_pass_syntax =
+        layers.cli_passes_expr.has_value() ||
+        layers.cli_entry_mode.has_value() ||
+        layers.cli_entry_pass.has_value();
+    layers.has_deferred_config_dir_matches = false;
+
+    ConfigMergeInput mi{};
+    mi.explicit_match_snapshot = snapshot;
+    mi.env_vars = collect_runtime_ppr_env_map();
+    mi.cli_passes_expr = layers.cli_passes_expr;
+    mi.cli_entry_mode = layers.cli_entry_mode;
+    mi.cli_entry_pass = layers.cli_entry_pass;
+    mi.cli_legacy_options = layers.cli_legacy_options;
+    mi.legacy_entrypoint_compat = !layers.has_toml_or_pass_syntax;
+
+    layers.config_dir = LayeredRuntimeOptions{};
+    layers.rule_load = LayeredRuntimeOptions{};
+    layers.config_dir_skipped_files.clear();
+    layers.config_warnings.clear();
+    layers.loaded_files.clear();
+
+    // 0. Load default system policy, controlled trusted-host policies, and unprivileged CLI policies.
+    PolicyLoadOptions pol_opts{};
+    pol_opts.cli_policy_files = layers.policy_file_paths;
+    pol_opts.trusted_host_policy_files = layers.trusted_host_policy_files;
+    pol_opts.system_policy_path_override = layers.system_policy_path_override;
+    if (!load_policy_files_into_merge_input(pol_opts, mi, diags)) {
+        return false;
+    }
+
+    // 1. Evaluate --config-dir once against the frozen MatchSnapshot:
+    //    matching files merge in strict ASCII lex order; non-matching files skip with audit reason.
+    if (!layers.config_dir_path.empty()) {
+        ConfigDirLoadResult dir_res{};
+        if (!load_config_dir(layers.config_dir_path, snapshot, dir_res, diags)) {
+            return false;
+        }
+        for (const auto & a : dir_res.audit) {
+            if (!a.matched) {
+                layers.config_dir_skipped_files.push_back(a.path + ": " + a.skip_reason);
+            } else {
+                layers.loaded_files.push_back(a.path);
+            }
+        }
+        for (const auto & doc : dir_res.matched_docs) {
+            if (doc.detected_format == ConfigFormat::StrictToml) {
+                layers.has_toml_or_pass_syntax = true;
+                mi.legacy_entrypoint_compat = false;
+                project_toml_document_to_layered_options(doc, layers.config_dir, nullptr);
+            } else {
+                load_config_file(doc.source_path, [&](std::string_view k, std::string_view v) {
+                    return layers.config_dir.parse_option_from_file(k, v, doc.source_path);
+                }, nullptr);
+            }
+        }
+        mi.config_dir_docs = std::move(dir_res.matched_docs);
+        mi.config_dir_skipped_files = layers.config_dir_skipped_files;
+    }
+
+    // 2. Load explicit --config files (fail-closed on any [match] mismatch against snapshot).
+    layers.files = LayeredRuntimeOptions{};
+    layers.profile_matches.clear();
+    for (const std::string & fstr : layers.explicit_config_paths) {
+        TomlDocument doc{};
+        if (!parse_config_file(fstr, doc, diags)) {
+            return false;
+        }
+        ProfileMatchSpec match_spec{};
+        if (doc.detected_format == ConfigFormat::StrictToml) {
+            layers.has_toml_or_pass_syntax = true;
+            mi.legacy_entrypoint_compat = false;
+            project_toml_document_to_layered_options(doc, layers.files, &match_spec);
+        } else {
+            load_config_file(fstr, [&](std::string_view k, std::string_view v) {
+                return layers.files.parse_option_from_file(k, v, fstr);
+            }, &match_spec);
+        }
+        if (!match_spec.empty()) {
+            layers.profile_matches.push_back(std::move(match_spec));
+        }
+        layers.loaded_files.push_back(fstr);
+        mi.explicit_config_docs.push_back(std::move(doc));
+    }
+
+    // 3. Re-project CLI legacy options, --ppr-passes, and entry flags cleanly (prevents stale state across reloads).
+    if (!layers.cli_legacy_options.empty() || layers.cli_passes_expr.has_value() ||
+        layers.cli_entry_mode.has_value() || layers.cli_entry_pass.has_value()) {
+        layers.cli = RuntimeOptions{};
+        for (const auto & kv : layers.cli_legacy_options) {
+            (void) layers.cli.parse_option(kv.first, kv.second);
+        }
+        if (layers.cli_passes_expr.has_value()) {
+            CliPassesParseResult parsed_passes{};
+            if (!parse_cli_passes_shortcut(*layers.cli_passes_expr, parsed_passes, diags)) {
+                return false;
+            }
+            project_cli_passes_to_runtime_options(parsed_passes, layers.cli);
+        }
+        if (layers.cli_entry_mode.has_value()) {
+            layers.cli.entry_mode = layers.cli_entry_mode;
+        }
+        if (layers.cli_entry_pass.has_value()) {
+            layers.cli.entry_pass = layers.cli_entry_pass;
+        }
+    }
+
+    // 4. Run unified multi-layer precedence merge into authoritative RequestedConfig.
+    auto req = std::make_shared<RequestedConfig>();
+    if (!merge_config_layers(mi, *req, diags)) {
+        return false;
+    }
+    if (layers.hot_switch_api_cli_explicit) {
+        req->hot_switch_api = layers.hot_switch_api_cli;
+        req->hot_switch_api_explicit = true;
+        req->hot_switch_api_source = ValueSource::Cli;
+    }
+    if (layers.hot_switch_api_startup_decided) {
+        const bool merged_hs = req->hot_switch_api;
+        if (merged_hs != layers.hot_switch_api_routes_mounted) {
+            if (merged_hs && !layers.hot_switch_api_routes_mounted) {
+                layers.config_warnings.push_back(
+                    "[ppr-cfg] [plan].hot_switch_api = true matched only in a deferred --config-dir [match] file "
+                    "after HTTP bind; /ppr/v1/* routes remain unmounted (process-level startup option)");
+            } else {
+                layers.config_warnings.push_back(
+                    "[ppr-cfg] [plan].hot_switch_api = false in a deferred --config-dir [match] file "
+                    "cannot unmount already-bound /ppr/v1/* routes (process-level startup option)");
+            }
+            req->hot_switch_api = layers.hot_switch_api_routes_mounted;
+        }
+    }
+    for (const auto & d : diags) {
+        if (d.is_warning) {
+            layers.config_warnings.push_back(format_parse_diagnostic(d));
+        }
+    }
+    layers.requested_config = std::move(req);
+    return true;
+}
+
+bool project_load_rules_to_runtime_layers(const RequestedConfig & effective_req,
+                                          RuntimeConfigLayers & layers) {
+    layers.rule_load = LayeredRuntimeOptions{};
+    LayeredRuntimeOptions rule_layer{};
+    bool projected_any = false;
+
+    // 1. Project load-stage pass enable/disable directives first (sorted by PassId via std::map).
+    for (const auto & kv : effective_req.pass_directive_provenance) {
+        if (kv.second.source != ValueSource::RuleLoad) {
+            continue;
+        }
+        apply_pass_directive_to_options(
+            kv.first, kv.second.is_enable, rule_layer.options,
+            &rule_layer.source_files, kv.second.source_file);
+        projected_any = true;
+    }
+
+    // 2. Index exact typed TomlValue entries from compiled load-stage rules so [rule.set.*]
+    //    assignments project with exact types (Int64, Float64, Bool, ByteSize, Lists, etc.).
+    std::map<std::pair<std::string, std::string>, const TomlValue *> rule_values;
+    for (const auto & r : effective_req.rules) {
+        if (r.stage != RuleStage::Load) {
+            continue;
+        }
+        const std::string tag = "rule:" + r.name;
+        for (const auto & sp : r.set_params) {
+            const std::string qk = "pass." + sp.pass_name + "." + sp.key;
+            rule_values[{tag, qk}] = &sp.value;
+        }
+    }
+
+    std::vector<std::string> sorted_keys;
+    sorted_keys.reserve(effective_req.field_intents.size());
+    for (const auto & kv : effective_req.field_intents) {
+        if (kv.second.source == ValueSource::RuleLoad &&
+            kv.second.intent_state != ValueIntentState::Unset) {
+            sorted_keys.push_back(kv.first);
+        }
+    }
+    std::sort(sorted_keys.begin(), sorted_keys.end());
+
+    for (const std::string & qk : sorted_keys) {
+        const auto & prov = effective_req.field_intents.at(qk);
+        TomlValue fallback_val{prov.resolved_literal};
+        const TomlValue * val_ptr = &fallback_val;
+        if (const auto vit = rule_values.find({prov.reason, qk}); vit != rule_values.end()) {
+            val_ptr = vit->second;
+        }
+        if (project_canonical_kv_to_options(
+                qk, *val_ptr, rule_layer.options, &rule_layer.source_files, prov.source_file)) {
+            projected_any = true;
+        }
+    }
+
+    if (!projected_any) {
+        return false;
+    }
+
+    // Store RuleLoad in its dedicated layer (Default < AutoPreset < Env < RuleLoad < ConfigDir < File < Cli)
+    // so parent-child suppression and provenance remain exact across all 7 precedence layers.
+    layers.rule_load = std::move(rule_layer);
+    return true;
+}
+
+bool is_hot_switch_api_enabled(const RuntimeConfigLayers & layers) noexcept {
+    if (layers.hot_switch_api_cli_explicit) {
+        return layers.hot_switch_api_cli;
+    }
+    return layers.requested_config != nullptr && layers.requested_config->hot_switch_api;
 }
 
 ResolvedRuntimeConfig resolve_server_runtime_config(const AutoPresetContext & auto_ctx,
@@ -3662,6 +6010,7 @@ PprCliPreprocessResult preprocess_ppr_cli_args(int argc, char ** argv, bool appl
     bool has_cli_preset = false;
     std::string cli_preset;
     std::vector<std::string> config_files;
+    std::vector<std::string> policy_files;
     std::string config_dir;
     bool has_cli_slot_sched = false;
     std::string cli_slot_sched;
@@ -3673,6 +6022,27 @@ PprCliPreprocessResult preprocess_ppr_cli_args(int argc, char ** argv, bool appl
     std::string cli_spec_concurrency_gate;
     bool has_cli_mixed_batch_prefill_cap = false;
     std::string cli_mixed_batch_prefill_cap;
+    bool has_cli_desktop_vram_headroom_tier = false;
+    std::string cli_desktop_vram_headroom_tier;
+    std::vector<std::string> cli_desktop_vram_headroom_tier_vals;
+    bool has_cli_profile_match_os = false;
+    std::string cli_profile_match_os;
+    std::vector<std::string> cli_profile_match_os_vals;
+    bool has_cli_passes = false;
+    std::string cli_passes;
+    bool has_cli_entry_mode = false;
+    std::string cli_entry_mode;
+    bool has_cli_entry_pass = false;
+    std::string cli_entry_pass;
+    bool has_dump_recipe = false;
+    std::string dump_recipe_path;
+    bool has_dump_plan_json = false;
+    std::string dump_plan_json_path;
+    bool dry_run = false;
+    bool has_cli_hot_switch_api = false;
+    bool cli_hot_switch_api = false;
+    bool has_internal_load_epoch = false;
+    std::string internal_load_epoch_str;
 
     auto extract_flag_value = [&](int & i, std::string_view arg, std::string_view name,
                                   bool & seen, std::string & dst) -> bool {
@@ -3688,6 +6058,31 @@ PprCliPreprocessResult preprocess_ppr_cli_args(int argc, char ** argv, bool appl
         if (arg.rfind(eq, 0) == 0) {
             seen = true;
             dst = std::string(arg.substr(eq.size()));
+            return true;
+        }
+        return false;
+    };
+
+    auto extract_optional_path_flag = [&](int & i, std::string_view arg, std::string_view name,
+                                          bool & seen, std::string & dst) -> bool {
+        if (arg == name) {
+            seen = true;
+            if (i + 1 < argc && argv[i + 1] != nullptr) {
+                const std::string_view next(argv[i + 1]);
+                if (next == "-" || (!next.empty() && next.front() != '-')) {
+                    dst = std::string(next);
+                    ++i;
+                    return true;
+                }
+            }
+            dst = "-";
+            return true;
+        }
+        const std::string eq = std::string(name) + "=";
+        if (arg.rfind(eq, 0) == 0) {
+            seen = true;
+            const std::string val(arg.substr(eq.size()));
+            dst = val.empty() ? "-" : val;
             return true;
         }
         return false;
@@ -3713,6 +6108,56 @@ PprCliPreprocessResult preprocess_ppr_cli_args(int argc, char ** argv, bool appl
             extract_flag_value(i, arg, "--ppr-preset", has_cli_preset, cli_preset);
             continue;
         }
+        if (arg == "--ppr-passes" || arg.rfind("--ppr-passes=", 0) == 0) {
+            extract_flag_value(i, arg, "--ppr-passes", has_cli_passes, cli_passes);
+            continue;
+        }
+        if (arg == "--ppr-entry-mode" || arg.rfind("--ppr-entry-mode=", 0) == 0) {
+            extract_flag_value(i, arg, "--ppr-entry-mode", has_cli_entry_mode, cli_entry_mode);
+            continue;
+        }
+        if (arg == "--ppr-entry-pass" || arg.rfind("--ppr-entry-pass=", 0) == 0) {
+            extract_flag_value(i, arg, "--ppr-entry-pass", has_cli_entry_pass, cli_entry_pass);
+            continue;
+        }
+        if (arg == "--ppr-dump-recipe" || arg.rfind("--ppr-dump-recipe=", 0) == 0) {
+            extract_optional_path_flag(i, arg, "--ppr-dump-recipe", has_dump_recipe, dump_recipe_path);
+            continue;
+        }
+        if (arg == "--ppr-dump-plan-json" || arg.rfind("--ppr-dump-plan-json=", 0) == 0) {
+            extract_optional_path_flag(i, arg, "--ppr-dump-plan-json", has_dump_plan_json, dump_plan_json_path);
+            continue;
+        }
+        if (arg == "--ppr-dry-run") {
+            dry_run = true;
+            continue;
+        }
+        if (arg == "--ppr-hot-switch-api") {
+            has_cli_hot_switch_api = true;
+            cli_hot_switch_api = true;
+            continue;
+        }
+        if (arg.rfind("--ppr-hot-switch-api=", 0) == 0) {
+            const std::string val(arg.substr(21));
+            has_cli_hot_switch_api = true;
+            if (val == "1" || val == "true" || val == "on") {
+                cli_hot_switch_api = true;
+            } else if (val == "0" || val == "false" || val == "off") {
+                cli_hot_switch_api = false;
+            } else {
+                throw Error(Failure::invalid_group,
+                            "invalid --ppr-hot-switch-api='" + val + "' (expected true|false|on|off|1|0)");
+            }
+            continue;
+        }
+        if (arg == "--ppr-internal-load-epoch" || arg.rfind("--ppr-internal-load-epoch=", 0) == 0) {
+            if (has_internal_load_epoch) {
+                throw Error(Failure::invalid_group,
+                            "duplicate --ppr-internal-load-epoch argument is not allowed");
+            }
+            extract_flag_value(i, arg, "--ppr-internal-load-epoch", has_internal_load_epoch, internal_load_epoch_str);
+            continue;
+        }
         if (arg == "--config" || arg.rfind("--config=", 0) == 0) {
             bool seen = false;
             std::string val;
@@ -3721,6 +6166,16 @@ PprCliPreprocessResult preprocess_ppr_cli_args(int argc, char ** argv, bool appl
                 throw Error(Failure::invalid_group, "--config requires a non-empty file path");
             }
             config_files.push_back(std::move(val));
+            continue;
+        }
+        if (arg == "--ppr-policy-file" || arg.rfind("--ppr-policy-file=", 0) == 0) {
+            bool seen = false;
+            std::string val;
+            extract_flag_value(i, arg, "--ppr-policy-file", seen, val);
+            if (val.empty()) {
+                throw Error(Failure::invalid_group, "--ppr-policy-file requires a non-empty file path");
+            }
+            policy_files.push_back(std::move(val));
             continue;
         }
         if (arg == "--config-dir" || arg.rfind("--config-dir=", 0) == 0) {
@@ -3753,6 +6208,24 @@ PprCliPreprocessResult preprocess_ppr_cli_args(int argc, char ** argv, bool appl
                                has_cli_mixed_batch_prefill_cap, cli_mixed_batch_prefill_cap);
             continue;
         }
+        if (arg == "--desktop-vram-headroom-tier" || arg.rfind("--desktop-vram-headroom-tier=", 0) == 0) {
+            bool got_val = false;
+            std::string raw_val;
+            extract_flag_value(i, arg, "--desktop-vram-headroom-tier", got_val, raw_val);
+            if (got_val) {
+                cli_desktop_vram_headroom_tier_vals.push_back(std::move(raw_val));
+            }
+            continue;
+        }
+        if (arg == "--profile-match-os" || arg.rfind("--profile-match-os=", 0) == 0) {
+            bool got_val = false;
+            std::string raw_val;
+            extract_flag_value(i, arg, "--profile-match-os", got_val, raw_val);
+            if (got_val) {
+                cli_profile_match_os_vals.push_back(std::move(raw_val));
+            }
+            continue;
+        }
         res.filtered_argv.push_back(argv[i]);
         // Skip the value token of upstream two-token flags (e.g. --alias --config, --prompt --spec-auto)
         // so arbitrary flag values are never hijacked by PPR CLI extraction.
@@ -3769,13 +6242,97 @@ PprCliPreprocessResult preprocess_ppr_cli_args(int argc, char ** argv, bool appl
     reject_retired_runtime_cli_args(argc, argv);
     reject_retired_runtime_env();
 
+    if (has_dump_recipe && has_dump_plan_json &&
+        (dump_recipe_path.empty() || dump_recipe_path == "-") &&
+        (dump_plan_json_path.empty() || dump_plan_json_path == "-")) {
+        throw Error(Failure::invalid_group,
+                    "cli_same_tier_conflict: cannot write both --ppr-dump-recipe and "
+                    "--ppr-dump-plan-json to stdout simultaneously; specify a file path for at least one");
+    }
+
     auto & layers = res.layers;
+    layers.dry_run = dry_run;
+    layers.dump_recipe_requested = has_dump_recipe;
+    layers.dump_recipe_path = dump_recipe_path;
+    layers.dump_plan_json_requested = has_dump_plan_json;
+    layers.dump_plan_json_path = dump_plan_json_path;
+    layers.hot_switch_api_cli_explicit = has_cli_hot_switch_api;
+    layers.hot_switch_api_cli = cli_hot_switch_api;
+    if (has_internal_load_epoch) {
+        if (internal_load_epoch_str.empty()) {
+            throw Error(Failure::invalid_group, "--ppr-internal-load-epoch requires a positive integer");
+        }
+        std::uint64_t parsed_epoch = 0u;
+        for (char c : internal_load_epoch_str) {
+            if (c < '0' || c > '9') {
+                throw Error(Failure::invalid_group,
+                            "invalid --ppr-internal-load-epoch='" + internal_load_epoch_str + "'");
+            }
+            const std::uint64_t digit = static_cast<std::uint64_t>(c - '0');
+            if (parsed_epoch > (std::numeric_limits<std::uint64_t>::max() - digit) / 10u) {
+                throw Error(Failure::invalid_group,
+                            "overflow in --ppr-internal-load-epoch='" + internal_load_epoch_str + "'");
+            }
+            parsed_epoch = parsed_epoch * 10u + digit;
+        }
+        if (parsed_epoch == 0u) {
+            throw Error(Failure::invalid_group, "--ppr-internal-load-epoch must be >= 1");
+        }
+        constexpr std::uint64_t kMaxSafeInternalEpoch =
+            std::numeric_limits<std::uint64_t>::max() - 1024u;
+        if (parsed_epoch >= kMaxSafeInternalEpoch) {
+            throw Error(Failure::invalid_group,
+                        "--ppr-internal-load-epoch exceeds safe monotonic headroom limit");
+        }
+        layers.internal_model_load_epoch = parsed_epoch;
+    }
+    layers.explicit_config_paths = config_files;
+    layers.policy_file_paths = policy_files;
+
+    res.dry_run = dry_run;
+    res.dump_recipe_requested = has_dump_recipe;
+    res.dump_recipe_path = dump_recipe_path;
+    res.dump_plan_json_requested = has_dump_plan_json;
+    res.dump_plan_json_path = dump_plan_json_path;
+
+    std::vector<ParseDiagnostic> diags;
+    CliPassesParseResult parsed_cli_passes{};
+    if (has_cli_passes) {
+        if (!parse_cli_passes_shortcut(cli_passes, parsed_cli_passes, diags)) {
+            throw Error(Failure::invalid_group, first_error_diagnostic_message(diags));
+        }
+        layers.cli_passes_expr = cli_passes;
+        layers.has_toml_or_pass_syntax = true;
+        res.cli_passes_expr = cli_passes;
+    }
+    if (has_cli_entry_mode) {
+        if (cli_entry_mode != "auto" && cli_entry_mode != "manual") {
+            throw Error(Failure::invalid_group,
+                        "invalid_value_type: invalid --ppr-entry-mode='" + cli_entry_mode +
+                        "' (expected auto or manual)");
+        }
+        layers.cli_entry_mode = cli_entry_mode;
+        layers.cli.entry_mode = cli_entry_mode;
+        layers.has_toml_or_pass_syntax = true;
+    }
+    if (has_cli_entry_pass) {
+        if (!is_registered_entry_pass(cli_entry_pass)) {
+            throw Error(Failure::invalid_group,
+                        "unknown_entry_pass: unrecognized --ppr-entry-pass='" + cli_entry_pass +
+                        "' (built-in entry passes: \"entry.auto\", \"entry.manual\")");
+        }
+        layers.cli_entry_pass = cli_entry_pass;
+        layers.cli.entry_pass = cli_entry_pass;
+        layers.has_toml_or_pass_syntax = true;
+    }
+
     if (has_cli_preset) {
         if (cli_preset.empty()) {
             throw Error(Failure::invalid_group,
                         "invalid --ppr-preset='' (expected exact, balanced, or throughput)");
         }
         layers.cli.ppr_preset = parse_config_ppr_preset("--ppr-preset", cli_preset);
+        layers.cli_legacy_options.emplace_back("--ppr-preset", cli_preset);
     }
     if (has_cli_slot_sched) {
         if (cli_slot_sched.empty()) {
@@ -3786,6 +6343,7 @@ PprCliPreprocessResult preprocess_ppr_cli_args(int argc, char ** argv, bool appl
             throw Error(Failure::invalid_group,
                         "invalid --slot-sched-expert-aware='" + cli_slot_sched + "'");
         }
+        layers.cli_legacy_options.emplace_back("--slot-sched-expert-aware", cli_slot_sched);
     }
     if (has_cli_pinned_sync) {
         if (cli_pinned_sync.empty()) {
@@ -3796,6 +6354,7 @@ PprCliPreprocessResult preprocess_ppr_cli_args(int argc, char ** argv, bool appl
             throw Error(Failure::invalid_group,
                         "invalid --pinned-sync='" + cli_pinned_sync + "'");
         }
+        layers.cli_legacy_options.emplace_back("--pinned-sync", cli_pinned_sync);
     }
     if (has_cli_spec_auto) {
         if (cli_spec_auto.empty()) {
@@ -3806,6 +6365,7 @@ PprCliPreprocessResult preprocess_ppr_cli_args(int argc, char ** argv, bool appl
             throw Error(Failure::invalid_group,
                         "invalid --spec-auto='" + cli_spec_auto + "'");
         }
+        layers.cli_legacy_options.emplace_back("--spec-auto", cli_spec_auto);
     }
     if (has_cli_spec_concurrency_gate) {
         if (cli_spec_concurrency_gate.empty()) {
@@ -3816,6 +6376,7 @@ PprCliPreprocessResult preprocess_ppr_cli_args(int argc, char ** argv, bool appl
             throw Error(Failure::invalid_group,
                         "invalid --spec-concurrency-gate='" + cli_spec_concurrency_gate + "'");
         }
+        layers.cli_legacy_options.emplace_back("--spec-concurrency-gate", cli_spec_concurrency_gate);
     }
     if (has_cli_mixed_batch_prefill_cap) {
         if (cli_mixed_batch_prefill_cap.empty()) {
@@ -3826,36 +6387,184 @@ PprCliPreprocessResult preprocess_ppr_cli_args(int argc, char ** argv, bool appl
             throw Error(Failure::invalid_group,
                         "invalid --mixed-batch-prefill-cap='" + cli_mixed_batch_prefill_cap + "'");
         }
+        layers.cli_legacy_options.emplace_back("--mixed-batch-prefill-cap", cli_mixed_batch_prefill_cap);
+    }
+    if (!cli_desktop_vram_headroom_tier_vals.empty()) {
+        std::string canonical_tier;
+        for (const auto & raw_val : cli_desktop_vram_headroom_tier_vals) {
+            if (raw_val.empty()) {
+                throw Error(Failure::invalid_group,
+                            "invalid --desktop-vram-headroom-tier='' (expected auto|low|medium|high)");
+            }
+            const std::string norm = parse_config_desktop_vram_headroom_tier(
+                "--desktop-vram-headroom-tier", raw_val);
+            if (canonical_tier.empty()) {
+                canonical_tier = norm;
+            } else if (canonical_tier != norm) {
+                throw Error(Failure::invalid_group,
+                            "cli_same_tier_conflict: conflicting duplicate --desktop-vram-headroom-tier values '" +
+                            canonical_tier + "' vs '" + norm + "'");
+            }
+        }
+        has_cli_desktop_vram_headroom_tier = true;
+        cli_desktop_vram_headroom_tier = canonical_tier;
+        if (!layers.cli.parse_option("--desktop-vram-headroom-tier", cli_desktop_vram_headroom_tier)) {
+            throw Error(Failure::invalid_group,
+                        "invalid --desktop-vram-headroom-tier='" + cli_desktop_vram_headroom_tier + "'");
+        }
+        layers.cli_legacy_options.emplace_back("--desktop-vram-headroom-tier", cli_desktop_vram_headroom_tier);
+    }
+    if (!cli_profile_match_os_vals.empty()) {
+        std::string canonical_os;
+        for (const auto & raw_val : cli_profile_match_os_vals) {
+            const std::string norm = parse_config_match_os("--profile-match-os", raw_val);
+            if (canonical_os.empty()) {
+                canonical_os = norm;
+            } else if (canonical_os != norm) {
+                throw Error(Failure::invalid_group,
+                            "cli_same_tier_conflict: conflicting duplicate --profile-match-os values '" +
+                            canonical_os + "' vs '" + norm + "'");
+            }
+        }
+        has_cli_profile_match_os = true;
+        cli_profile_match_os = canonical_os;
+        ProfileMatchSpec cli_os_match{};
+        cli_os_match.source_file = "<cli>";
+        parse_profile_match_option(cli_os_match, "--profile-match-os", cli_profile_match_os);
+        layers.profile_matches.push_back(std::move(cli_os_match));
+        layers.cli_legacy_options.emplace_back("--profile-match-os", cli_profile_match_os);
     }
 
-    if (!config_dir.empty()) {
-        layers.config_dir_path = config_dir;
-        for (const auto & fp : list_config_dir_files(config_dir)) {
-            const std::string fstr = fp.string();
-            ProfileMatchSpec match_spec;
-            load_config_file(fp, [&](std::string_view k, std::string_view v) {
-                return layers.config_dir.parse_option_from_file(k, v, fstr);
-            }, &match_spec);
-            if (!match_spec.empty()) {
-                layers.profile_matches.push_back(std::move(match_spec));
-            }
-            layers.loaded_files.push_back(fstr);
+    ConfigMergeInput merge_in{};
+    merge_in.env_vars = collect_runtime_ppr_env_map();
+    merge_in.cli_passes_expr = layers.cli_passes_expr;
+    merge_in.cli_entry_mode = layers.cli_entry_mode;
+    merge_in.cli_entry_pass = layers.cli_entry_pass;
+    merge_in.cli_legacy_options = layers.cli_legacy_options;
+
+    {
+        PolicyLoadOptions pol_opts{};
+        pol_opts.cli_policy_files = policy_files;
+        pol_opts.trusted_host_policy_files = layers.trusted_host_policy_files;
+        pol_opts.system_policy_path_override = layers.system_policy_path_override;
+        if (!load_policy_files_into_merge_input(pol_opts, merge_in, diags)) {
+            throw Error(Failure::invalid_group, first_error_diagnostic_message(diags));
         }
     }
+
+    // Scan --config-dir (both *.toml and *.cfg in ASCII lex order, fail-closed on symlink loops /
+    // broken symlinks / >64 files / syntax errors). Unconditional files apply immediately;
+    // conditional [match] files are deferred to each model-loading process so router parents never
+    // pre-filter --config-dir by model traits and non-matching files skip cleanly instead of failing closed.
+    if (!config_dir.empty()) {
+        layers.config_dir_path = config_dir;
+        ConfigDirLoadResult dir_res{};
+        if (!load_config_dir(config_dir, MatchSnapshot{}, dir_res, diags)) {
+            throw Error(Failure::invalid_group, first_error_diagnostic_message(diags));
+        }
+        for (const auto & a : dir_res.audit) {
+            if (!a.matched) {
+                layers.has_deferred_config_dir_matches = true;
+                layers.config_dir_skipped_files.push_back(a.path + ": " + a.skip_reason);
+            } else {
+                if (a.detected_format == ConfigFormat::StrictToml) {
+                    layers.has_toml_or_pass_syntax = true;
+                    res.has_toml_config = true;
+                }
+                layers.loaded_files.push_back(a.path);
+            }
+        }
+        for (const auto & doc : dir_res.matched_docs) {
+            if (doc.detected_format == ConfigFormat::StrictToml) {
+                project_toml_document_to_layered_options(doc, layers.config_dir, nullptr);
+            } else {
+                load_config_file(doc.source_path, [&](std::string_view k, std::string_view v) {
+                    return layers.config_dir.parse_option_from_file(k, v, doc.source_path);
+                }, nullptr);
+            }
+        }
+        merge_in.config_dir_docs = std::move(dir_res.matched_docs);
+        merge_in.config_dir_skipped_files = layers.config_dir_skipped_files;
+    }
+
+    // Load explicit --config files (supports both strict .toml / [section].cfg and legacy flat .cfg).
     for (const auto & fstr : config_files) {
-        ProfileMatchSpec match_spec;
-        load_config_file(fstr, [&](std::string_view k, std::string_view v) {
-            return layers.files.parse_option_from_file(k, v, fstr);
-        }, &match_spec);
+        TomlDocument doc{};
+        if (!parse_config_file(fstr, doc, diags)) {
+            throw Error(Failure::invalid_group, first_error_diagnostic_message(diags));
+        }
+        ProfileMatchSpec match_spec{};
+        if (doc.detected_format == ConfigFormat::StrictToml) {
+            layers.has_toml_or_pass_syntax = true;
+            res.has_toml_config = true;
+            project_toml_document_to_layered_options(doc, layers.files, &match_spec);
+        } else {
+            load_config_file(fstr, [&](std::string_view k, std::string_view v) {
+                return layers.files.parse_option_from_file(k, v, fstr);
+            }, &match_spec);
+        }
         if (!match_spec.empty()) {
             layers.profile_matches.push_back(std::move(match_spec));
         }
         layers.loaded_files.push_back(fstr);
+        merge_in.explicit_config_docs.push_back(std::move(doc));
     }
 
+    merge_in.legacy_entrypoint_compat = !layers.has_toml_or_pass_syntax;
+    merge_in.defer_pinned_sync_env_conflict = layers.has_deferred_config_dir_matches;
+    auto merged_req = std::make_shared<RequestedConfig>();
+    if (!merge_config_layers(merge_in, *merged_req, diags)) {
+        throw Error(Failure::invalid_group, first_error_diagnostic_message(diags));
+    }
+    for (const auto & d : diags) {
+        if (d.is_warning) {
+            const std::string w = format_parse_diagnostic(d);
+            std::fprintf(stderr, "%s\n", w.c_str());
+            layers.config_warnings.push_back(w);
+            res.warnings.push_back(w);
+        }
+    }
+    if (has_cli_hot_switch_api) {
+        merged_req->hot_switch_api = cli_hot_switch_api;
+        merged_req->hot_switch_api_explicit = true;
+        merged_req->hot_switch_api_source = ValueSource::Cli;
+    }
+    layers.requested_config = std::move(merged_req);
+
+    if (has_cli_passes) {
+        project_cli_passes_to_runtime_options(parsed_cli_passes, layers.cli);
+    }
+
+    // Router passthrough: forward ALL PPR CLI flags untouched to child model processes.
     if (has_cli_preset) {
         res.router_passthrough.emplace_back("--ppr-preset");
         res.router_passthrough.push_back(cli_preset);
+    }
+    if (has_cli_passes) {
+        res.router_passthrough.emplace_back("--ppr-passes");
+        res.router_passthrough.push_back(cli_passes);
+    }
+    if (has_cli_entry_mode) {
+        res.router_passthrough.emplace_back("--ppr-entry-mode");
+        res.router_passthrough.push_back(cli_entry_mode);
+    }
+    if (has_cli_entry_pass) {
+        res.router_passthrough.emplace_back("--ppr-entry-pass");
+        res.router_passthrough.push_back(cli_entry_pass);
+    }
+    if (has_dump_recipe) {
+        res.router_passthrough.emplace_back("--ppr-dump-recipe");
+        res.router_passthrough.push_back(dump_recipe_path);
+    }
+    if (has_dump_plan_json) {
+        res.router_passthrough.emplace_back("--ppr-dump-plan-json");
+        res.router_passthrough.push_back(dump_plan_json_path);
+    }
+    if (dry_run) {
+        res.router_passthrough.emplace_back("--ppr-dry-run");
+    }
+    if (has_cli_hot_switch_api) {
+        res.router_passthrough.emplace_back(cli_hot_switch_api ? "--ppr-hot-switch-api=true" : "--ppr-hot-switch-api=false");
     }
     if (!config_dir.empty()) {
         res.router_passthrough.emplace_back("--config-dir");
@@ -3864,6 +6573,10 @@ PprCliPreprocessResult preprocess_ppr_cli_args(int argc, char ** argv, bool appl
     for (const auto & fstr : config_files) {
         res.router_passthrough.emplace_back("--config");
         res.router_passthrough.push_back(fstr);
+    }
+    for (const auto & pstr : policy_files) {
+        res.router_passthrough.emplace_back("--ppr-policy-file");
+        res.router_passthrough.push_back(pstr);
     }
     if (has_cli_slot_sched) {
         res.router_passthrough.emplace_back("--slot-sched-expert-aware");
@@ -3885,11 +6598,21 @@ PprCliPreprocessResult preprocess_ppr_cli_args(int argc, char ** argv, bool appl
         res.router_passthrough.emplace_back("--mixed-batch-prefill-cap");
         res.router_passthrough.push_back(cli_mixed_batch_prefill_cap);
     }
+    if (has_cli_desktop_vram_headroom_tier) {
+        res.router_passthrough.emplace_back("--desktop-vram-headroom-tier");
+        res.router_passthrough.push_back(cli_desktop_vram_headroom_tier);
+    }
+    if (has_cli_profile_match_os) {
+        res.router_passthrough.emplace_back("--profile-match-os");
+        res.router_passthrough.push_back(cli_profile_match_os);
+    }
 
     if (apply_server_layers) {
         set_server_runtime_layers(layers);
         res.boot_config = resolve_server_runtime_config(/*resolve_io_backend=*/false);
-        normalize_pinned_sync_env(res.boot_config);
+        if (!layers.has_deferred_config_dir_matches) {
+            normalize_pinned_sync_env(res.boot_config);
+        }
     } else {
         AutoPresetContext auto_ctx;
         auto_ctx.enabled = false;
@@ -3898,9 +6621,12 @@ PprCliPreprocessResult preprocess_ppr_cli_args(int argc, char ** argv, bool appl
 
     res.has_ppr_cli_or_config =
         res.boot_config.ppr_preset != PprPresetMode::none ||
-        !config_files.empty() || !config_dir.empty() ||
+        has_cli_passes || has_cli_entry_mode || has_cli_entry_pass ||
+        has_dump_recipe || has_dump_plan_json || dry_run || has_cli_hot_switch_api ||
+        !config_files.empty() || !policy_files.empty() || !config_dir.empty() ||
         has_cli_slot_sched || has_cli_pinned_sync || has_cli_spec_auto ||
-        has_cli_spec_concurrency_gate || has_cli_mixed_batch_prefill_cap;
+        has_cli_spec_concurrency_gate || has_cli_mixed_batch_prefill_cap ||
+        has_cli_desktop_vram_headroom_tier || has_cli_profile_match_os;
     return res;
 }
 
@@ -3909,8 +6635,21 @@ const char * ppr_cli_usage_text() noexcept {
         "\n----- PPR on-demand & serving options -----\n\n"
         "--ppr-preset <exact|balanced|throughput>\n"
         "                                        PPR runtime preset (CLI > --config > --config-dir > env > preset > default)\n"
-        "--config <file>                         Load a PPR key=value configuration file (repeatable; later overrides earlier)\n"
-        "--config-dir <dir>                      Load top-level *.cfg files from directory in ASCII order\n"
+        "--ppr-passes <spec>                     Declarative pass pipeline override (e.g. balanced,-moe.cold_cpu,+sched.slot_batching(mixed_prefill_cap=256))\n"
+        "--ppr-entry-mode <auto|manual>          Plan entry mode: auto (default automatic discovery/fallback) or manual (strict manual route, no auto-add/auto-degrade)\n"
+        "--ppr-entry-pass <entry.auto|entry.manual>\n"
+        "                                        Reserved explicit entry pass slot (built-in: entry.auto, entry.manual; unknown fails closed)\n"
+        "--ppr-dump-recipe [out.toml|-]          Export editable TOML recipe (CLI + config files only; <= 16 KiB; default: stdout)\n"
+        "--ppr-dump-plan-json [out.json|-]       Export full plan audit JSON (default: stdout)\n"
+        "--ppr-dry-run                           Run pre-load planning without allocating weights/context, emit requested dumps, and exit 0\n"
+        "--ppr-hot-switch-api[=true|false]       Enable opt-in /ppr/v1/* runtime hot-switch HTTP control plane (default: false; requires loopback or --api-key)\n"
+        "--config <file>                         Load a PPR .toml or legacy flat .cfg file (repeatable; later overrides earlier)\n"
+        "--config-dir <dir>                      Load top-level *.toml and *.cfg files from directory in ASCII order with [match] filtering\n"
+        "--desktop-vram-headroom-tier <auto|low|medium|high>\n"
+        "                                        UMA proportional safety headroom tier (default: auto->medium; low requires trusted allow_uma_relax policy)\n"
+        "--profile-match-os <linux|macos|android|windows|other>\n"
+        "                                        Fail-closed host OS match assertion\n"
+        "--ppr-policy-file <file>                Load a policy lock TOML file (repeatable; unprivileged files are strictly tighten-only)\n"
         "--spec-auto <off|auto|on>               Auto speculative selection/chaining & multi-stage KV yield (default: off; balanced/throughput: auto)\n"
         "--spec-concurrency-gate <auto|on|off>   Sparse MoE multi-slot speculative gating (S=1 full, S=2 cap<=2, S>=3 skip; default: auto)\n"
         "--mixed-batch-prefill-cap <auto|off|N>  Decode-priority mixed-batch prefill cap (default: auto = 1 ubatch while decoders active)\n"
@@ -3985,6 +6724,7 @@ RuntimeOptions merge_runtime_options(const RuntimeOptions & base, const RuntimeO
     merge_opt(out.backend, override_opts.backend);
     merge_opt(out.devices, override_opts.devices);
     merge_opt(out.tensor_split, override_opts.tensor_split);
+    merge_opt(out.n_gpu_layers, override_opts.n_gpu_layers);
     merge_opt(out.flash_attn, override_opts.flash_attn);
     merge_opt(out.io_engine, override_opts.io_engine);
     merge_opt(out.io_uring_qd, override_opts.io_uring_qd);
@@ -4013,9 +6753,13 @@ RuntimeOptions merge_runtime_options(const RuntimeOptions & base, const RuntimeO
     merge_opt(out.slot_pool.stats_out, override_opts.slot_pool.stats_out);
     merge_opt(out.prefetch_direct, override_opts.prefetch_direct);
     merge_opt(out.desktop_vram_guard, override_opts.desktop_vram_guard);
+    merge_opt(out.desktop_vram_headroom_tier, override_opts.desktop_vram_headroom_tier);
     merge_opt(out.desktop_vram_max_pct, override_opts.desktop_vram_max_pct);
     merge_opt(out.aos_cache, override_opts.aos_cache);
     merge_opt(out.aos_verify, override_opts.aos_verify);
+    merge_opt(out.aos_cache_dir, override_opts.aos_cache_dir);
+    merge_opt(out.aos_pack_scope, override_opts.aos_pack_scope);
+    merge_opt(out.aos_pack_min_free_bytes, override_opts.aos_pack_min_free_bytes);
     merge_opt(out.hetero_io_threads, override_opts.hetero_io_threads);
     merge_opt(out.hetero_vram_policy, override_opts.hetero_vram_policy);
     merge_opt(out.hetero_cold_cpu, override_opts.hetero_cold_cpu);
@@ -4026,8 +6770,10 @@ RuntimeOptions merge_runtime_options(const RuntimeOptions & base, const RuntimeO
     merge_opt(out.hetero_promo_hysteresis, override_opts.hetero_promo_hysteresis);
     merge_opt(out.hetero_promo_grace, override_opts.hetero_promo_grace);
     merge_opt(out.hetero_evict_cooldown, override_opts.hetero_evict_cooldown);
+    merge_opt(out.hetero_prefill_protect_decode_hot, override_opts.hetero_prefill_protect_decode_hot);
     merge_opt(out.hetero_uma_host_hs, override_opts.hetero_uma_host_hs);
     merge_opt(out.hetero_resident_mode, override_opts.hetero_resident_mode);
+    merge_opt(out.hetero_paged_floor_pct, override_opts.hetero_paged_floor_pct);
     merge_opt(out.hetero_resident_routes, override_opts.hetero_resident_routes);
     merge_opt(out.hetero_adaptive_ubatch, override_opts.hetero_adaptive_ubatch);
     merge_opt(out.hetero_driver_reserve, override_opts.hetero_driver_reserve);
@@ -4068,13 +6814,80 @@ RuntimeOptions merge_runtime_options(const RuntimeOptions & base, const RuntimeO
     merge_opt(out.async_overlap, override_opts.async_overlap);
     merge_opt(out.async_h2d, override_opts.async_h2d);
     merge_opt(out.ppr_preset, override_opts.ppr_preset);
+    merge_opt(out.plan_base_token, override_opts.plan_base_token);
+    if (override_opts.entry_mode.has_value() && !override_opts.entry_pass.has_value()) {
+        out.entry_mode = override_opts.entry_mode;
+        out.entry_pass = (*override_opts.entry_mode == "manual") ? "entry.manual" : "entry.auto";
+    } else if (override_opts.entry_pass.has_value() && !override_opts.entry_mode.has_value()) {
+        out.entry_pass = override_opts.entry_pass;
+        out.entry_mode = (*override_opts.entry_pass == "entry.manual") ? "manual" : "auto";
+    } else {
+        merge_opt(out.entry_mode, override_opts.entry_mode);
+        merge_opt(out.entry_pass, override_opts.entry_pass);
+    }
     merge_opt(out.l1l2_antipingpong, override_opts.l1l2_antipingpong);
     merge_opt(out.spec_adaptive_d, override_opts.spec_adaptive_d);
     merge_opt(out.spec_auto, override_opts.spec_auto);
+    merge_opt(out.spec_strategy, override_opts.spec_strategy);
     merge_opt(out.spec_concurrency_gate, override_opts.spec_concurrency_gate);
     merge_opt(out.mixed_batch_prefill_cap, override_opts.mixed_batch_prefill_cap);
+    merge_opt(out.mixed_prefill_cap_tighten_only, override_opts.mixed_prefill_cap_tighten_only);
     merge_opt(out.slot_sched_expert_aware, override_opts.slot_sched_expert_aware);
     merge_opt(out.pinned_sync, override_opts.pinned_sync);
+    merge_opt(out.strict_exact, override_opts.strict_exact);
+    if (override_opts.kv_b1_cpu_layers_auto) { out.kv_b1_cpu_layers.reset(); out.kv_b1_cpu_layers_auto = true; }
+    else if (override_opts.kv_b1_cpu_layers.has_value()) { out.kv_b1_cpu_layers_auto = false; }
+    if (override_opts.kv_b3_warm_pages_auto) { out.kv_b3_warm_pages.reset(); out.kv_b3_warm_pages_auto = true; }
+    else if (override_opts.kv_b3_warm_pages.has_value()) { out.kv_b3_warm_pages_auto = false; }
+    if (override_opts.kv_b3_hot_pages_auto) { out.kv_b3_hot_pages.reset(); out.kv_b3_hot_pages_auto = true; }
+    else if (override_opts.kv_b3_hot_pages.has_value()) { out.kv_b3_hot_pages_auto = false; }
+    if (override_opts.kv_streaming_cs_tokens_auto) { out.kv_streaming_cs_tokens.reset(); out.kv_streaming_cs_tokens_auto = true; }
+    else if (override_opts.kv_streaming_cs_tokens.has_value()) { out.kv_streaming_cs_tokens_auto = false; }
+    if (override_opts.slot_pool_auto) { out.slot_pool.enabled.reset(); out.slot_pool_auto = true; }
+    else if (override_opts.slot_pool.enabled.has_value()) { out.slot_pool_auto = false; }
+    if (override_opts.hetero_uma_host_hs_auto) { out.hetero_uma_host_hs.reset(); out.hetero_uma_host_hs_auto = true; }
+    else if (override_opts.hetero_uma_host_hs.has_value()) { out.hetero_uma_host_hs_auto = false; }
+    if (override_opts.prefetch_direct_auto) { out.prefetch_direct.reset(); out.prefetch_direct_auto = true; }
+    else if (override_opts.prefetch_direct.has_value()) { out.prefetch_direct_auto = false; }
+    if (override_opts.kv_spill_direct_io_auto) { out.kv_spill_direct_io.reset(); out.kv_spill_direct_io_auto = true; }
+    else if (override_opts.kv_spill_direct_io.has_value()) { out.kv_spill_direct_io_auto = false; }
+    if (override_opts.kv_streaming_auto) { out.kv_streaming.reset(); out.kv_streaming_auto = true; }
+    else if (override_opts.kv_streaming.has_value()) { out.kv_streaming_auto = false; }
+    auto merge_tri = [](auto & dst, const auto & src) {
+        if (!src.is_unset()) {
+            dst = src;
+        }
+    };
+    merge_tri(out.scattered.adreno_max_ubatch, override_opts.scattered.adreno_max_ubatch);
+    merge_tri(out.scattered.async_dual_branch, override_opts.scattered.async_dual_branch);
+    merge_tri(out.scattered.cold_hs_cost_route, override_opts.scattered.cold_hs_cost_route);
+    merge_tri(out.scattered.cold_nvme_async_path, override_opts.scattered.cold_nvme_async_path);
+    merge_tri(out.scattered.cs_budget, override_opts.scattered.cs_budget);
+    merge_tri(out.scattered.hs_budget, override_opts.scattered.hs_budget);
+    merge_tri(out.scattered.multi_seq_place, override_opts.scattered.multi_seq_place);
+    merge_tri(out.scattered.slot_rebalance, override_opts.scattered.slot_rebalance);
+    merge_tri(out.scattered.hetero_stage_trace, override_opts.scattered.hetero_stage_trace);
+    merge_tri(out.scattered.hetero_trace_out, override_opts.scattered.hetero_trace_out);
+    merge_tri(out.scattered.hetero_trace_roctx, override_opts.scattered.hetero_trace_roctx);
+    merge_tri(out.scattered.hotspot_prefill_vram, override_opts.scattered.hotspot_prefill_vram);
+    merge_tri(out.scattered.hotspot_profile, override_opts.scattered.hotspot_profile);
+    merge_tri(out.scattered.hs_warmer, override_opts.scattered.hs_warmer);
+    merge_tri(out.scattered.l2_device_timing, override_opts.scattered.l2_device_timing);
+    merge_tri(out.scattered.metal_direct_shared, override_opts.scattered.metal_direct_shared);
+    merge_tri(out.scattered.pinned_hs_cap_mib, override_opts.scattered.pinned_hs_cap_mib);
+    merge_tri(out.scattered.route_block_trace, override_opts.scattered.route_block_trace);
+    merge_tri(out.scattered.slot_sched_cluster_quantum, override_opts.scattered.slot_sched_cluster_quantum);
+    merge_tri(out.scattered.slot_sched_max_decode_batch, override_opts.scattered.slot_sched_max_decode_batch);
+    merge_tri(out.scattered.slot_sched_max_prefill_wait, override_opts.scattered.slot_sched_max_prefill_wait);
+    merge_tri(out.scattered.slot_sched_max_wait, override_opts.scattered.slot_sched_max_wait);
+    merge_tri(out.scattered.spec_adaptive_cap_d, override_opts.scattered.spec_adaptive_cap_d);
+    merge_tri(out.scattered.spec_adaptive_policy, override_opts.scattered.spec_adaptive_policy);
+    merge_tri(out.scattered.spec_cold_cpu, override_opts.scattered.spec_cold_cpu);
+    merge_tri(out.scattered.spec_sleep_mode, override_opts.scattered.spec_sleep_mode);
+    merge_tri(out.scattered.vk_async_h2d_min_bytes, override_opts.scattered.vk_async_h2d_min_bytes);
+    merge_tri(out.scattered.ppr_experts, override_opts.scattered.ppr_experts);
+    merge_tri(out.scattered.internal_auto_draft, override_opts.scattered.internal_auto_draft);
+    merge_tri(out.scattered.kv_pinned_scratch, override_opts.scattered.kv_pinned_scratch);
     return out;
 }
 
@@ -4095,7 +6908,8 @@ std::optional<RuntimeOptions> active_local_or_server_explicit_options() noexcept
         if (!has_layers) {
             return std::nullopt;
         }
-        RuntimeOptions merged = merge_runtime_options(layers.config_dir.options, layers.files.options);
+        RuntimeOptions merged = merge_runtime_options(layers.rule_load.options, layers.config_dir.options);
+        merged = merge_runtime_options(merged, layers.files.options);
         merged = merge_runtime_options(merged, layers.cli);
         return merged;
     } catch (...) {
@@ -4132,6 +6946,52 @@ std::optional<ProcessIoCounters> read_process_io(const char * path) noexcept {
         return io;
     } catch (...) {
         return std::nullopt;
+    }
+}
+
+bool is_vk_integer_dot_product_disabled_by_env() noexcept {
+    const char * v = nonempty_env("GGML_VK_DISABLE_INTEGER_DOT_PRODUCT");
+    return v != nullptr && std::strcmp(v, "0") != 0;
+}
+
+bool is_vk_f16_disabled_by_env() noexcept {
+    return std::getenv("GGML_VK_DISABLE_F16") != nullptr;
+}
+
+bool is_vk_inkling2_fusion_disabled_by_env() noexcept {
+    return std::getenv("GGML_VK_DISABLE_INKLING2_FUSION") != nullptr;
+}
+
+std::string resolve_default_aos_cache_dir(const std::string & explicit_dir) noexcept {
+    try {
+        auto trim_trailing_slash = [](std::string s) -> std::string {
+            while (s.size() > 1u && s.back() == '/') {
+                s.pop_back();
+            }
+            return s;
+        };
+        if (!explicit_dir.empty()) {
+            return trim_trailing_slash(explicit_dir);
+        }
+        if (const char * env_dir = nonempty_env("PPR_AOS_CACHE_DIR"); env_dir && *env_dir) {
+            return trim_trailing_slash(std::string(env_dir));
+        }
+#if defined(__ANDROID__)
+        if (const char * tmp = nonempty_env("TMPDIR"); tmp && *tmp) {
+            return trim_trailing_slash(std::string(tmp)) + "/ppr_aos_cache";
+        }
+        return "/data/local/tmp/ppr_aos_cache";
+#else
+        if (const char * xdg = nonempty_env("XDG_CACHE_HOME"); xdg && *xdg) {
+            return trim_trailing_slash(std::string(xdg)) + "/ppr/aos";
+        }
+        if (const char * home = nonempty_env("HOME"); home && *home) {
+            return trim_trailing_slash(std::string(home)) + "/.cache/ppr/aos";
+        }
+        return {};
+#endif
+    } catch (...) {
+        return {};
     }
 }
 

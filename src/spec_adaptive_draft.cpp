@@ -1,4 +1,5 @@
 #include "ppr/spec_adaptive_draft.hpp"
+#include "ppr/runtime_config.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -86,6 +87,50 @@ std::uint32_t parse_spec_adaptive_cap_d_env() noexcept {
         return 0U;
     }
     return static_cast<std::uint32_t>(std::min<unsigned long>(val, kHardMaxDraft));
+}
+
+SpecAdaptiveDraftPolicy resolve_spec_adaptive_policy(const ResolvedRuntimeConfig & rt) noexcept {
+    if (rt.scattered.spec_adaptive_policy.is_explicit_value()) {
+        const char * v = rt.scattered.spec_adaptive_policy.value.c_str();
+        if (eq_ci(v, "legacy_bytes") || eq_ci(v, "legacy") || eq_ci(v, "bytes")) {
+            return SpecAdaptiveDraftPolicy::legacy_bytes;
+        }
+        if (eq_ci(v, "exposed_ratio") || eq_ci(v, "exposed") || eq_ci(v, "ratio")) {
+            return SpecAdaptiveDraftPolicy::exposed_ratio;
+        }
+        return SpecAdaptiveDraftPolicy::rel_acc;
+    }
+    if (rt.scattered.spec_adaptive_policy.is_explicit_auto()) {
+        return SpecAdaptiveDraftPolicy::rel_acc;
+    }
+    return parse_spec_adaptive_policy_env();
+}
+
+SpecSleepMode resolve_spec_sleep_mode(const ResolvedRuntimeConfig & rt) noexcept {
+    if (rt.scattered.spec_sleep_mode.is_explicit_value()) {
+        const char * v = rt.scattered.spec_sleep_mode.value.c_str();
+        if (eq_ci(v, "off") || std::strcmp(v, "0") == 0 || eq_ci(v, "false")) {
+            return SpecSleepMode::off;
+        }
+        if (eq_ci(v, "on") || std::strcmp(v, "1") == 0 || eq_ci(v, "true")) {
+            return SpecSleepMode::on;
+        }
+        return SpecSleepMode::auto_select;
+    }
+    if (rt.scattered.spec_sleep_mode.is_explicit_auto()) {
+        return SpecSleepMode::auto_select;
+    }
+    return parse_spec_sleep_mode_env();
+}
+
+std::uint32_t resolve_spec_adaptive_cap_d(const ResolvedRuntimeConfig & rt) noexcept {
+    if (rt.scattered.spec_adaptive_cap_d.is_explicit_value()) {
+        return std::min<std::uint32_t>(rt.scattered.spec_adaptive_cap_d.value, kHardMaxDraft);
+    }
+    if (rt.scattered.spec_adaptive_cap_d.is_explicit_auto()) {
+        return 0U;
+    }
+    return parse_spec_adaptive_cap_d_env();
 }
 
 bool SpecAdaptiveDraftController::compute_sleep_enabled() const noexcept {
@@ -1053,6 +1098,432 @@ std::int32_t compute_mixed_batch_prefill_limit(
         return n_batch;
     }
     return static_cast<std::int32_t>(limit);
+}
+
+std::int32_t compute_mixed_batch_prefill_limit_tighten_only(
+    const char * mode_str,
+    std::int32_t n_batch,
+    std::int32_t n_ubatch,
+    std::int32_t current_batch_size,
+    bool         has_active_decode) noexcept {
+    if (n_batch <= 0 || !has_active_decode || current_batch_size <= 0) {
+        return n_batch;
+    }
+    if (!mode_str || mode_str[0] == '\0' ||
+        eq_ci(mode_str, "auto") || eq_ci(mode_str, "off") ||
+        std::strcmp(mode_str, "0") == 0 || eq_ci(mode_str, "false")) {
+        return compute_mixed_batch_prefill_limit(
+            mode_str, n_batch, n_ubatch, current_batch_size, has_active_decode);
+    }
+    const std::int32_t auto_lim = compute_mixed_batch_prefill_limit(
+        "auto", n_batch, n_ubatch, current_batch_size, has_active_decode);
+    char * end = nullptr;
+    const long long parsed = std::strtoll(mode_str, &end, 10);
+    if (end == mode_str || (end && *end != '\0') || parsed <= 0) {
+        return auto_lim;
+    }
+    const std::int32_t num_lim = compute_mixed_batch_prefill_limit(
+        mode_str, n_batch, n_ubatch, current_batch_size, has_active_decode);
+    return std::min(auto_lim, num_lim);
+}
+
+SpecCatchupDeferDecision evaluate_spec_catchup_defer(
+    SpecConcurrencyGateMode           mode,
+    const SpecConcurrencySlotCounts & counts,
+    std::uint32_t                     n_expert,
+    bool                              slot_is_generating) noexcept {
+    SpecCatchupDeferDecision out{};
+    out.active_same_batch_gen_slots = counts.active_same_batch_gen_slots;
+    out.catchup_all_gen_slots = counts.catchup_all_gen_slots;
+    if (!slot_is_generating || mode == SpecConcurrencyGateMode::off) {
+        out.defer_catchup = false;
+        return out;
+    }
+    if (mode == SpecConcurrencyGateMode::auto_select && n_expert < 32U) {
+        out.defer_catchup = false;
+        return out;
+    }
+    out.defer_catchup = (counts.active_same_batch_gen_slots >= 3U);
+    return out;
+}
+
+RecurrentRollbackDecision evaluate_recurrent_spec_rollback_boundary(
+    const ModelTraits::RecurrentRollbackCaps & caps,
+    std::uint32_t                              requested_max_draft,
+    bool                                       requires_cross_ubatch_rollback,
+    bool                                       has_multiple_slots) {
+    RecurrentRollbackDecision out{};
+    if (!caps.has_recurrent_layers) {
+        out.action = RecurrentRollbackAction::Allow;
+        out.allowed_max_draft = requested_max_draft;
+        out.reason = "no_recurrent_layers";
+        return out;
+    }
+    if (requested_max_draft == 0U) {
+        out.action = RecurrentRollbackAction::Allow;
+        out.allowed_max_draft = 0U;
+        out.reason = "spec_disabled";
+        return out;
+    }
+    if (has_multiple_slots && !caps.neighbor_slot_isolated) {
+        out.action = RecurrentRollbackAction::DisableSpec;
+        out.allowed_max_draft = 0U;
+        out.reason = "recurrent_neighbor_slot_not_isolated";
+        return out;
+    }
+    if (!caps.supports_snapshot_rollback &&
+        !caps.supports_replay_rollback &&
+        !caps.supports_full_checkpoint) {
+        out.action = RecurrentRollbackAction::DisableSpec;
+        out.allowed_max_draft = 0U;
+        out.reason = "recurrent_rollback_mechanism_unavailable";
+        return out;
+    }
+
+    // Align admission strictly with RecurrentSlotRollbackTracker::record_verify_ubatch() and
+    // resolve_verify(): every admitted draft depth D must survive ALL accept counts 0..D
+    // (including partial accept 0 < n_accepted < D whenever D >= 2).
+    if (requires_cross_ubatch_rollback) {
+        if (!caps.supports_cross_ubatch_rollback || !caps.supports_full_checkpoint) {
+            out.action = RecurrentRollbackAction::DisableSpec;
+            out.allowed_max_draft = 0U;
+            out.reason = "recurrent_cross_ubatch_rollback_unsupported";
+            return out;
+        }
+        out.uses_checkpoint = true;
+        if (caps.supports_replay_rollback && caps.max_reject_depth > 0U) {
+            out.uses_replay = true;
+            if (requested_max_draft > caps.max_reject_depth) {
+                out.action = RecurrentRollbackAction::ShrinkDepth;
+                out.allowed_max_draft = caps.max_reject_depth;
+                out.reason = "recurrent_cross_ubatch_depth_shrunk_to_replay_cap";
+                return out;
+            }
+            out.action = RecurrentRollbackAction::RequireReplay;
+            out.allowed_max_draft = requested_max_draft;
+            out.reason = "recurrent_cross_ubatch_replay_rollback_required";
+            return out;
+        }
+        // Without cross-ubatch replay rollback, partial accept (0 < n_accepted < D) is impossible
+        // for D >= 2; only D == 1 (either full accept or full checkpoint reject) is safe.
+        if (requested_max_draft > 1U) {
+            out.action = RecurrentRollbackAction::ShrinkDepth;
+            out.allowed_max_draft = 1U;
+            out.reason = "recurrent_cross_ubatch_partial_accept_unsupported_clamp_1";
+            return out;
+        }
+        out.action = RecurrentRollbackAction::Allow;
+        out.allowed_max_draft = 1U;
+        out.reason = "recurrent_cross_ubatch_checkpoint_depth_1";
+        return out;
+    }
+
+    const bool has_per_token_rollback =
+        (caps.supports_snapshot_rollback || caps.supports_replay_rollback) &&
+        (caps.max_reject_depth > 0U);
+    if (has_per_token_rollback) {
+        const bool uses_replay = !caps.supports_snapshot_rollback && caps.supports_replay_rollback;
+        out.uses_replay = uses_replay;
+        if (requested_max_draft > caps.max_reject_depth) {
+            out.action = RecurrentRollbackAction::ShrinkDepth;
+            out.allowed_max_draft = caps.max_reject_depth;
+            out.reason = "recurrent_draft_depth_shrunk_to_rollback_cap";
+            return out;
+        }
+        if (uses_replay) {
+            out.action = RecurrentRollbackAction::RequireReplay;
+            out.allowed_max_draft = requested_max_draft;
+            out.reason = "recurrent_replay_rollback_required";
+            return out;
+        }
+        out.action = RecurrentRollbackAction::Allow;
+        out.allowed_max_draft = requested_max_draft;
+        out.reason = "ok";
+        return out;
+    }
+
+    // Full-checkpoint-only mode (max_reject_depth == 0, no per-token snapshot or replay):
+    // partial accept is unsupported for D >= 2; clamp to D == 1 (full accept or full restore).
+    if (caps.supports_full_checkpoint) {
+        out.uses_checkpoint = true;
+        if (requested_max_draft > 1U) {
+            out.action = RecurrentRollbackAction::ShrinkDepth;
+            out.allowed_max_draft = 1U;
+            out.reason = "recurrent_checkpoint_only_partial_accept_unsupported_clamp_1";
+            return out;
+        }
+        out.action = RecurrentRollbackAction::Allow;
+        out.allowed_max_draft = 1U;
+        out.reason = "recurrent_checkpoint_only_depth_1";
+        return out;
+    }
+
+    out.action = RecurrentRollbackAction::DisableSpec;
+    out.allowed_max_draft = 0U;
+    out.reason = "recurrent_zero_rollback_depth";
+    return out;
+}
+
+void RecurrentSlotRollbackTracker::configure(const ModelTraits::RecurrentRollbackCaps & caps) noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    caps_ = caps;
+    slots_.clear();
+}
+
+void RecurrentSlotRollbackTracker::begin_slot(
+    std::int32_t slot_id,
+    std::uint64_t initial_state_hash,
+    std::int32_t base_pos) {
+    std::lock_guard<std::mutex> lock(mu_);
+    SlotRollbackState st{};
+    st.committed_pos = base_pos;
+    st.committed_state_hash = initial_state_hash;
+    slots_[slot_id] = std::move(st);
+}
+
+bool RecurrentSlotRollbackTracker::save_checkpoint(std::int32_t slot_id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!caps_.supports_full_checkpoint) {
+        return false;
+    }
+    auto it = slots_.find(slot_id);
+    if (it == slots_.end()) {
+        return false;
+    }
+    it->second.has_checkpoint = true;
+    it->second.checkpoint_pos = it->second.committed_pos;
+    it->second.checkpoint_state_hash = it->second.committed_state_hash;
+    return true;
+}
+
+RecurrentSlotRollbackResult RecurrentSlotRollbackTracker::record_verify_ubatch(
+    std::int32_t                       slot_id,
+    std::uint32_t                      n_drafted,
+    const std::vector<std::uint64_t> & step_state_hashes,
+    bool                               crosses_ubatch) {
+    std::lock_guard<std::mutex> lock(mu_);
+    RecurrentSlotRollbackResult res{};
+    auto it = slots_.find(slot_id);
+    if (it == slots_.end()) {
+        res.ok = false;
+        res.error = "unknown_slot_id";
+        return res;
+    }
+    if (step_state_hashes.size() != static_cast<std::size_t>(n_drafted)) {
+        res.ok = false;
+        res.error = "step_state_hash_count_mismatch";
+        return res;
+    }
+    if (caps_.has_recurrent_layers && slots_.size() > 1U && !caps_.neighbor_slot_isolated) {
+        res.ok = false;
+        res.error = "recurrent_neighbor_slot_not_isolated";
+        return res;
+    }
+    SlotRollbackState & st = it->second;
+    if (st.pending_verify) {
+        res.ok = false;
+        res.committed_pos = st.committed_pos;
+        res.state_hash = st.committed_state_hash;
+        res.error = "pending_verify_already_active";
+        return res;
+    }
+    if (caps_.has_recurrent_layers && n_drafted > 0U) {
+        const bool has_fresh_checkpoint =
+            st.has_checkpoint && (st.checkpoint_pos == st.committed_pos);
+        if (crosses_ubatch &&
+            (!caps_.supports_cross_ubatch_rollback || !caps_.supports_full_checkpoint || !has_fresh_checkpoint)) {
+            res.ok = false;
+            res.error = "recurrent_cross_ubatch_requires_checkpoint";
+            return res;
+        }
+        if (!has_fresh_checkpoint && caps_.max_reject_depth > 0U && n_drafted > caps_.max_reject_depth) {
+            res.ok = false;
+            res.error = "draft_depth_exceeds_rollback_cap";
+            return res;
+        }
+    }
+    st.pending_verify = true;
+    st.pending_crosses_ubatch = crosses_ubatch;
+    st.pending_n_drafted = n_drafted;
+    st.pre_draft_pos = st.committed_pos;
+    st.pre_draft_state_hash = st.committed_state_hash;
+    st.tail_state_hashes = step_state_hashes;
+
+    res.ok = true;
+    res.committed_pos = st.committed_pos;
+    res.state_hash = st.committed_state_hash;
+    return res;
+}
+
+RecurrentSlotRollbackResult RecurrentSlotRollbackTracker::resolve_verify(
+    std::int32_t  slot_id,
+    std::uint32_t n_accepted) {
+    std::lock_guard<std::mutex> lock(mu_);
+    RecurrentSlotRollbackResult res{};
+    auto it = slots_.find(slot_id);
+    if (it == slots_.end()) {
+        res.ok = false;
+        res.error = "unknown_slot_id";
+        return res;
+    }
+    SlotRollbackState & st = it->second;
+    if (!st.pending_verify) {
+        res.ok = false;
+        res.error = "no_pending_verify";
+        return res;
+    }
+    if (n_accepted > st.pending_n_drafted) {
+        st.pending_verify = false;
+        st.tail_state_hashes.clear();
+        res.ok = false;
+        res.committed_pos = st.committed_pos;
+        res.state_hash = st.committed_state_hash;
+        res.error = "accepted_exceeds_drafted";
+        return res;
+    }
+
+    const std::uint32_t n_rejected = st.pending_n_drafted - n_accepted;
+    const bool crosses_ubatch = st.pending_crosses_ubatch;
+    bool used_replay = false;
+    bool used_checkpoint = false;
+
+    if (n_rejected > 0U && caps_.has_recurrent_layers) {
+        const bool can_checkpoint_restore =
+            caps_.supports_full_checkpoint &&
+            st.has_checkpoint &&
+            n_accepted == 0U &&
+            st.checkpoint_pos == st.pre_draft_pos;
+
+        if (crosses_ubatch) {
+            if (can_checkpoint_restore) {
+                used_checkpoint = true;
+            } else if (n_accepted > 0U) {
+                // Cross-ubatch partial accept cannot restore to pre_draft_pos + n_accepted via
+                // checkpoint or single-ubatch snapshot alone; require replay rollback within depth cap.
+                if (caps_.supports_cross_ubatch_rollback &&
+                    caps_.supports_replay_rollback &&
+                    caps_.max_reject_depth > 0U &&
+                    n_rejected <= caps_.max_reject_depth) {
+                    used_replay = true;
+                } else {
+                    st.pending_verify = false;
+                    st.tail_state_hashes.clear();
+                    res.ok = false;
+                    res.committed_pos = st.committed_pos;
+                    res.state_hash = st.committed_state_hash;
+                    res.error = "recurrent_cross_ubatch_partial_accept_unsupported";
+                    return res;
+                }
+            } else if (!caps_.supports_cross_ubatch_rollback) {
+                st.pending_verify = false;
+                st.tail_state_hashes.clear();
+                res.ok = false;
+                res.committed_pos = st.committed_pos;
+                res.state_hash = st.committed_state_hash;
+                res.error = "recurrent_cross_ubatch_rollback_unsupported";
+                return res;
+            }
+        }
+
+        if (!used_checkpoint && !used_replay) {
+            if (!caps_.supports_snapshot_rollback && !caps_.supports_replay_rollback) {
+                if (can_checkpoint_restore) {
+                    used_checkpoint = true;
+                } else {
+                    st.pending_verify = false;
+                    st.tail_state_hashes.clear();
+                    res.ok = false;
+                    res.committed_pos = st.committed_pos;
+                    res.state_hash = st.committed_state_hash;
+                    res.error = "recurrent_rollback_mechanism_unavailable";
+                    return res;
+                }
+            } else if (caps_.max_reject_depth == 0U || n_rejected > caps_.max_reject_depth) {
+                if (can_checkpoint_restore) {
+                    used_checkpoint = true;
+                } else {
+                    st.pending_verify = false;
+                    st.tail_state_hashes.clear();
+                    res.ok = false;
+                    res.committed_pos = st.committed_pos;
+                    res.state_hash = st.committed_state_hash;
+                    res.error = "reject_depth_exceeds_rollback_cap";
+                    return res;
+                }
+            } else if (!caps_.supports_snapshot_rollback && caps_.supports_replay_rollback) {
+                used_replay = true;
+            }
+        }
+    }
+
+    if (used_checkpoint) {
+        st.committed_pos = st.checkpoint_pos;
+        st.committed_state_hash = st.checkpoint_state_hash;
+    } else if (n_accepted == 0U) {
+        st.committed_pos = st.pre_draft_pos;
+        st.committed_state_hash = st.pre_draft_state_hash;
+    } else {
+        st.committed_pos = st.pre_draft_pos + static_cast<std::int32_t>(n_accepted);
+        st.committed_state_hash = st.tail_state_hashes[static_cast<std::size_t>(n_accepted - 1U)];
+    }
+    st.pending_verify = false;
+    st.pending_crosses_ubatch = false;
+    st.pending_n_drafted = 0U;
+    st.tail_state_hashes.clear();
+
+    res.ok = true;
+    res.used_replay = used_replay;
+    res.used_checkpoint = used_checkpoint;
+    res.committed_pos = st.committed_pos;
+    res.state_hash = st.committed_state_hash;
+    return res;
+}
+
+bool RecurrentSlotRollbackTracker::cancel_slot(std::int32_t slot_id) noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    return slots_.erase(slot_id) > 0U;
+}
+
+bool RecurrentSlotRollbackTracker::slot_state_hash(
+    std::int32_t slot_id,
+    std::uint64_t * out_hash) const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = slots_.find(slot_id);
+    if (it == slots_.end()) {
+        return false;
+    }
+    if (out_hash) {
+        *out_hash = it->second.committed_state_hash;
+    }
+    return true;
+}
+
+bool RecurrentSlotRollbackTracker::slot_committed_pos(
+    std::int32_t slot_id,
+    std::int32_t * out_pos) const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = slots_.find(slot_id);
+    if (it == slots_.end()) {
+        return false;
+    }
+    if (out_pos) {
+        *out_pos = it->second.committed_pos;
+    }
+    return true;
+}
+
+bool RecurrentSlotRollbackTracker::slot_has_pending_tail(std::int32_t slot_id) const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = slots_.find(slot_id);
+    if (it == slots_.end()) {
+        return false;
+    }
+    return it->second.pending_verify;
+}
+
+std::size_t RecurrentSlotRollbackTracker::active_slot_count() const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    return slots_.size();
 }
 
 } // namespace ppr

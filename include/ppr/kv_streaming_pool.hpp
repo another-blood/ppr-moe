@@ -3,6 +3,7 @@
 #include "ggml-backend.h"
 #include "ggml.h"
 #include "ppr/kv_budget_broker.hpp"
+#include "ppr/instance_dispatch.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -165,6 +166,7 @@ public:
     bool is_valid() const noexcept { return valid_; }
     const std::string & init_error() const noexcept { return init_error_; }
     const KvStreamingConfig & config() const noexcept { return cfg_; }
+    std::uint64_t host_backing_bytes() const noexcept { return host_hs_reserved_bytes_; }
     std::uint32_t cs_slots() const noexcept { return cs_slots_; }
     std::uint32_t total_logical_pages() const noexcept { return total_pages_; }
     // Phase 2: Hardware-adaptive Prefill ubatch limit computed from CS sub-chunk geometry,
@@ -183,6 +185,22 @@ public:
     void bind_upload_backend(ggml_backend_t backend, std::uint32_t max_wr_rows = 512u);
 
     bool has_gpu_scatter() const noexcept { return gpu_scatter_ready_; }
+    const KvStreamMoveOps & stream_move_ops() const noexcept { return stream_move_ops_; }
+    bool stream_move_ops_frozen() const noexcept { return stream_move_ops_frozen_; }
+    void freeze_stream_move_ops() noexcept { stream_move_ops_frozen_ = true; }
+    const char * bound_stream_move_mode() const noexcept {
+        return stream_move_ops_.strategy_id ? stream_move_ops_.strategy_id : "disabled";
+    }
+    bool bind_test_stream_move_ops(const KvStreamMoveOps & ops, bool freeze = true) noexcept {
+        if (stream_move_ops_frozen_) {
+            return false;
+        }
+        stream_move_ops_ = ops;
+        if (freeze) {
+            stream_move_ops_frozen_ = true;
+        }
+        return true;
+    }
     bool has_gpu_wr_scratch() const noexcept { return gpu_wr_k_ != nullptr && gpu_wr_v_ != nullptr && gpu_wr_seq_idxs_ != nullptr; }
     std::uint32_t gpu_stage_cap_rows() const noexcept { return stage_cap_rows_; }
     std::uint32_t gpu_wr_cap_rows() const noexcept { return wr_cap_rows_; }
@@ -732,6 +750,8 @@ private:
     ProfileBucket prof_prefill_{};
     ProfileBucket prof_decode_{};
     mutable std::atomic<std::uint64_t> prof_cb_mask_copy_ns_{0};
+    KvStreamMoveOps stream_move_ops_{make_builtin_kv_stream_move_ops("disabled")};
+    bool stream_move_ops_frozen_ = false;
     mutable std::atomic<std::uint64_t> prof_cb_scatter_copy_ns_{0};
 };
 

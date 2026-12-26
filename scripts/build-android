@@ -26,7 +26,7 @@ fi
 source "$project/scripts/llama-pin.env"
 # shellcheck source=ggml-ext.sh
 source "$project/scripts/ggml-ext.sh"
-ppr_resolve_ggml_ext "$project" "$mode" "$backend"
+ppr_resolve_ggml_ext "$project" "$mode" "android-$backend"
 trace_patch="$project/engine/router-trace.patch"
 source_dir="$build_root/$mode/source"
 binary_dir="$build_root/$mode/cmake"
@@ -65,7 +65,7 @@ if [[ ! -d $source_dir ]]; then
     test "$(git -C "$staging" write-tree)" = "$reference_tree"
     if [[ $mode == ondemand ]]; then
         git -C "$staging" apply --index "$project/engine/llama-cpu-ondemand.patch"
-        for ext_p in "${ggml_ext_patches[@]}"; do
+        for ext_p in ${ggml_ext_patches[@]+"${ggml_ext_patches[@]}"}; do
             git -C "$staging" apply --index "$ext_p"
         done
     fi
@@ -87,7 +87,7 @@ else
     trap 'rm -f -- "$staged_index" "$staged_index.lock"' EXIT
     GIT_INDEX_FILE="$staged_index" git -C "$source_dir" read-tree "$reference_tree"
     GIT_INDEX_FILE="$staged_index" git -C "$source_dir" apply --cached "$project/engine/llama-cpu-ondemand.patch"
-    for ext_p in "${ggml_ext_patches[@]}"; do
+    for ext_p in ${ggml_ext_patches[@]+"${ggml_ext_patches[@]}"}; do
         GIT_INDEX_FILE="$staged_index" git -C "$source_dir" apply --cached "$ext_p"
     done
     if [[ $tree != "$(GIT_INDEX_FILE="$staged_index" git -C "$source_dir" write-tree)" ]]; then
@@ -96,6 +96,7 @@ else
     fi
     ppr_verify_ggml_ext_tree "$source_dir" "$reference_tree" "$tree"
 fi
+ppr_check_build_cache_consistency "$build_root/$mode" "$binary_dir" "$tree" "$adapter_patch_sha256"
 
 # 3. Backend-specific flags (CPU vs Adreno/Mali Vulkan UMA)
 vk_flags=(-DPPR_VULKAN=OFF -DGGML_VULKAN=OFF)
@@ -193,4 +194,5 @@ cmake -S "$project" -B "$binary_dir" -G Ninja \
     -DLLAMA_BUILD_TOOLS="$cli_server_flag" -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER="$cli_server_flag" \
     -DLLAMA_BUILD_UI=OFF -DLLAMA_BUILD_MTMD=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_LLGUIDANCE=OFF
 
-cmake --build "$binary_dir" --target llama ppr-inspect ppr-typec-probe ppr-pack-aos "${extra_targets[@]}" --parallel "$(nproc)"
+cmake --build "$binary_dir" --target llama ppr-inspect ppr-typec-probe ppr-pack-aos ${extra_targets[@]+"${extra_targets[@]}"} --parallel "$(nproc)"
+ppr_write_build_manifest "$project" "$build_root/$mode" "$binary_dir" "$mode" "$commit" "$base_tree" "$reference_tree" "$tree" "$adapter_patch_sha256" "android-ndk:$android_abi:$android_platform:$android_arm_arch"

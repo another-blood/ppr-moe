@@ -1,4 +1,6 @@
 #include "cli.hpp"
+#include "ppr/execution_facts.hpp"
+#include "ppr/pass_joint_solver.hpp"
 #include "ppr/slot_pool.hpp"
 #include "ppr/startup_capacity.hpp"
 
@@ -165,7 +167,47 @@ int main(int argc, char ** argv) {
                 }
                 std::cout << '}';
             }
-            std::cout << "]}";
+            ppr::SharedPreLoadProbeInput probe_in{};
+            probe_in.model_path = argv[2];
+            probe_in.entrypoint = ppr::EntrypointKind::ProbeTool;
+            probe_in.n_gpu_layers = 0;
+            ppr::ExecutionFacts shared_facts{};
+            std::vector<std::string> probe_shards;
+            std::string probe_err;
+            const bool shared_ok = ppr::build_shared_preload_execution_facts(
+                probe_in, shared_facts, probe_shards, probe_err);
+            ppr::ModelTraits model_traits{};
+            std::string arch_tag;
+            ppr::sample_model_traits_from_expert_source(*source, model_traits, &arch_tag);
+            const auto & host_facts = shared_ok
+                ? shared_facts.host
+                : [&]() {
+                      ppr::HostEnvProbeOptions ho{};
+                      ho.model_path = argv[2];
+                      return ppr::sample_host_env_facts(ho);
+                  }();
+            const auto & ext_caps = shared_ok
+                ? shared_facts.topology.ext_caps
+                : ppr::sample_compile_time_ext_caps();
+            std::cout << "],\"execution_facts\":{\"arch_tag\":";
+            ppr::json_string(std::cout, arch_tag);
+            std::cout << ",\"is_moe\":" << (model_traits.is_moe ? "true" : "false")
+                      << ",\"sparsity_class\":";
+            ppr::json_string(std::cout, ppr::sparsity_class_name(model_traits.sparsity_class));
+            std::cout << ",\"expert_layout\":";
+            ppr::json_string(std::cout, ppr::expert_layout_name(model_traits.expert_layout));
+            std::cout << ",\"has_mixed_expert_layouts\":" << (model_traits.has_mixed_expert_layouts ? "true" : "false")
+                      << ",\"has_scaled_quant_experts\":" << (model_traits.has_scaled_quant_experts ? "true" : "false")
+                      << ",\"has_bf16_down_weight\":" << (model_traits.has_bf16_down_weight ? "true" : "false")
+                      << ",\"expert_quant_mask\":" << model_traits.expert_quant_mask
+                      << ",\"estimated_kv_bytes\":" << (shared_ok ? shared_facts.estimated_kv_bytes : 0ULL)
+                      << ",\"compute_workspace_bytes\":" << (shared_ok ? shared_facts.compute_workspace_bytes : 0ULL)
+                      << ",\"host_ram_total_bytes\":" << host_facts.host_ram_total_bytes
+                      << ",\"host_ram_avail_bytes\":" << host_facts.host_ram_avail_bytes
+                      << ",\"desktop_compositor\":" << (host_facts.has_desktop_compositor ? "true" : "false")
+                      << ",\"ggml_ext_any_enabled\":" << (ext_caps.any_enabled() ? "true" : "false")
+                      << ",\"common_sched_abi\":" << static_cast<unsigned>(ext_caps.common_sched_abi)
+                      << "}}";
         }
         std::cout << '\n';
         return std::cout ? 0 : 1;

@@ -4,14 +4,20 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <limits>
+#include <signal.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 namespace ppr {
@@ -899,6 +905,530 @@ AosPackStats pack_aos_sidecar(const ExpertSource & source,
     committed = true;
     fsync_parent_dir_best_effort(out_path);
     return stats;
+}
+
+AosSidecarEstimate estimate_aos_sidecar_bytes(const ExpertSource & source,
+                                              const AosPackOptions & options) noexcept {
+    AosSidecarEstimate est{};
+    try {
+        const std::uint32_t align = options.align_bytes;
+        if (align < kAosDefaultAlign || (align & (align - 1U)) != 0U) {
+            return est;
+        }
+        const std::size_t n_layers = source.layers();
+        const std::size_t n_experts = source.experts();
+        const std::size_t n_shards = source.shard_count();
+        if (n_layers == 0 || n_experts == 0 || n_shards == 0 ||
+            n_layers > std::numeric_limits<std::uint32_t>::max() ||
+            n_experts > std::numeric_limits<std::uint32_t>::max() ||
+            n_shards > 65536U ||
+            n_layers > std::numeric_limits<std::uint32_t>::max() / n_experts) {
+            return est;
+        }
+
+        std::vector<bool> pack_layer(n_layers, false);
+        if (options.layer_ranges.empty()) {
+            for (std::size_t l = 0; l < n_layers; ++l) {
+                if (source.is_moe_layer(l)) {
+                    pack_layer[l] = true;
+                }
+            }
+        } else {
+            for (const auto & [l0, l1] : options.layer_ranges) {
+                if (l0 > l1 || l1 >= n_layers) {
+                    return est;
+                }
+                for (std::size_t l = l0; l <= l1; ++l) {
+                    if (source.is_moe_layer(l)) {
+                        pack_layer[l] = true;
+                    }
+                }
+            }
+        }
+
+        const std::uint64_t dir_entries = static_cast<std::uint64_t>(n_layers) * static_cast<std::uint64_t>(n_experts);
+        const std::uint64_t shard_table_bytes = static_cast<std::uint64_t>(n_shards) * kAosShardIdentBytes;
+        const std::uint64_t dir_offset_u64 = kAosHeaderBytes + shard_table_bytes;
+        if (dir_offset_u64 > std::numeric_limits<std::uint32_t>::max()) {
+            return est;
+        }
+        const std::uint64_t dir_bytes = dir_entries * kAosDirEntryBytes;
+        const std::uint64_t data_start = align_up_u64(dir_offset_u64 + dir_bytes, align);
+        std::uint64_t cur_off = data_start;
+
+        for (std::size_t l = 0; l < n_layers; ++l) {
+            if (!source.is_moe_layer(l)) {
+                continue;
+            }
+            ++est.total_moe_layers;
+            if (!pack_layer[l]) {
+                continue;
+            }
+            if (layer_has_scales(source, l)) {
+                ++est.skipped_scaled_layers;
+                continue;
+            }
+            std::uint64_t cursor = 0;
+            bool fits_u32 = true;
+            for (std::size_t r = 0; r < 3; ++r) {
+                if (!source.has_role(l, roles[r])) {
+                    continue;
+                }
+                const auto blk = source.block(l, 0, roles[r]);
+                if (blk.bytes > std::numeric_limits<std::uint32_t>::max() ||
+                    cursor > std::numeric_limits<std::uint32_t>::max() - blk.bytes) {
+                    fits_u32 = false;
+                    break;
+                }
+                cursor += blk.bytes;
+            }
+            const std::uint64_t aligned_blk = align_up_u64(cursor, align);
+            if (!fits_u32 || cursor == 0 || aligned_blk > std::numeric_limits<std::uint32_t>::max()) {
+                continue;
+            }
+            const std::size_t n_exp_l = source.layer_experts(l);
+            const std::uint64_t layer_aligned = aligned_blk * static_cast<std::uint64_t>(n_exp_l);
+            if (n_exp_l > 0 && layer_aligned / n_exp_l != aligned_blk) {
+                return AosSidecarEstimate{};
+            }
+            if (layer_aligned > std::numeric_limits<std::uint64_t>::max() - cur_off) {
+                return AosSidecarEstimate{};
+            }
+            cur_off += layer_aligned;
+            est.packable_experts += n_exp_l;
+            est.payload_bytes += cursor * static_cast<std::uint64_t>(n_exp_l);
+            est.aligned_data_bytes += layer_aligned;
+            ++est.packable_layers;
+        }
+        if (est.packable_experts > 0) {
+            if (kAosTrailerBytes > std::numeric_limits<std::uint64_t>::max() - cur_off) {
+                return AosSidecarEstimate{};
+            }
+            est.estimated_file_bytes = cur_off + kAosTrailerBytes;
+        }
+    } catch (...) {
+        return AosSidecarEstimate{};
+    }
+    return est;
+}
+
+std::string sanitize_aos_model_stem(const std::string & model_path) {
+    const auto slash = model_path.find_last_of("/\\");
+    std::string base = (slash == std::string::npos) ? model_path : model_path.substr(slash + 1u);
+    if (base.size() >= 5u) {
+        std::string tail = base.substr(base.size() - 5u);
+        for (char & c : tail) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        if (tail == ".gguf") {
+            base.resize(base.size() - 5u);
+        }
+    }
+    std::string out;
+    out.reserve(std::min<std::size_t>(base.size(), 96u));
+    for (unsigned char c : base) {
+        if (out.size() >= 96u) {
+            break;
+        }
+        if (std::isalnum(c) || c == '.' || c == '_' || c == '-') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('_');
+        }
+    }
+    while (!out.empty() && (out.front() == '.' || out.front() == '_')) {
+        out.erase(out.begin());
+    }
+    while (!out.empty() && out.back() == '.') {
+        out.pop_back();
+    }
+    if (out.empty()) {
+        return "model";
+    }
+    return out;
+}
+
+std::string format_aos_fingerprint_hex16(const std::array<std::uint8_t, 32> & fp) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(16u);
+    for (std::size_t i = 0; i < 8u; ++i) {
+        out.push_back(kHex[(fp[i] >> 4u) & 0xFU]);
+        out.push_back(kHex[fp[i] & 0xFU]);
+    }
+    return out;
+}
+
+std::string build_aos_cache_target_path(const std::string & cache_dir,
+                                        const std::string & model_path,
+                                        const std::string & fp_hex16,
+                                        const std::string & scope_tag) {
+    if (cache_dir.empty() || fp_hex16.empty()) {
+        return {};
+    }
+    std::string dir = cache_dir;
+    while (dir.size() > 1u && dir.back() == '/') {
+        dir.pop_back();
+    }
+    const std::string stem = sanitize_aos_model_stem(model_path);
+    std::string name = stem + "." + fp_hex16;
+    if (!scope_tag.empty() && scope_tag != "all_moe") {
+        name += "." + scope_tag;
+    }
+    name += ".ppr-aos";
+    if (dir == "/") {
+        return "/" + name;
+    }
+    return dir + "/" + name;
+}
+
+bool probe_aos_cache_dir_space(const std::string & dir_path,
+                               std::uint64_t & out_avail_bytes,
+                               std::string & out_error) noexcept {
+    out_avail_bytes = 0ULL;
+    out_error.clear();
+    try {
+        if (dir_path.empty()) {
+            out_error = "empty_cache_dir";
+            return false;
+        }
+        std::string cur = dir_path;
+        while (cur.size() > 1u && cur.back() == '/') {
+            cur.pop_back();
+        }
+        for (;;) {
+            struct stat st{};
+            if (::stat(cur.c_str(), &st) == 0) {
+                if (!S_ISDIR(st.st_mode)) {
+                    out_error = "cache_path_not_directory:" + cur;
+                    return false;
+                }
+                struct statvfs vfs{};
+                if (::statvfs(cur.c_str(), &vfs) != 0) {
+                    out_error = std::string("statvfs_failed:") + std::strerror(errno);
+                    return false;
+                }
+                const std::uint64_t unit = (vfs.f_frsize > 0)
+                    ? static_cast<std::uint64_t>(vfs.f_frsize)
+                    : static_cast<std::uint64_t>(vfs.f_bsize);
+                const std::uint64_t blocks = static_cast<std::uint64_t>(vfs.f_bavail);
+                if (unit > 0 && blocks > std::numeric_limits<std::uint64_t>::max() / unit) {
+                    out_avail_bytes = std::numeric_limits<std::uint64_t>::max();
+                } else {
+                    out_avail_bytes = blocks * unit;
+                }
+                return true;
+            }
+            const int err = errno;
+            if (err != ENOENT && err != ENOTDIR) {
+                out_error = std::string("stat_failed:") + std::strerror(err);
+                return false;
+            }
+            if (cur == "/" || cur == ".") {
+                out_error = "no_existing_ancestor";
+                return false;
+            }
+            const auto slash = cur.find_last_of('/');
+            if (slash == std::string::npos) {
+                cur = ".";
+            } else if (slash == 0) {
+                cur = "/";
+            } else {
+                cur.resize(slash);
+            }
+        }
+    } catch (const std::exception & ex) {
+        out_error = ex.what();
+        return false;
+    } catch (...) {
+        out_error = "unknown_error";
+        return false;
+    }
+}
+
+bool ensure_aos_cache_dir(const std::string & dir_path, std::string & out_error) noexcept {
+    out_error.clear();
+    try {
+        if (dir_path.empty()) {
+            out_error = "empty_cache_dir";
+            return false;
+        }
+        std::string cur = dir_path;
+        while (cur.size() > 1u && cur.back() == '/') {
+            cur.pop_back();
+        }
+        struct stat st{};
+        if (::stat(cur.c_str(), &st) == 0) {
+            if (!S_ISDIR(st.st_mode)) {
+                out_error = "cache_path_not_directory";
+                return false;
+            }
+            return true;
+        }
+        std::string prefix;
+        std::size_t pos = 0;
+        if (!cur.empty() && cur[0] == '/') {
+            prefix = "/";
+            pos = 1;
+        }
+        while (pos <= cur.size()) {
+            const auto next = cur.find('/', pos);
+            const std::string part = (next == std::string::npos)
+                ? cur.substr(pos)
+                : cur.substr(pos, next - pos);
+            if (!part.empty()) {
+                if (!prefix.empty() && prefix.back() != '/') {
+                    prefix.push_back('/');
+                }
+                prefix += part;
+                if (::mkdir(prefix.c_str(), 0755) != 0) {
+                    const int err = errno;
+                    if (err == EEXIST) {
+                        struct stat pst{};
+                        if (::stat(prefix.c_str(), &pst) != 0 || !S_ISDIR(pst.st_mode)) {
+                            out_error = "path_component_not_directory:" + prefix;
+                            return false;
+                        }
+                    } else {
+                        out_error = std::string("mkdir_failed:") + std::strerror(err);
+                        return false;
+                    }
+                }
+            }
+            if (next == std::string::npos) {
+                break;
+            }
+            pos = next + 1u;
+        }
+        return true;
+    } catch (const std::exception & ex) {
+        out_error = ex.what();
+        return false;
+    } catch (...) {
+        out_error = "unknown_error";
+        return false;
+    }
+}
+
+std::size_t cleanup_dead_pid_aos_tmps(const std::string & target_path) noexcept {
+    std::size_t cleaned = 0;
+    try {
+        const auto slash = target_path.find_last_of('/');
+        const std::string dir = (slash == std::string::npos)
+            ? std::string(".")
+            : (slash == 0 ? std::string("/") : target_path.substr(0, slash));
+        const std::string base = (slash == std::string::npos)
+            ? target_path
+            : target_path.substr(slash + 1u);
+        if (base.empty()) {
+            return 0;
+        }
+        const std::string prefix = base + ".tmp.";
+        DIR * dp = ::opendir(dir.c_str());
+        if (!dp) {
+            return 0;
+        }
+        const pid_t self_pid = ::getpid();
+        struct dirent * ent = nullptr;
+        while ((ent = ::readdir(dp)) != nullptr) {
+            const std::string name(ent->d_name);
+            if (name.size() <= prefix.size() || name.compare(0, prefix.size(), prefix) != 0) {
+                continue;
+            }
+            const std::string tail = name.substr(prefix.size());
+            const auto dot = tail.find('.');
+            const std::string pid_str = (dot == std::string::npos) ? tail : tail.substr(0, dot);
+            if (pid_str.empty()) {
+                continue;
+            }
+            bool all_digits = true;
+            for (unsigned char c : pid_str) {
+                if (!std::isdigit(c)) {
+                    all_digits = false;
+                    break;
+                }
+            }
+            if (!all_digits) {
+                continue;
+            }
+            if (dot != std::string::npos) {
+                const std::string seq_str = tail.substr(dot + 1u);
+                if (seq_str.empty()) {
+                    continue;
+                }
+                for (unsigned char c : seq_str) {
+                    if (!std::isdigit(c)) {
+                        all_digits = false;
+                        break;
+                    }
+                }
+                if (!all_digits) {
+                    continue;
+                }
+            }
+            unsigned long long pid_val = 0;
+            try {
+                pid_val = std::stoull(pid_str);
+            } catch (...) {
+                continue;
+            }
+            if (pid_val == 0ULL || pid_val > static_cast<unsigned long long>(std::numeric_limits<pid_t>::max())) {
+                continue;
+            }
+            const pid_t owner_pid = static_cast<pid_t>(pid_val);
+            if (owner_pid == self_pid) {
+                continue;
+            }
+            if (::kill(owner_pid, 0) == -1 && errno == ESRCH) {
+                const std::string full = (dir == "/") ? ("/" + name) : (dir + "/" + name);
+                if (::unlink(full.c_str()) == 0) {
+                    ++cleaned;
+                }
+            }
+        }
+        ::closedir(dp);
+    } catch (...) {
+    }
+    return cleaned;
+}
+
+AosAutoPackResult ensure_aos_sidecar_auto_packed(
+    const ExpertSource & source,
+    const std::string & target_path,
+    const AosPackOptions & options,
+    std::uint64_t min_free_bytes,
+    const std::function<bool(const std::string &)> & verify_existing_cb) noexcept {
+    AosAutoPackResult res{};
+    res.target_path = target_path;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto finish_elapsed = [&]() {
+        res.elapsed_ms = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count());
+    };
+    try {
+        if (target_path.empty()) {
+            res.status = "fallback_space_or_perm";
+            res.detail = "empty_target_path";
+            finish_elapsed();
+            return res;
+        }
+        const auto slash = target_path.find_last_of('/');
+        const std::string dir = (slash == std::string::npos)
+            ? std::string(".")
+            : (slash == 0 ? std::string("/") : target_path.substr(0, slash));
+        std::string dir_err;
+        if (!ensure_aos_cache_dir(dir, dir_err)) {
+            res.status = "fallback_space_or_perm";
+            res.detail = "cache_dir_unavailable:" + dir_err;
+            finish_elapsed();
+            return res;
+        }
+
+        const std::string lock_path = target_path + ".lock";
+        const int lock_fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+        if (lock_fd < 0) {
+            res.status = "fallback_space_or_perm";
+            res.detail = std::string("lock_open_failed:") + std::strerror(errno);
+            finish_elapsed();
+            return res;
+        }
+        struct FlockGuard {
+            int fd = -1;
+            bool locked = false;
+            ~FlockGuard() {
+                if (fd >= 0) {
+                    if (locked) {
+                        (void) ::flock(fd, LOCK_UN);
+                    }
+                    ::close(fd);
+                }
+            }
+        } lock_guard{lock_fd, false};
+
+        while (::flock(lock_fd, LOCK_EX) != 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            res.status = "fallback_space_or_perm";
+            res.detail = std::string("flock_failed:") + std::strerror(errno);
+            finish_elapsed();
+            return res;
+        }
+        lock_guard.locked = true;
+
+        // Clean any orphaned temporary files left behind by crashed processes.
+        res.stale_tmp_cleaned = cleanup_dead_pid_aos_tmps(target_path);
+
+        // Secondary check under exclusive lock so concurrent instances reuse the newly published sidecar.
+        if (::access(target_path.c_str(), R_OK) == 0 && verify_existing_cb && verify_existing_cb(target_path)) {
+            struct stat st{};
+            if (::stat(target_path.c_str(), &st) == 0 && st.st_size > 0) {
+                res.final_file_bytes = static_cast<std::uint64_t>(st.st_size);
+            }
+            res.ok = true;
+            res.reused_existing = true;
+            res.status = "reused_cache_dir";
+            res.detail = "reused_after_lock";
+            finish_elapsed();
+            return res;
+        }
+
+        const AosSidecarEstimate est = estimate_aos_sidecar_bytes(source, options);
+        if (est.packable_experts == 0 || est.estimated_file_bytes == 0) {
+            res.status = "skipped_no_packable";
+            res.detail = "no_packable_unscaled_moe_experts";
+            finish_elapsed();
+            return res;
+        }
+
+        std::uint64_t avail_bytes = 0;
+        std::string space_err;
+        if (!probe_aos_cache_dir_space(dir, avail_bytes, space_err)) {
+            res.status = "fallback_space_or_perm";
+            res.detail = "space_probe_failed:" + space_err;
+            finish_elapsed();
+            return res;
+        }
+        const bool need_overflow = (min_free_bytes > std::numeric_limits<std::uint64_t>::max() - est.estimated_file_bytes);
+        const std::uint64_t required_bytes = need_overflow
+            ? std::numeric_limits<std::uint64_t>::max()
+            : (est.estimated_file_bytes + min_free_bytes);
+        if (need_overflow || avail_bytes < required_bytes) {
+            res.status = "fallback_space_or_perm";
+            res.detail = "insufficient_disk_space:avail=" + std::to_string(avail_bytes) +
+                         ",required=" + std::to_string(required_bytes);
+            finish_elapsed();
+            return res;
+        }
+
+        const AosPackStats pstats = pack_aos_sidecar(source, target_path, options);
+        res.ok = true;
+        res.packed_now = true;
+        res.status = "auto_packed";
+        res.final_file_bytes = pstats.final_file_bytes;
+        res.detail = "packed_layers=" + std::to_string(pstats.packed_layers) +
+                     ",packed_experts=" + std::to_string(pstats.packed_experts);
+        finish_elapsed();
+        return res;
+    } catch (const Error & ex) {
+        const bool is_space_or_perm = (ex.system_error == ENOSPC || ex.system_error == EACCES ||
+                                       ex.system_error == EROFS || ex.system_error == EPERM);
+        res.status = is_space_or_perm ? "fallback_space_or_perm" : "fallback_pack_error";
+        res.detail = ex.what();
+        finish_elapsed();
+        return res;
+    } catch (const std::exception & ex) {
+        res.status = "fallback_pack_error";
+        res.detail = ex.what();
+        finish_elapsed();
+        return res;
+    } catch (...) {
+        res.status = "fallback_pack_error";
+        res.detail = "unknown_exception";
+        finish_elapsed();
+        return res;
+    }
 }
 
 } // namespace ppr

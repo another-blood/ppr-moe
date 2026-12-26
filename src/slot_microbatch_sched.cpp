@@ -1,4 +1,5 @@
 #include "ppr/slot_microbatch_sched.hpp"
+#include "ppr/runtime_config.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -102,9 +103,45 @@ SlotMicrobatchConfig SlotMicrobatchScheduler::config_from_env() {
     return cfg;
 }
 
+SlotMicrobatchConfig SlotMicrobatchScheduler::config_from_runtime_config(const ResolvedRuntimeConfig & rt) {
+    SlotMicrobatchConfig cfg = config_from_env();
+    cfg.mode = parse_slot_microbatch_mode(rt.slot_sched_expert_aware.c_str(), SlotMicrobatchMode::off);
+    if (rt.scattered.slot_sched_max_decode_batch.is_explicit_value()) {
+        cfg.max_decode_batch = rt.scattered.slot_sched_max_decode_batch.value;
+    } else if (rt.scattered.slot_sched_max_decode_batch.is_explicit_auto()) {
+        cfg.max_decode_batch = 16U;
+    }
+    if (rt.scattered.slot_sched_cluster_quantum.is_explicit_value()) {
+        cfg.cluster_quantum = rt.scattered.slot_sched_cluster_quantum.value;
+    } else if (rt.scattered.slot_sched_cluster_quantum.is_explicit_auto()) {
+        cfg.cluster_quantum = 2U;
+    }
+    if (rt.scattered.slot_sched_max_wait.is_explicit_value()) {
+        cfg.max_slot_wait = rt.scattered.slot_sched_max_wait.value;
+    } else if (rt.scattered.slot_sched_max_wait.is_explicit_auto()) {
+        cfg.max_slot_wait = 3U;
+    }
+    if (rt.scattered.slot_sched_max_prefill_wait.is_explicit_value()) {
+        cfg.max_prefill_wait = rt.scattered.slot_sched_max_prefill_wait.value;
+    } else if (rt.scattered.slot_sched_max_prefill_wait.is_explicit_auto()) {
+        cfg.max_prefill_wait = 4U;
+    }
+    return sanitize_config(cfg);
+}
+
 void SlotMicrobatchScheduler::configure(const SlotMicrobatchConfig & cfg) {
     cfg_ = sanitize_config(cfg);
     reset();
+}
+
+void SlotMicrobatchScheduler::refresh_current_max_wait() noexcept {
+    std::uint32_t cur_max = 0U;
+    for (const auto & kv : slot_wait_iters_) {
+        if (kv.second > cur_max) {
+            cur_max = kv.second;
+        }
+    }
+    stats_.current_max_wait = cur_max;
 }
 
 void SlotMicrobatchScheduler::reset() noexcept {
@@ -133,6 +170,7 @@ void SlotMicrobatchScheduler::reconcile_admitted_slots(const std::vector<int> & 
         }
     }
     last_planned_prev_wait_.clear();
+    refresh_current_max_wait();
 }
 
 bool SlotMicrobatchScheduler::is_enabled(bool is_paged_moe, std::size_t n_slots) const noexcept {
@@ -160,6 +198,9 @@ SlotMicrobatchPlan SlotMicrobatchScheduler::plan(const std::vector<SlotCandidate
                 out.prefill_slot_ids.push_back(c.slot_id);
             }
         }
+        slot_wait_iters_.clear();
+        last_planned_prev_wait_.clear();
+        stats_.current_max_wait = 0U;
         return out;
     }
 
@@ -195,6 +236,7 @@ SlotMicrobatchPlan SlotMicrobatchScheduler::plan(const std::vector<SlotCandidate
         consec_prefill_streak_ = 0;
         has_active_cluster_ = false;
         active_cluster_streak_ = 0;
+        stats_.current_max_wait = 0U;
         return out;
     }
 
@@ -236,7 +278,7 @@ SlotMicrobatchPlan SlotMicrobatchScheduler::plan(const std::vector<SlotCandidate
         ++stats_.phase_splits;
         const bool prefill_due = (any_prefill_urgent || prefill_wait_iters_ >= cfg_.max_prefill_wait);
         if (any_decode_urgent && prefill_due) {
-            // Project Review P2-2: When both decode and prefill have exceeded their wait bounds
+            // When both decode and prefill have exceeded their wait bounds
             // (e.g. max_decode_batch=1 with many active decode slots keeps any_decode_urgent
             // permanently true), grant prefill one bounded turn once it reaches max_prefill_wait
             // (provided we did not just run prefill), then yield back to decode next round.
@@ -299,6 +341,7 @@ SlotMicrobatchPlan SlotMicrobatchScheduler::plan(const std::vector<SlotCandidate
                 stats_.max_observed_wait = w;
             }
         }
+        refresh_current_max_wait();
         return out;
     }
 
@@ -347,6 +390,7 @@ SlotMicrobatchPlan SlotMicrobatchScheduler::plan(const std::vector<SlotCandidate
                 active_cluster_streak_ = 1;
             }
         }
+        refresh_current_max_wait();
         return out;
     }
 
@@ -530,6 +574,7 @@ SlotMicrobatchPlan SlotMicrobatchScheduler::plan(const std::vector<SlotCandidate
         }
     }
 
+    refresh_current_max_wait();
     return out;
 }
 

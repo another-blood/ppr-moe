@@ -8,7 +8,7 @@
 #if PPR_GGML_EXT_HIP_ASYNC_H2D || PPR_GGML_EXT_CUDA_ASYNC_H2D || PPR_GGML_EXT_HIP_KV_QUANT_WARM || PPR_GGML_EXT_CUDA_KV_QUANT_WARM || PPR_GGML_EXT_HIP_FATTN_KV_ROWS || PPR_GGML_EXT_HIP_FATTN_BIAS_SCAN_MASK || PPR_GGML_EXT_HIP_RDNA3_MMVQ
 #include "ggml-cuda.h"
 #endif
-#if PPR_GGML_EXT_VULKAN_ASYNC_H2D || PPR_GGML_EXT_VULKAN_ADRENO_Q4K || PPR_GGML_EXT_VULKAN_INKLING2_FUSION || PPR_GGML_EXT_VULKAN_KV_QUANT_WARM
+#if PPR_GGML_EXT_VULKAN_ASYNC_H2D || PPR_GGML_EXT_VULKAN_ADRENO_Q4K || PPR_GGML_EXT_VULKAN_INKLING2_FUSION || PPR_GGML_EXT_VULKAN_KV_QUANT_WARM || PPR_GGML_EXT_VULKAN_MMID_SMALL_BATCH
 #include "ggml-vulkan.h"
 #endif
 #if PPR_GGML_EXT_VULKAN_MMID_SMALL_BATCH
@@ -56,8 +56,8 @@
 #endif
 
 #if PPR_GGML_EXT_VULKAN_INKLING2_FUSION
-#if !defined(GGML_PPR_EXT_VULKAN_INKLING2_FUSION_ABI) || (GGML_PPR_EXT_VULKAN_INKLING2_FUSION_ABI < 1)
-#error "PPR_GGML_EXT_VULKAN_INKLING2_FUSION=ON requires ABI >= 1 ggml-ext/backends/vulkan/inkling2-fusion.patch applied to ggml/"
+#if !defined(GGML_PPR_EXT_VULKAN_INKLING2_FUSION_ABI) || (GGML_PPR_EXT_VULKAN_INKLING2_FUSION_ABI < 2)
+#error "PPR_GGML_EXT_VULKAN_INKLING2_FUSION=ON requires ABI >= 2 ggml-ext/backends/vulkan/inkling2-fusion.patch applied to ggml/"
 #endif
 #endif
 
@@ -68,8 +68,8 @@
 #endif
 
 #if PPR_GGML_EXT_VULKAN_MMID_SMALL_BATCH
-#if !defined(GGML_PPR_EXT_VULKAN_MMID_SMALL_BATCH_ABI) || (GGML_PPR_EXT_VULKAN_MMID_SMALL_BATCH_ABI < 1)
-#error "PPR_GGML_EXT_VULKAN_MMID_SMALL_BATCH=ON requires ABI >= 1 ggml-ext/backends/vulkan/mmid-small-batch.patch applied to ggml/"
+#if !defined(GGML_PPR_EXT_VULKAN_MMID_SMALL_BATCH_ABI) || (GGML_PPR_EXT_VULKAN_MMID_SMALL_BATCH_ABI < 2)
+#error "PPR_GGML_EXT_VULKAN_MMID_SMALL_BATCH=ON requires ABI >= 2 ggml-ext/backends/vulkan/mmid-small-batch.patch applied to ggml/"
 #endif
 #endif
 
@@ -98,8 +98,8 @@
 #endif
 
 #if PPR_GGML_EXT_HIP_RDNA3_MMVQ
-#if !defined(GGML_PPR_EXT_HIP_RDNA3_MMVQ_ABI) || (GGML_PPR_EXT_HIP_RDNA3_MMVQ_ABI < 1)
-#error "PPR_GGML_EXT_HIP_RDNA3_MMVQ=ON requires ABI >= 1 ggml-ext/backends/hip/rdna3-mmvq.patch applied to ggml/"
+#if !defined(GGML_PPR_EXT_HIP_RDNA3_MMVQ_ABI) || (GGML_PPR_EXT_HIP_RDNA3_MMVQ_ABI < 2)
+#error "PPR_GGML_EXT_HIP_RDNA3_MMVQ=ON requires ABI >= 2 ggml-ext/backends/hip/rdna3-mmvq.patch applied to ggml/"
 #endif
 #endif
 
@@ -110,6 +110,49 @@
 #endif
 
 namespace ppr::ggml_ext {
+
+#if PPR_GGML_EXT_COMMON_SCHED
+static_assert(kAbiVersions.common_sched == static_cast<std::uint8_t>(GGML_PPR_EXT_COMMON_SCHED_ABI));
+#endif
+#if PPR_GGML_EXT_HIP_ASYNC_H2D
+static_assert(kAbiVersions.hip_async_h2d == static_cast<std::uint8_t>(GGML_PPR_EXT_HIP_ASYNC_H2D_ABI));
+#endif
+#if PPR_GGML_EXT_CUDA_ASYNC_H2D
+static_assert(kAbiVersions.cuda_async_h2d == static_cast<std::uint8_t>(GGML_PPR_EXT_CUDA_ASYNC_H2D_ABI));
+#endif
+#if PPR_GGML_EXT_VULKAN_ASYNC_H2D
+static_assert(kAbiVersions.vulkan_async_h2d == static_cast<std::uint8_t>(GGML_PPR_EXT_VULKAN_ASYNC_H2D_ABI));
+#endif
+#if PPR_GGML_EXT_VULKAN_ADRENO_Q4K
+static_assert(kAbiVersions.vulkan_adreno_q4k == static_cast<std::uint8_t>(GGML_PPR_EXT_VULKAN_ADRENO_Q4K_ABI));
+#endif
+#if PPR_GGML_EXT_VULKAN_INKLING2_FUSION
+static_assert(kAbiVersions.vulkan_inkling2_fusion == static_cast<std::uint8_t>(GGML_PPR_EXT_VULKAN_INKLING2_FUSION_ABI));
+#endif
+#if PPR_GGML_EXT_VULKAN_KV_QUANT_WARM
+static_assert(kAbiVersions.vulkan_kv_quant_warm == static_cast<std::uint8_t>(GGML_PPR_EXT_VULKAN_KV_QUANT_WARM_ABI));
+#endif
+#if PPR_GGML_EXT_VULKAN_MMID_SMALL_BATCH
+static_assert(kAbiVersions.vulkan_mmid_small_batch == static_cast<std::uint8_t>(GGML_PPR_EXT_VULKAN_MMID_SMALL_BATCH_ABI));
+#endif
+#if PPR_GGML_EXT_HIP_KV_QUANT_WARM
+static_assert(kAbiVersions.hip_kv_quant_warm == static_cast<std::uint8_t>(GGML_PPR_EXT_HIP_KV_QUANT_WARM_ABI));
+#endif
+#if PPR_GGML_EXT_CUDA_KV_QUANT_WARM
+static_assert(kAbiVersions.cuda_kv_quant_warm == static_cast<std::uint8_t>(GGML_PPR_EXT_CUDA_KV_QUANT_WARM_ABI));
+#endif
+#if PPR_GGML_EXT_HIP_FATTN_KV_ROWS
+static_assert(kAbiVersions.hip_fattn_kv_rows == static_cast<std::uint8_t>(GGML_PPR_EXT_HIP_FATTN_KV_ROWS_ABI));
+#endif
+#if PPR_GGML_EXT_HIP_FATTN_BIAS_SCAN_MASK
+static_assert(kAbiVersions.hip_fattn_bias_scan_mask == static_cast<std::uint8_t>(GGML_PPR_EXT_HIP_FATTN_BIAS_SCAN_MASK_ABI));
+#endif
+#if PPR_GGML_EXT_HIP_RDNA3_MMVQ
+static_assert(kAbiVersions.hip_rdna3_mmvq == static_cast<std::uint8_t>(GGML_PPR_EXT_HIP_RDNA3_MMVQ_ABI));
+#endif
+#if PPR_GGML_EXT_METAL_TOP_K_ROWS
+static_assert(kAbiVersions.metal_top_k_rows == static_cast<std::uint8_t>(GGML_PPR_EXT_METAL_TOP_K_ROWS_ABI));
+#endif
 
 const char * profile_name() noexcept {
     if constexpr (!kCaps.any_enabled()) {
@@ -681,6 +724,93 @@ bool OpBridge::supports_kv_quant_warm(ggml_backend_dev_t dev) noexcept {
     (void) dev;
     return false;
 #endif
+}
+
+std::uint32_t OpBridge::compiled_tuning_mask(ggml_backend_t backend) noexcept {
+    if (!backend) {
+        return ppr::kKernelTuneDefaultZero;
+    }
+    std::uint32_t mask = ppr::kKernelTuneDefaultZero;
+#if PPR_GGML_EXT_HIP_RDNA3_MMVQ
+    if (ggml_backend_is_cuda(backend)) {
+        mask |= ppr::kKernelTuneHipRdna3MmvqMaxBatch | ppr::kKernelTuneHipRdna3MmvqRowsPerBlk;
+    }
+#endif
+#if PPR_GGML_EXT_VULKAN_INKLING2_FUSION
+    if (ggml_backend_is_vk(backend)) {
+        mask |= ppr::kKernelTuneVkInkling2Fusion;
+    }
+#endif
+#if PPR_GGML_EXT_VULKAN_MMID_SMALL_BATCH
+    if (ggml_backend_is_vk(backend)) {
+        mask |= ppr::kKernelTuneVkMmidSmallBatch;
+    }
+#endif
+    return mask;
+}
+
+void OpBridge::bind_backend_tuning(ggml_backend_t backend, std::uint32_t tuning_flags) noexcept {
+    if (!backend) {
+        return;
+    }
+#if PPR_GGML_EXT_HIP_RDNA3_MMVQ
+    if (ggml_backend_is_cuda(backend)) {
+        std::uint32_t hip_flags = 0u;
+        if ((tuning_flags & ppr::kKernelTuneHipRdna3MmvqMaxBatch) != 0u) {
+            hip_flags |= GGML_PPR_HIP_RDNA3_MMVQ_TUNE_MAX_BATCH;
+        }
+        if ((tuning_flags & ppr::kKernelTuneHipRdna3MmvqRowsPerBlk) != 0u) {
+            hip_flags |= GGML_PPR_HIP_RDNA3_MMVQ_TUNE_ROWS_PER_BLK;
+        }
+        ggml_backend_cuda_set_ppr_rdna3_mmvq_tuning(backend, hip_flags);
+    }
+#endif
+#if PPR_GGML_EXT_VULKAN_INKLING2_FUSION
+    if (ggml_backend_is_vk(backend)) {
+        const int mode = ((tuning_flags & ppr::kKernelTuneVkInkling2Fusion) != 0u) ? 1 : 0;
+        ggml_backend_vk_set_ppr_inkling2_fusion(backend, mode);
+    }
+#endif
+#if PPR_GGML_EXT_VULKAN_MMID_SMALL_BATCH
+    if (ggml_backend_is_vk(backend)) {
+        const int mode = ((tuning_flags & ppr::kKernelTuneVkMmidSmallBatch) != 0u) ? 1 : 0;
+        ggml_backend_vk_set_ppr_mmid_small_batch(backend, mode);
+    }
+#endif
+    (void) tuning_flags;
+}
+
+std::uint32_t OpBridge::query_backend_tuning(ggml_backend_t backend) noexcept {
+    if (!backend) {
+        return ppr::kKernelTuneDefaultZero;
+    }
+    std::uint32_t out = ppr::kKernelTuneDefaultZero;
+#if PPR_GGML_EXT_HIP_RDNA3_MMVQ
+    if (ggml_backend_is_cuda(backend)) {
+        const std::uint32_t hip_flags = ggml_backend_cuda_get_ppr_rdna3_mmvq_tuning(backend);
+        if ((hip_flags & GGML_PPR_HIP_RDNA3_MMVQ_TUNE_MAX_BATCH) != 0u) {
+            out |= ppr::kKernelTuneHipRdna3MmvqMaxBatch;
+        }
+        if ((hip_flags & GGML_PPR_HIP_RDNA3_MMVQ_TUNE_ROWS_PER_BLK) != 0u) {
+            out |= ppr::kKernelTuneHipRdna3MmvqRowsPerBlk;
+        }
+    }
+#endif
+#if PPR_GGML_EXT_VULKAN_INKLING2_FUSION
+    if (ggml_backend_is_vk(backend)) {
+        if (ggml_backend_vk_get_ppr_inkling2_fusion(backend) > 0) {
+            out |= ppr::kKernelTuneVkInkling2Fusion;
+        }
+    }
+#endif
+#if PPR_GGML_EXT_VULKAN_MMID_SMALL_BATCH
+    if (ggml_backend_is_vk(backend)) {
+        if (ggml_backend_vk_get_ppr_mmid_small_batch(backend) > 0) {
+            out |= ppr::kKernelTuneVkMmidSmallBatch;
+        }
+    }
+#endif
+    return out;
 }
 
 } // namespace ppr::ggml_ext

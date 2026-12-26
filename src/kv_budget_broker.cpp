@@ -81,9 +81,12 @@ HostBudgetPlan plan_host_budgets(const HostBudgetPlanInput & in) {
     HostBudgetPlan plan;
     plan.uma_shared_vram_bytes = in.uma_shared_vram_bytes;
     plan.kv_active_req_bytes = in.kv_active_req_bytes;
+    const std::uint64_t ple_total_req = sat_add(in.ple_table_working_set_bytes, in.ple_seq_history_bytes);
+    plan.ple_host_reserved_bytes = ple_total_req;
 
-    // Non-PPR passthrough when neither PPR nor KV override nor active KV offload is enabled.
-    if (!in.ppr_active && !in.kv_ram_budget_override.has_value() && in.kv_active_req_bytes == 0) {
+    // Non-PPR passthrough when neither PPR nor KV override nor active KV/PLE offload is enabled.
+    if (!in.ppr_active && !in.kv_ram_budget_override.has_value() &&
+        in.kv_active_req_bytes == 0 && ple_total_req == 0) {
         plan.effective_cache_ram_mib = in.requested_cache_ram_mib;
         if (in.requested_cache_ram_mib > 0) {
             plan.kv_cold_pool_bytes = static_cast<std::uint64_t>(in.requested_cache_ram_mib) * kMiB;
@@ -94,7 +97,8 @@ HostBudgetPlan plan_host_budgets(const HostBudgetPlanInput & in) {
         return plan;
     }
 
-    if (in.kv_mode == KvOffloadMode::off && !in.kv_ram_budget_override.has_value() && in.kv_active_req_bytes == 0) {
+    if (in.kv_mode == KvOffloadMode::off && !in.kv_ram_budget_override.has_value() &&
+        in.kv_active_req_bytes == 0 && ple_total_req == 0) {
         plan.effective_cache_ram_mib = in.requested_cache_ram_mib;
         if (in.requested_cache_ram_mib > 0) {
             plan.kv_cold_pool_bytes = static_cast<std::uint64_t>(in.requested_cache_ram_mib) * kMiB;
@@ -107,10 +111,14 @@ HostBudgetPlan plan_host_budgets(const HostBudgetPlanInput & in) {
 
     // Host memory probe unavailable -> conservative fallback.
     if (!in.initial_avail_host_bytes.has_value() || *in.initial_avail_host_bytes == 0) {
-        if (in.kv_active_req_bytes > 0) {
+        if (in.kv_active_req_bytes > 0 || ple_total_req > 0) {
             plan.feasible = false;
-            plan.error = "host memory probe unavailable while active KV offload is required";
-            plan.reason = "no_meminfo_active_kv_fail_closed";
+            plan.error = (ple_total_req > 0 && in.kv_active_req_bytes == 0)
+                ? "host memory probe unavailable while PLE host working set admission is required"
+                : "host memory probe unavailable while active KV offload is required";
+            plan.reason = (ple_total_req > 0 && in.kv_active_req_bytes == 0)
+                ? "no_meminfo_ple_fail_closed"
+                : "no_meminfo_active_kv_fail_closed";
             return plan;
         }
         if (in.kv_ram_budget_override.has_value()) {
@@ -148,14 +156,31 @@ HostBudgetPlan plan_host_budgets(const HostBudgetPlanInput & in) {
     // On Type B UMA, GPU VRAM CS lives in the same physical host RAM; deduct it once here.
     const std::uint64_t remaining_usable = sat_sub(plan.total_usable_bytes, in.uma_shared_vram_bytes);
 
-    // ---- Tier 0: Hard floors (active B1/B2 KV requirement + expert HS minimum floor) ----
-    if (in.kv_active_req_bytes > remaining_usable) {
+    // ---- Tier 0: Hard floors (active KV + co-admitted PLE host working set + expert HS floor) ----
+    const std::uint64_t tier0_req = sat_add(in.kv_active_req_bytes, ple_total_req);
+    if (tier0_req > remaining_usable) {
         plan.feasible = false;
-        plan.error = "insufficient usable host RAM for active KV offload requirement";
-        plan.reason = "tier0_active_kv_insufficient_ram";
+        if (in.kv_active_req_bytes > remaining_usable) {
+            plan.error = "insufficient usable host RAM for active KV offload requirement";
+            plan.reason = "tier0_active_kv_insufficient_ram";
+        } else {
+            plan.error = "insufficient usable host RAM for co-admitted PLE table/history working set and active KV";
+            plan.reason = "tier0_ple_and_active_kv_insufficient_ram";
+        }
         return plan;
     }
-    const std::uint64_t after_active_kv = sat_sub(remaining_usable, in.kv_active_req_bytes);
+    const std::uint64_t after_active_kv = sat_sub(remaining_usable, tier0_req);
+
+    auto compute_exact_ple_preempted_hs = [&](std::uint64_t hs_with_ple) -> bool {
+        if (ple_total_req == 0 || !in.expert_hs_enabled || in.settled_expert_hs_bytes.has_value()) {
+            return false;
+        }
+        HostBudgetPlanInput in_no_ple = in;
+        in_no_ple.ple_table_working_set_bytes = 0;
+        in_no_ple.ple_seq_history_bytes = 0;
+        const HostBudgetPlan base_no_ple = plan_host_budgets(in_no_ple);
+        return base_no_ple.feasible && (hs_with_ple < base_no_ple.expert_hs_budget_bytes);
+    };
 
     std::uint64_t expert_floor = 0;
     if (in.expert_hs_enabled && in.expert_hs_overflow_bytes > 0) {
@@ -174,6 +199,13 @@ HostBudgetPlan plan_host_budgets(const HostBudgetPlanInput & in) {
     // allocated bytes and simply cap cold KV by (after_active_kv - settled_hs).
     if (in.settled_expert_hs_bytes.has_value()) {
         const std::uint64_t settled_hs = *in.settled_expert_hs_bytes;
+        if (ple_total_req > 0 && settled_hs > after_active_kv) {
+            plan.feasible = false;
+            plan.expert_hs_budget_bytes = settled_hs;
+            plan.error = "insufficient usable host RAM for co-admitted PLE working set alongside settled Host HS";
+            plan.reason = "tier0_ple_exceeds_settled_hs_ram";
+            return plan;
+        }
         plan.expert_hs_budget_bytes = settled_hs;
         const std::uint64_t rem_for_kv = sat_sub(after_active_kv, settled_hs);
 
@@ -243,6 +275,7 @@ HostBudgetPlan plan_host_budgets(const HostBudgetPlanInput & in) {
             } else {
                 plan.expert_hs_budget_bytes = align_down(std::min(after_active_kv, hs_full), kHsAlignGranularity);
             }
+            plan.ple_preempted_hs = compute_exact_ple_preempted_hs(plan.expert_hs_budget_bytes);
         }
         plan.kv_pool_total_bytes = plan.kv_active_req_bytes;
         plan.kv_staging_cap_bytes = 0;
@@ -275,6 +308,7 @@ HostBudgetPlan plan_host_budgets(const HostBudgetPlanInput & in) {
             } else {
                 plan.expert_hs_budget_bytes = align_down(std::min(rem_for_hs, hs_full), kHsAlignGranularity);
             }
+            plan.ple_preempted_hs = compute_exact_ple_preempted_hs(plan.expert_hs_budget_bytes);
         }
         plan.kv_pool_total_bytes = sat_add(plan.kv_active_req_bytes, plan.kv_cold_pool_bytes);
         plan.kv_staging_cap_bytes = compute_staging_subcap(plan.kv_cold_pool_bytes);
@@ -298,6 +332,7 @@ HostBudgetPlan plan_host_budgets(const HostBudgetPlanInput & in) {
                 // Constrained RAM: keep ~80% for Host HS and up to ~20% for KV cold pool.
                 plan.expert_hs_budget_bytes = align_down((after_active_kv * 80ULL) / 100ULL, kHsAlignGranularity);
             }
+            plan.ple_preempted_hs = compute_exact_ple_preempted_hs(plan.expert_hs_budget_bytes);
         }
         const std::uint64_t rem_for_kv = sat_sub(after_active_kv, plan.expert_hs_budget_bytes);
         plan.kv_cold_pool_bytes = std::min<std::uint64_t>(
@@ -317,10 +352,13 @@ HostBudgetPlan plan_host_budgets(const HostBudgetPlanInput & in) {
 
     if (in.expert_hs_enabled && in.expert_hs_explicit_bytes.has_value()) {
         plan.expert_hs_budget_bytes = std::min(*in.expert_hs_explicit_bytes, after_active_kv);
+        plan.ple_preempted_hs = compute_exact_ple_preempted_hs(plan.expert_hs_budget_bytes);
         const std::uint64_t rem_for_kv = sat_sub(after_active_kv, plan.expert_hs_budget_bytes);
         plan.kv_cold_pool_bytes = std::min(default_cap, rem_for_kv);
         plan.clamped_by_ppr = (plan.kv_cold_pool_bytes < default_cap);
-        plan.reason = plan.clamped_by_ppr ? "ppr_auto_explicit_hs_clamped_kv" : "ppr_auto_explicit_hs_full_kv";
+        plan.reason = plan.ple_preempted_hs
+            ? "ppr_auto_ple_preempted_explicit_hs"
+            : (plan.clamped_by_ppr ? "ppr_auto_explicit_hs_clamped_kv" : "ppr_auto_explicit_hs_full_kv");
     } else if (!in.expert_hs_enabled || hs_full == 0) {
         // Type A full-resident or Type B UMA (no Host HS): safe 35% share capped by default_cap.
         plan.expert_hs_budget_bytes = 0;
@@ -342,15 +380,16 @@ HostBudgetPlan plan_host_budgets(const HostBudgetPlanInput & in) {
             plan.clamped_by_ppr = (plan.kv_cold_pool_bytes < default_cap);
             plan.reason = "ppr_auto_full_hs_surplus_kv";
         } else {
-            // Branch B: Constrained host RAM (e.g., 235B on 64 GiB) -> keep KV bounded at ~15%
+            // Branch B: Constrained host RAM -> keep KV bounded at ~15%
             // (clamped to [kv_min, default_cap]) and preserve ~85% for Host HS hot experts.
             const std::uint64_t share_15 = (after_active_kv * 15ULL) / 100ULL;
             const std::uint64_t bounded_kv = std::min(default_cap, std::max(kv_min, share_15));
             plan.kv_cold_pool_bytes = std::min(bounded_kv, after_active_kv);
             plan.expert_hs_budget_bytes = align_down(
                 sat_sub(after_active_kv, plan.kv_cold_pool_bytes), kHsAlignGranularity);
+            plan.ple_preempted_hs = compute_exact_ple_preempted_hs(plan.expert_hs_budget_bytes);
             plan.clamped_by_ppr = (plan.kv_cold_pool_bytes < default_cap);
-            plan.reason = "ppr_auto_constrained_split";
+            plan.reason = plan.ple_preempted_hs ? "ppr_auto_ple_preempted_hs_split" : "ppr_auto_constrained_split";
         }
     }
 
@@ -389,6 +428,8 @@ HostBudgetPlan PprHostBudgetBroker::reserve_active_kv(std::uint64_t active_kv_by
     in.kv_ram_budget_override = cfg_.kv_ram_budget_override;
     in.default_kv_cap_bytes = cfg_.default_kv_cap_bytes;
     in.kv_active_req_bytes = sat_add(cfg_.kv_active_req_bytes, active_kv_bytes);
+    in.ple_table_working_set_bytes = ple_table_bytes_;
+    in.ple_seq_history_bytes = ple_seq_history_bytes_;
     in.expert_hs_enabled = expert_hs_enabled_;
     in.expert_hs_overflow_bytes = expert_hs_overflow_bytes_;
     in.expert_hs_floor_bytes = expert_hs_floor_bytes_;
@@ -407,6 +448,62 @@ HostBudgetPlan PprHostBudgetBroker::reserve_active_kv(std::uint64_t active_kv_by
 void PprHostBudgetBroker::release_active_kv(std::uint64_t active_kv_bytes) noexcept {
     std::lock_guard<std::mutex> lock(mu_);
     cfg_.kv_active_req_bytes = sat_sub(cfg_.kv_active_req_bytes, active_kv_bytes);
+}
+
+HostBudgetPlan PprHostBudgetBroker::reserve_ple_working_set(std::uint64_t table_bytes,
+                                                            std::uint64_t seq_history_bytes) {
+    std::lock_guard<std::mutex> lock(mu_);
+    HostBudgetPlanInput in;
+    in.initial_avail_host_bytes = sampled_avail_bytes_;
+    in.desktop_active = cfg_.desktop_active;
+    in.fixed_overhead_bytes = fixed_overhead_bytes_;
+    in.uma_shared_vram_bytes = settled_uma_shared_bytes_;
+    in.ppr_active = cfg_.ppr_active || (table_bytes > 0) || (seq_history_bytes > 0);
+    in.has_prompt_cache = cfg_.has_prompt_cache;
+    in.kv_mode = cfg_.kv_mode;
+    in.requested_cache_ram_mib = cfg_.requested_cache_ram_mib;
+    in.cache_ram_explicit = cfg_.cache_ram_explicit;
+    in.kv_ram_budget_override = cfg_.kv_ram_budget_override;
+    in.default_kv_cap_bytes = cfg_.default_kv_cap_bytes;
+    in.kv_active_req_bytes = cfg_.kv_active_req_bytes;
+    in.ple_table_working_set_bytes = sat_add(ple_table_bytes_, table_bytes);
+    in.ple_seq_history_bytes = sat_add(ple_seq_history_bytes_, seq_history_bytes);
+    in.expert_hs_enabled = expert_hs_enabled_;
+    in.expert_hs_overflow_bytes = expert_hs_overflow_bytes_;
+    in.expert_hs_floor_bytes = expert_hs_floor_bytes_;
+    in.expert_hs_explicit_bytes = explicit_hs_bytes_;
+    if (expert_hs_settled_) {
+        in.settled_expert_hs_bytes = settled_expert_hs_bytes_;
+    }
+
+    const HostBudgetPlan plan = plan_host_budgets(in);
+    if (plan.feasible) {
+        ple_table_bytes_ = in.ple_table_working_set_bytes;
+        ple_seq_history_bytes_ = in.ple_seq_history_bytes;
+    }
+    return plan;
+}
+
+void PprHostBudgetBroker::release_ple_working_set(std::uint64_t table_bytes,
+                                                  std::uint64_t seq_history_bytes) noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    ple_table_bytes_ = sat_sub(ple_table_bytes_, table_bytes);
+    ple_seq_history_bytes_ = sat_sub(ple_seq_history_bytes_, seq_history_bytes);
+}
+
+std::uint64_t PprHostBudgetBroker::reserved_ple_bytes() const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    return sat_add(ple_table_bytes_, ple_seq_history_bytes_);
+}
+
+std::uint64_t PprHostBudgetBroker::reserved_ple_table_bytes() const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    return ple_table_bytes_;
+}
+
+std::uint64_t PprHostBudgetBroker::reserved_ple_history_bytes() const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    return ple_seq_history_bytes_;
 }
 
 std::uint64_t PprHostBudgetBroker::reserve_expert_hs(const ExpertHsLeaseRequest & req) {
@@ -436,6 +533,8 @@ std::uint64_t PprHostBudgetBroker::reserve_expert_hs(const ExpertHsLeaseRequest 
     in.kv_ram_budget_override = cfg_.kv_ram_budget_override;
     in.default_kv_cap_bytes = cfg_.default_kv_cap_bytes;
     in.kv_active_req_bytes = cfg_.kv_active_req_bytes;
+    in.ple_table_working_set_bytes = ple_table_bytes_;
+    in.ple_seq_history_bytes = ple_seq_history_bytes_;
     in.expert_hs_enabled = true;
     in.expert_hs_overflow_bytes = req.paged_expert_bytes;
     in.expert_hs_floor_bytes = req.expert_hs_floor_bytes;
@@ -487,6 +586,8 @@ HostBudgetPlan PprHostBudgetBroker::finalize_kv_pool() {
     in.kv_ram_budget_override = cfg_.kv_ram_budget_override;
     in.default_kv_cap_bytes = cfg_.default_kv_cap_bytes;
     in.kv_active_req_bytes = cfg_.kv_active_req_bytes;
+    in.ple_table_working_set_bytes = ple_table_bytes_;
+    in.ple_seq_history_bytes = ple_seq_history_bytes_;
     in.expert_hs_enabled = expert_hs_enabled_;
     in.expert_hs_overflow_bytes = expert_hs_overflow_bytes_;
     in.expert_hs_floor_bytes = expert_hs_floor_bytes_;
@@ -533,6 +634,8 @@ void PprHostBudgetBroker::reset() noexcept {
     settled_uma_shared_bytes_ = 0;
     kv_cold_pool_bytes_ = 0;
     borrowed_kv_to_hs_bytes_ = 0;
+    ple_table_bytes_ = 0;
+    ple_seq_history_bytes_ = 0;
 }
 
 std::optional<std::uint64_t> PprHostBudgetBroker::initial_avail_host_bytes() const noexcept {
@@ -566,6 +669,10 @@ ScopedHostBudgetBroker::~ScopedHostBudgetBroker() noexcept {
 
 std::shared_ptr<PprHostBudgetBroker> active_host_budget_broker() noexcept {
     return tls_host_budget_broker;
+}
+
+void set_active_host_budget_broker_tls(std::shared_ptr<PprHostBudgetBroker> broker) noexcept {
+    tls_host_budget_broker = std::move(broker);
 }
 
 ScopedB1KvLayerMask::ScopedB1KvLayerMask(const std::vector<std::uint8_t> * mask) noexcept
@@ -865,10 +972,28 @@ EffectiveWarmPagesResult resolve_effective_warm_pages(
 KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) {
     KvAutoPlanResult res;
 
-    const std::uint64_t reserves = sat_add(
-        sat_add(in.safety_headroom_bytes, in.driver_misc_reserve_bytes),
-        sat_add(in.estimated_compute_workspace_bytes, in.recurrent_ssm_est_bytes));
-    const std::uint64_t v_avail = sat_sub(in.live_free_pre_kv_bytes, reserves);
+    if (in.model_kv_malformed) {
+        res.feasible = false;
+        res.route = KvAutoRoute::fail_closed;
+        res.tier = KvAutoTier::fail_closed;
+        res.reason = "malformed_kv_geometry";
+        res.error = "Malformed or corrupt model KV geometry cannot fall through to L0";
+        return res;
+    }
+
+    auto uma_hard_cap_for = [](std::uint64_t avail_bytes, bool has_authorized_d) noexcept -> std::uint64_t {
+        return has_authorized_d ? avail_bytes : ((avail_bytes * 85ULL) / 100ULL);
+    };
+
+    const std::uint64_t reserves = in.authorized_pool_cap_d_bytes.has_value()
+        ? sat_add(in.estimated_compute_workspace_bytes, in.recurrent_ssm_est_bytes)
+        : sat_add(
+              sat_add(in.safety_headroom_bytes, in.driver_misc_reserve_bytes),
+              sat_add(in.estimated_compute_workspace_bytes, in.recurrent_ssm_est_bytes));
+    const std::uint64_t v_base = in.authorized_pool_cap_d_bytes.has_value()
+        ? *in.authorized_pool_cap_d_bytes
+        : in.live_free_pre_kv_bytes;
+    const std::uint64_t v_avail = sat_sub(v_base, reserves);
     res.vram_avail_bytes = v_avail;
 
     // 1. Dynamic B2/B3 sub-parameter ladder by n_ctx & n_batch (explicit user overrides always win).
@@ -993,8 +1118,7 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
     const std::uint64_t est_m3_q3k_gpu = sat_add(sat_add(hot_bytes, cold_q3k_bytes), sum_bytes);
     const std::uint64_t est_m3_2_gpu  = sat_add(hot_bytes, sum_bytes);
 
-    // Round 3 P1-1 / P1-2 / P2-1 / P2-2:
-    // Shared exact codec per-layer-page sizing & unified cold candidate evaluator.
+    // Shared exact codec per-layer-page sizing & unified cold candidate evaluator:
     // - Shares kv_b3_layer_page_encoded_bytes() with KvB3ColdPageStore (exact G=64 vs G=32 group sizing).
     // - Separates unknown RAM budget (std::nullopt) from known zero remaining RAM (0ULL) for strict monotonicity.
     // - Evaluates true demotable pages (total_pages - min(hot_pages, sink + recent)) uniformly for tier
@@ -1432,8 +1556,10 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                     return res;
                 };
                 if (res.warm_pages > 0u) {
-                    if (in.env_class == EnvClass::type_b && in.live_free_pre_kv_bytes > 0ULL) {
-                        const std::uint64_t uma_hard = (v_avail * 85ULL) / 100ULL;
+                    if (in.env_class == EnvClass::type_b &&
+                        (in.authorized_pool_cap_d_bytes.has_value() || in.live_free_pre_kv_bytes > 0ULL)) {
+                        const std::uint64_t uma_hard = uma_hard_cap_for(
+                            v_avail, in.authorized_pool_cap_d_bytes.has_value());
                         const std::uint64_t combined = sat_add(res.est_gpu_kv_bytes, res.est_host_kv_bytes);
                         if (combined > uma_hard) {
                             return fail_explicit_warm("explicit_warm_exceeds_uma_hard_cap", combined, uma_hard);
@@ -1445,14 +1571,16 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                         }
                     } else if (in.per_gpu.size() >= 2u && res.per_gpu.size() == in.per_gpu.size()) {
                         for (std::size_t d = 0; d < in.per_gpu.size(); ++d) {
-                            if (in.per_gpu[d].live_free_pre_kv_bytes > 0ULL &&
+                            if ((in.per_gpu[d].authorized_pool_cap_d_bytes.has_value() ||
+                                 in.per_gpu[d].live_free_pre_kv_bytes > 0ULL) &&
                                 res.per_gpu[d].est_gpu_kv_bytes > res.per_gpu[d].vram_avail_bytes) {
                                 return fail_explicit_warm("explicit_warm_exceeds_vram_hard_cap",
                                                           res.per_gpu[d].est_gpu_kv_bytes,
                                                           res.per_gpu[d].vram_avail_bytes);
                             }
                         }
-                    } else if (in.live_free_pre_kv_bytes > 0ULL && res.est_gpu_kv_bytes > v_avail) {
+                    } else if ((in.authorized_pool_cap_d_bytes.has_value() || in.live_free_pre_kv_bytes > 0ULL) &&
+                               res.est_gpu_kv_bytes > v_avail) {
                         return fail_explicit_warm("explicit_warm_exceeds_vram_hard_cap", res.est_gpu_kv_bytes, v_avail);
                     }
                 }
@@ -1482,10 +1610,13 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                     !in.explicit_warm_lag1.value_or(false);
                 bool stage2a_blocked_uma = false;
                 if (prefer_stage2a_shallow_spill) {
-                    const std::uint64_t uma_hard_cap = (v_avail * 85ULL) / 100ULL;
+                    const bool uma_auth = (in.env_class == EnvClass::type_b && in.authorized_pool_cap_d_bytes.has_value());
+                    const std::uint64_t uma_hard_cap = uma_hard_cap_for(v_avail, in.authorized_pool_cap_d_bytes.has_value());
                     for (std::uint32_t w : candidates) {
                         const std::uint64_t w_host_b = est_host_warm_bytes_for(w);
-                        const bool host_ok = (in.host_avail_bytes == 0ULL) || (w_host_b <= in.host_avail_bytes / 10ULL);
+                        const bool host_ok = uma_auth
+                            ? true
+                            : ((in.host_avail_bytes == 0ULL) || (w_host_b <= in.host_avail_bytes / 10ULL));
                         const bool uma_ok = (in.env_class != EnvClass::type_b) ||
                             (sat_add(sat_add(gpu_b, host_b), w_host_b) <= uma_hard_cap &&
                              sat_add(gpu_b, w_host_b) <= sat_sub(v_avail, 256ULL * kMiB));
@@ -1528,6 +1659,7 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                     (total_paged_exp_all_devs <= in.host_avail_bytes);
 
                 auto check_single_dev = [&](EnvClass d_env,
+                                            bool d_has_authorized_d,
                                             std::uint64_t d_v_avail,
                                             std::uint64_t d_gpu_kv,
                                             std::uint64_t d_host_kv,
@@ -1540,7 +1672,7 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                         return false;
                     }
                     if (d_env == EnvClass::type_b) {
-                        const std::uint64_t uma_hard_cap = (d_v_avail * 85ULL) / 100ULL;
+                        const std::uint64_t uma_hard_cap = uma_hard_cap_for(d_v_avail, d_has_authorized_d);
                         if (sat_add(sat_add(d_gpu_kv, d_host_kv), d_warm_b) > uma_hard_cap) {
                             out_tag = "blocked_uma_hard_cap";
                             return false;
@@ -1608,7 +1740,8 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                             const std::uint64_t d_warm = est_warm_bytes_for(
                                 d_f16_kv, dev.q8_0_equiv_kv_bytes, dev.n_kv_layers, dev.layer_kv_geoms, pg.cold_dtype, d_wdtype, w);
                             std::string d_tag;
-                            if (!check_single_dev(dev.env_class, pg.vram_avail_bytes, pg.est_gpu_kv_bytes,
+                            if (!check_single_dev(dev.env_class, dev.authorized_pool_cap_d_bytes.has_value(),
+                                                  pg.vram_avail_bytes, pg.est_gpu_kv_bytes,
                                                   pg.est_host_kv_bytes, dev.paged_expert_bytes, d_warm, d_tag)) {
                                 all_ok = false;
                                 last_block = d_tag;
@@ -1622,10 +1755,18 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                             const std::uint64_t host_warm_b = want_lag1 ? 0ULL : est_host_warm_bytes_for(w);
                             if (!want_lag1 && host_warm_b > 0ULL) {
                                 const std::uint64_t new_host = sat_add(res.est_host_kv_bytes, host_warm_b);
-                                const std::uint64_t uma_cap = (v_avail * 85ULL) / 100ULL;
+                                bool any_dev_auth_d = in.authorized_pool_cap_d_bytes.has_value();
+                                for (const auto & dev_i : in.per_gpu) {
+                                    if (dev_i.authorized_pool_cap_d_bytes.has_value()) {
+                                        any_dev_auth_d = true;
+                                        break;
+                                    }
+                                }
+                                const bool uma_auth_mode = (in.env_class == EnvClass::type_b && any_dev_auth_d);
+                                const std::uint64_t uma_cap = uma_hard_cap_for(v_avail, any_dev_auth_d);
                                 const bool uma_over = (in.env_class == EnvClass::type_b && uma_cap > 0ULL &&
                                                        sat_add(res.est_gpu_kv_bytes, new_host) > uma_cap);
-                                const bool host_over = (in.host_avail_bytes > 0ULL &&
+                                const bool host_over = (!uma_auth_mode && in.host_avail_bytes > 0ULL &&
                                                         new_host > (in.host_avail_bytes * 4ULL) / 5ULL);
                                 if (uma_over || host_over) {
                                     last_block = uma_over ? "blocked_host_warm_uma_cap" : "blocked_host_warm_ram_cap";
@@ -1661,15 +1802,19 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                         const std::uint64_t w_b = est_warm_bytes_for(
                             f16_kv, q8_0_kv_bytes, in.n_kv_layers, in.layer_kv_geoms, cold, res.warm_dtype, w);
                         std::string tag;
-                        if (check_single_dev(in.env_class, v_avail, gpu_b, host_b, in.paged_expert_bytes, w_b, tag)) {
+                        if (check_single_dev(in.env_class, in.authorized_pool_cap_d_bytes.has_value(),
+                                             v_avail, gpu_b, host_b, in.paged_expert_bytes, w_b, tag)) {
                             const bool want_lag1 = in.explicit_warm_lag1.value_or(true);
                             const std::uint64_t host_warm_b = want_lag1 ? 0ULL : est_host_warm_bytes_for(w);
                             if (!want_lag1 && host_warm_b > 0ULL) {
                                 const std::uint64_t new_host = sat_add(res.est_host_kv_bytes, host_warm_b);
-                                const std::uint64_t uma_cap = (v_avail * 85ULL) / 100ULL;
+                                const bool uma_auth_mode =
+                                    (in.env_class == EnvClass::type_b && in.authorized_pool_cap_d_bytes.has_value());
+                                const std::uint64_t uma_cap = uma_hard_cap_for(
+                                    v_avail, in.authorized_pool_cap_d_bytes.has_value());
                                 const bool uma_over = (in.env_class == EnvClass::type_b && uma_cap > 0ULL &&
                                                        sat_add(res.est_gpu_kv_bytes, new_host) > uma_cap);
-                                const bool host_over = (in.host_avail_bytes > 0ULL &&
+                                const bool host_over = (!uma_auth_mode && in.host_avail_bytes > 0ULL &&
                                                         new_host > (in.host_avail_bytes * 4ULL) / 5ULL);
                                 if (uma_over || host_over) {
                                     last_block = uma_over ? "blocked_host_warm_uma_cap" : "blocked_host_warm_ram_cap";
@@ -1713,6 +1858,19 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
             "Speculative decoding requires Exact Elastic KV and cannot be combined with explicit --kv-b3-cold-dtype "
             "(disable speculative decoding for Paged Tiered KV, or remove --kv-b3-cold-dtype)",
             can_auto_q8_0 ? "skipped_explicit_cold_conflict" : q8_0_block_reason);
+    }
+
+    // Fixed non-full-attention state (recurrent, conv, SWA, replay, PLE, indexer cache) MUST
+    // satisfy device VRAM capacity before full-attention KV tiers can be admitted.
+    if (in.per_gpu.size() < 2 &&
+        in.env_class != EnvClass::cpu_fallback &&
+        (in.authorized_pool_cap_d_bytes.has_value() || in.live_free_pre_kv_bytes > 0ULL) &&
+        in.recurrent_ssm_est_bytes > 0ULL &&
+        reserves > v_base) {
+        return make_fail_result(
+            "fixed_non_full_state_exceeds_vram",
+            "Fixed non-full-attention state plus safety reserves exceeds available device VRAM before KV allocation",
+            can_auto_q8_0 ? "blocked_fixed_state_over_vram" : q8_0_block_reason);
     }
 
     // 2.5 Direction 5: Multi-GPU Layer-Split Per-GPU Planner (NEVER sum free VRAM across GPUs!).
@@ -1763,16 +1921,29 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
             const auto & dev = in.per_gpu[d];
             auto & ev = evals[d];
             ev.dev = &dev;
-            const std::uint64_t d_reserves = sat_add(
-                sat_add(dev.safety_headroom_bytes, dev.driver_misc_reserve_bytes),
-                sat_add(dev.estimated_compute_workspace_bytes, dev.recurrent_ssm_est_bytes));
-            ev.v_avail = sat_sub(dev.live_free_pre_kv_bytes, d_reserves);
+            const std::uint64_t d_reserves = dev.authorized_pool_cap_d_bytes.has_value()
+                ? sat_add(dev.estimated_compute_workspace_bytes, dev.recurrent_ssm_est_bytes)
+                : sat_add(
+                      sat_add(dev.safety_headroom_bytes, dev.driver_misc_reserve_bytes),
+                      sat_add(dev.estimated_compute_workspace_bytes, dev.recurrent_ssm_est_bytes));
+            const std::uint64_t d_base = dev.authorized_pool_cap_d_bytes.has_value()
+                ? *dev.authorized_pool_cap_d_bytes
+                : dev.live_free_pre_kv_bytes;
+            if ((dev.authorized_pool_cap_d_bytes.has_value() || dev.live_free_pre_kv_bytes > 0ULL) &&
+                dev.recurrent_ssm_est_bytes > 0ULL &&
+                d_reserves > d_base) {
+                return make_fail_result(
+                    "multi_gpu_fixed_non_full_state_exceeds_vram",
+                    "Per-device fixed non-full-attention state plus safety reserves exceeds GPU VRAM",
+                    can_auto_q8_0 ? "blocked_fixed_state_over_vram" : q8_0_block_reason);
+            }
+            ev.v_avail = sat_sub(d_base, d_reserves);
             const bool d_paged = (dev.paged_expert_bytes > 0);
             if (d_paged) any_dev_paged = true;
             if (dev.env_class == EnvClass::type_b) {
                 ev.kv_comfort = d_paged ? ((ev.v_avail * 30ULL) / 100ULL) : ((ev.v_avail * 50ULL) / 100ULL);
                 ev.kv_tight   = d_paged ? ((ev.v_avail * 55ULL) / 100ULL) : ((ev.v_avail * 75ULL) / 100ULL);
-                ev.kv_hard    = (ev.v_avail * 85ULL) / 100ULL;
+                ev.kv_hard    = uma_hard_cap_for(ev.v_avail, dev.authorized_pool_cap_d_bytes.has_value());
             } else {
                 std::uint64_t d_floor = 0ULL;
                 if (d_paged) {
@@ -1933,7 +2104,8 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                 std::uint64_t host_f16_kv = 0ULL;
                 std::uint64_t total_host_req = 0ULL;
                 for (const auto & ev : evals) {
-                    if (ev.dev->live_free_pre_kv_bytes > 0ULL && ev.est_m3_2_gpu > ev.kv_hard) {
+                    if ((ev.dev->authorized_pool_cap_d_bytes.has_value() || ev.dev->live_free_pre_kv_bytes > 0ULL) &&
+                        ev.est_m3_2_gpu > ev.kv_hard) {
                         return make_fail_result(
                             "multi_gpu_explicit_cold_insufficient_vram",
                             "Multi-GPU explicit cold dtype fail-closed: GPU " +
@@ -2076,7 +2248,7 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
         }
 
         // Per-GPU independent optimal cold tier selection (Regime A vs Regime B).
-        // Two-pass selection (v0.6.7 Review P1-1):
+        // Two-pass selection:
         //   Pass 1 assigns mandatory GPUs (cannot fit L2 Q4_0/Q3_K within kv_tight) to q3_ppr.
         //   Pass 2 promotes optional paged-MoE GPUs from L2 M3-1 to L3 M3-2 ONLY when the resulting
         //   combined Host Q3 footprint fits cleanly inside eff_q3_cap without forcing disk spill,
@@ -2360,8 +2532,9 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
         }
         std::optional<std::uint64_t> max_host_ram;
         if (in.env_class == EnvClass::type_b) {
-            if (in.live_free_pre_kv_bytes > 0ULL) {
-                const std::uint64_t uma_hard = (v_avail * 85ULL) / 100ULL;
+            if (in.authorized_pool_cap_d_bytes.has_value() || in.live_free_pre_kv_bytes > 0ULL) {
+                const std::uint64_t uma_hard = uma_hard_cap_for(
+                    v_avail, in.authorized_pool_cap_d_bytes.has_value());
                 const std::uint64_t pre_cold_uma = sat_add(sat_add(est_m3_2_gpu, exp_warm_gpu_b), exp_warm_host_b);
                 if (pre_cold_uma > uma_hard) {
                     const std::uint64_t deficit_b = pre_cold_uma - uma_hard;
@@ -2391,7 +2564,7 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                 max_host_ram = cpu_hard - pre_cold_cpu;
             }
         } else {
-            if (in.live_free_pre_kv_bytes > 0ULL) {
+            if (in.authorized_pool_cap_d_bytes.has_value() || in.live_free_pre_kv_bytes > 0ULL) {
                 std::uint64_t e_floor_ex = 0ULL;
                 if (is_moe_paged) {
                     const std::uint64_t want_f = std::clamp<std::uint64_t>(
@@ -2449,9 +2622,18 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
 
     // 4. Branch by hardware memory-domain class.
     if (in.env_class == EnvClass::cpu_fallback) {
-        const std::uint64_t cpu_comfort = (in.host_avail_bytes * 35ULL) / 100ULL;
-        const std::uint64_t cpu_tight   = (in.host_avail_bytes * 65ULL) / 100ULL;
-        const std::uint64_t cpu_hard    = (in.host_avail_bytes * 80ULL) / 100ULL;
+        const std::uint64_t cpu_comfort_total = (in.host_avail_bytes * 35ULL) / 100ULL;
+        const std::uint64_t cpu_tight_total   = (in.host_avail_bytes * 65ULL) / 100ULL;
+        const std::uint64_t cpu_hard_total    = (in.host_avail_bytes * 80ULL) / 100ULL;
+        if (in.host_avail_bytes > 0ULL && in.recurrent_ssm_est_bytes > cpu_hard_total) {
+            return make_fail_result(
+                "cpu_fixed_non_full_state_exceeds_host_ram",
+                "CPU fixed non-full-attention state exceeds safe host RAM ceiling",
+                can_auto_q8_0 ? "blocked_fixed_state_over_ram" : q8_0_block_reason);
+        }
+        const std::uint64_t cpu_comfort = sat_sub(cpu_comfort_total, in.recurrent_ssm_est_bytes);
+        const std::uint64_t cpu_tight   = sat_sub(cpu_tight_total, in.recurrent_ssm_est_bytes);
+        const std::uint64_t cpu_hard    = sat_sub(cpu_hard_total, in.recurrent_ssm_est_bytes);
         res.kv_comfort_bytes = cpu_comfort;
         res.kv_tight_bytes = cpu_tight;
 
@@ -2568,12 +2750,12 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
     }
 
     if (in.env_class == EnvClass::type_b) {
-        // Type B UMA: GPU and CPU share ONE physical RAM pool (U_avail = v_avail).
-        // Always evaluate total physical footprint (GPU_hot + GPU_sum + Host_cold) to avoid misrouting to CPU splits!
+        // Type B UMA: GPU and CPU share ONE physical RAM pool.
+        // Single-application contract: consume authorized pool_cap_D ONCE when supplied by planner.
         const std::uint64_t u_avail = v_avail;
         const std::uint64_t uma_comfort = is_moe_paged ? ((u_avail * 30ULL) / 100ULL) : ((u_avail * 50ULL) / 100ULL);
         const std::uint64_t uma_tight   = is_moe_paged ? ((u_avail * 55ULL) / 100ULL) : ((u_avail * 75ULL) / 100ULL);
-        const std::uint64_t uma_hard    = (u_avail * 85ULL) / 100ULL;
+        const std::uint64_t uma_hard    = uma_hard_cap_for(u_avail, in.authorized_pool_cap_d_bytes.has_value());
         res.kv_comfort_bytes = uma_comfort;
         res.kv_tight_bytes = uma_tight;
 
@@ -2586,7 +2768,7 @@ KvAutoPlanResult VramPlacementPlanner::plan_kv_auto(const KvAutoPlanInput & in) 
                 return make_exact_result(true, q8_0_kv_bytes, 0ULL,
                                          "uma_spec_exact_elastic_auto_q8_0", "auto_q8_0_spec_vram_pressure");
             }
-            // v0.6.5 Review P2-3 (Option A): Explicit quantized KV (e.g. -ctk q8_0 -ctv q8_0 / q4_0)
+            // Explicit quantized KV (e.g. -ctk q8_0 -ctv q8_0 / q4_0)
             // shares the same uma_hard admission ceiling as auto q8_0; F16/BF16 stays conservative at uma_tight.
             const std::uint64_t uma_spec_cap = in.current_kv_is_fp16_or_bf16 ? uma_tight : uma_hard;
             if (in.full_kv_bytes <= uma_spec_cap) {

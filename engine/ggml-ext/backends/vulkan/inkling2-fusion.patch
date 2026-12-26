@@ -1,13 +1,15 @@
 diff --git a/ggml/include/ggml-vulkan.h b/ggml/include/ggml-vulkan.h
-index ed5ea5f..b99194e 100644
+index ed5ea5f..665f91f 100644
 --- a/ggml/include/ggml-vulkan.h
 +++ b/ggml/include/ggml-vulkan.h
-@@ -18,6 +18,9 @@ GGML_BACKEND_API int  ggml_backend_vk_get_device_count(void);
+@@ -18,6 +18,11 @@ GGML_BACKEND_API int  ggml_backend_vk_get_device_count(void);
  GGML_BACKEND_API void ggml_backend_vk_get_device_description(int device, char * description, size_t description_size);
  GGML_BACKEND_API void ggml_backend_vk_get_device_memory(int device, size_t * free, size_t * total);
  
 +// PPR optional Vulkan Inkling-2 fused compute shaders extension (ggml-ext/backends/vulkan/inkling2-fusion.patch)
-+#define GGML_PPR_EXT_VULKAN_INKLING2_FUSION_ABI 1
++#define GGML_PPR_EXT_VULKAN_INKLING2_FUSION_ABI 2
++GGML_BACKEND_API void ggml_backend_vk_set_ppr_inkling2_fusion(ggml_backend_t backend, int mode);
++GGML_BACKEND_API int  ggml_backend_vk_get_ppr_inkling2_fusion(ggml_backend_t backend);
 +
  GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_vk_buffer_type(size_t dev_num);
  // pinned host buffer for use with the CPU backend for faster copies between CPU and GPU
@@ -79,7 +81,7 @@ index 150f0a2..8408749 100644
      uint32_t IL;
      uint32_t OL;
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-index e85b470..1dc1c1f 100644
+index e85b470..45c7e33 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
 @@ -1071,6 +1071,15 @@ struct vk_device_struct {
@@ -130,7 +132,7 @@ index e85b470..1dc1c1f 100644
  struct ggml_backend_vk_context {
      std::string name;
  
-@@ -1439,13 +1473,15 @@ struct ggml_backend_vk_context {
+@@ -1439,13 +1473,16 @@ struct ggml_backend_vk_context {
      // Bitmask of which fused ops need to write an intermediate value to memory.
      // Bit 'i' means nodes[start_of_fusion + i] writes to memory.
      // If there's no fusion, bit 0 is still set.
@@ -144,11 +146,12 @@ index e85b470..1dc1c1f 100644
      rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 +    inkling2_fusion_mode fused_inkling2_mode {INKLING2_FUSION_NONE};
 +    vk_inkling2_fusion_info fused_inkling2_info {};
++    int8_t ppr_inkling2_fusion_override {-1};
  
      // for GGML_VK_PERF_LOGGER
      std::unique_ptr<vk_perf_logger> perf_logger;
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 468798e..3dca853 100644
+index 468798e..2a76561 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -4575,6 +4575,39 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
@@ -507,7 +510,7 @@ index 468798e..3dca853 100644
      case GGML_OP_REPEAT:
          ggml_vk_repeat(ctx, compute_ctx, src0, node);
  
-@@ -17149,18 +17464,941 @@ uint32_t ggml_vk_fuse_multi_add(ggml_backend_vk_context * ctx, const struct ggml
+@@ -17149,18 +17464,960 @@ uint32_t ggml_vk_fuse_multi_add(ggml_backend_vk_context * ctx, const struct ggml
      return num_adds;
  }
  
@@ -1405,13 +1408,32 @@ index 468798e..3dca853 100644
 +    return true;
 +}
 +
-+static bool ggml_vk_inkling2_disabled() {
++static bool ggml_vk_inkling2_disabled(const ggml_backend_vk_context * ctx) {
++    if (ctx && ctx->ppr_inkling2_fusion_override >= 0) {
++        return ctx->ppr_inkling2_fusion_override == 0;
++    }
 +    static const bool disable_inkling2_fusion = getenv("GGML_VK_DISABLE_INKLING2_FUSION") != nullptr;
 +    return disable_inkling2_fusion;
 +}
 +
++extern "C" void ggml_backend_vk_set_ppr_inkling2_fusion(ggml_backend_t backend, int mode) {
++    if (!backend || !ggml_backend_is_vk(backend) || !backend->context) {
++        return;
++    }
++    auto * ctx = static_cast<ggml_backend_vk_context *>(backend->context);
++    ctx->ppr_inkling2_fusion_override = (mode < 0) ? int8_t(-1) : (mode == 0 ? int8_t(0) : int8_t(1));
++}
++
++extern "C" int ggml_backend_vk_get_ppr_inkling2_fusion(ggml_backend_t backend) {
++    if (!backend || !ggml_backend_is_vk(backend) || !backend->context) {
++        return 0;
++    }
++    const auto * ctx = static_cast<const ggml_backend_vk_context *>(backend->context);
++    return ggml_vk_inkling2_disabled(ctx) ? 0 : 1;
++}
++
 +static bool ggml_vk_try_match_inkling2(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int i, const char *& fusion_string, int * opt_span = nullptr) {
-+    if (ggml_vk_inkling2_disabled()) {
++    if (ggml_vk_inkling2_disabled(ctx)) {
 +        return false;
 +    }
 +    switch (cgraph->nodes[i]->op) {
@@ -1451,7 +1473,7 @@ index 468798e..3dca853 100644
  static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
      VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
      ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
-@@ -17317,17 +18555,19 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+@@ -17317,17 +18574,19 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
          // the fused result in an elementwise-way. This affects whether the memory for
          // the src is allowed to overlap the memory for the destination.
          // The array is sized to handle the largest fusion (asserted later).
@@ -1474,7 +1496,7 @@ index 468798e..3dca853 100644
                  ctx->num_additional_fused_ops = num_adds - 1;
                  fusion_string = "MULTI_ADD";
                  std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, true);
-@@ -17521,18 +18761,18 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+@@ -17521,18 +18780,18 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
              }
          }
          GGML_ASSERT(ctx->num_additional_fused_ops < (int)(sizeof(op_srcs_fused_elementwise) / sizeof(op_srcs_fused_elementwise[0])));
@@ -1498,7 +1520,7 @@ index 468798e..3dca853 100644
                  output_nodes[1] = cgraph->nodes[i + output_idx];
              }
  
-@@ -17575,6 +18815,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+@@ -17575,6 +18834,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                  ctx->fused_topk_qsa = false;
                  ctx->fused_hc_post_gate = false;
                  ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
@@ -1506,7 +1528,7 @@ index 468798e..3dca853 100644
                  fusion_string = nullptr;
              }
          }
-@@ -17629,6 +18870,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+@@ -17629,6 +18889,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
          i += ctx->num_additional_fused_ops;
          ctx->num_additional_fused_ops = 0;
          ctx->fused_ops_write_mask = 0;
@@ -1514,7 +1536,7 @@ index 468798e..3dca853 100644
      }
  
      ctx->last_total_flops = total_flops;
-@@ -17729,6 +18971,30 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+@@ -17729,6 +18990,30 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
      std::vector<bool> used(graph->n_nodes, false);
      std::set<ggml_tensor *> used_node_set;
  
@@ -1522,7 +1544,7 @@ index 468798e..3dca853 100644
 +    // preserves their node order atomically (matching CUDA inkling2.cu and upstream
 +    // snake/topk_qsa without inserting alloc-dep nodes, keeping 0/0 gallocr reallocs
 +    // across batch sizes; compute-time check_ranges / tensors_overlap guards aliasing).
-+    const bool keep_inkling2 = !ctx->device->disable_fusion && !ggml_vk_inkling2_disabled();
++    const bool keep_inkling2 = !ctx->device->disable_fusion && !ggml_vk_inkling2_disabled(ctx);
 +    std::vector<int> inkling2_span;
 +    std::vector<uint8_t> in_inkling2;
 +    if (keep_inkling2) {
@@ -1545,7 +1567,7 @@ index 468798e..3dca853 100644
      int first_unused = 0;
  
      // scheduled or zero-compute nodes in [lo, hi)
-@@ -17850,6 +19116,26 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+@@ -17850,6 +19135,26 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
              keep_pattern(hc_post_sigmoid_gate_pattern);
              continue;
          }
@@ -1572,7 +1594,7 @@ index 468798e..3dca853 100644
  
          // First, grab the next unused node.
          current_set.push_back(first_unused);
-@@ -17868,6 +19154,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+@@ -17868,6 +19173,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
              if (is_empty(graph->nodes[j])) {
                  continue;
              }
@@ -1582,7 +1604,7 @@ index 468798e..3dca853 100644
              // Protect every interior QSA node (not just the start): the mask branch is
              // independent, so it gets pulled out and breaks keep_pattern otherwise.
              auto const &in_qsa_pattern = [&](int n) -> bool {
-@@ -17920,6 +19209,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+@@ -17920,6 +19228,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
                      graph->nodes[j]->op == GGML_OP_MUL &&
                      graph->nodes[j-1]->op == GGML_OP_RMS_NORM) {
                      for (int k = j + 1; k < std::min(j + 15, graph->n_nodes); ++k) {
@@ -1592,7 +1614,7 @@ index 468798e..3dca853 100644
                          if (graph->nodes[k]->op == GGML_OP_ROPE && graph->nodes[k]->src[0] == graph->nodes[j]) {
                              params->add_alloc_dep(params->user_data, graph->nodes[j-1]->src[0], graph->nodes[k]);
                          }
-@@ -17940,7 +19232,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+@@ -17940,7 +19251,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
                      int view_idx = -1;
                      int set_rows_idx = -1;
                      for (int k = rope_idx + 1; k < std::min(rope_idx + 15, graph->n_nodes); ++k) {
@@ -1601,7 +1623,7 @@ index 468798e..3dca853 100644
                              continue;
                          }
                          if (view_idx == -1 && graph->nodes[k]->op == GGML_OP_VIEW && graph->nodes[k]->src[0] == graph->nodes[rope_idx]) {
-@@ -17977,6 +19269,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+@@ -17977,6 +19288,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
                      graph->nodes[j]->op == GGML_OP_ADD_ID &&
                      graph->nodes[j-1]->op == GGML_OP_MUL_MAT_ID) {
                      for (int k = j + 1; k < std::min(j + 15, graph->n_nodes); ++k) {
@@ -1611,7 +1633,7 @@ index 468798e..3dca853 100644
                          if (graph->nodes[k]->op == GGML_OP_MUL &&
                              graph->nodes[k]->src[0] == graph->nodes[j] &&
                              // src1 must either be weights or already processed
-@@ -17992,6 +19287,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+@@ -17992,6 +19306,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
                      graph->nodes[j]->op == GGML_OP_ADD &&
                      graph->nodes[j-1]->op == GGML_OP_MUL_MAT) {
                      for (int k = j + 1; k < std::min(j + 15, graph->n_nodes); ++k) {
@@ -1621,7 +1643,7 @@ index 468798e..3dca853 100644
                          if (graph->nodes[k]->op == GGML_OP_ADD &&
                              graph->nodes[k]->src[0] == graph->nodes[j] &&
                              // src1 must either be weights or already processed
-@@ -18007,6 +19305,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+@@ -18007,6 +19324,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
                      graph->nodes[j]->op == GGML_OP_ADD &&
                      graph->nodes[j-1]->op == GGML_OP_SSM_CONV) {
                      for (int k = j + 1; k < std::min(j + 15, graph->n_nodes); ++k) {
@@ -1631,7 +1653,7 @@ index 468798e..3dca853 100644
                          if (graph->nodes[k]->op == GGML_OP_UNARY &&
                              graph->nodes[k]->src[0] == graph->nodes[j]) {
                              current_set.push_back(k);
-@@ -18019,6 +19320,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+@@ -18019,6 +19339,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
                  if (j > 0 &&
                      graph->nodes[j]->op == GGML_OP_UNARY) {
                      for (int k = j + 1; k < std::min(j + 15, graph->n_nodes); ++k) {
@@ -1641,7 +1663,7 @@ index 468798e..3dca853 100644
                          ggml_tensor * mul = graph->nodes[k];
                          if (mul->op != GGML_OP_MUL || (mul->src[0] != graph->nodes[j] && mul->src[1] != graph->nodes[j])) {
                              continue;
-@@ -18048,6 +19352,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+@@ -18048,6 +19371,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
                  if (!is_empty(graph->nodes[j])) {
                      continue;
                  }

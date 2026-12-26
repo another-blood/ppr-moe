@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ppr/instance_dispatch.hpp"
 #include "ppr/runtime_config.hpp"
 
 #include <cstddef>
@@ -173,6 +174,7 @@ struct KvPagedPoolConfig {
     std::uint32_t b3_warm_pages = 0;         // Route 2 (Opt-in, 0 = off): per-layer Warm LRU pages
     bool          b3_warm_lag1 = false;      // Route 2 Stage 2B (Opt-in): Step-0 sync + Step-1+ GPU Lag-1 zero-split
     KvB3WarmDtype b3_warm_dtype = KvB3WarmDtype::auto_select; // Stage 3A/3B warm cache dtype
+    std::optional<bool> b3_pinned_scratch;   // Per-instance pinned scratch override (nullopt = env default)
 };
 
 struct KvPagedPoolStats {
@@ -215,6 +217,15 @@ public:
 
     // Context shift is explicitly forbidden in B2 v1 (§4.2.2).
     bool can_shift() const noexcept { return false; }
+
+    // Per-instance frozen KV Warm gather strategy table.
+    bool bind_and_freeze_warm_gather_ops(bool quant_ext_active) noexcept;
+    bool bind_test_warm_gather_ops(const KvWarmGatherOps & ops, bool freeze = true) noexcept;
+    const KvWarmGatherOps & warm_gather_ops() const noexcept { return warm_gather_ops_; }
+    bool warm_gather_ops_frozen() const noexcept { return warm_gather_ops_frozen_; }
+    const char * bound_warm_gather_mode() const noexcept {
+        return warm_gather_ops_.strategy_id ? warm_gather_ops_.strategy_id : "warm_none";
+    }
 
     // Read-only speculative cell allocation (used by llama_kv_cache::find_slot without mutating state).
     bool peek_allocate_cells(std::int32_t seq_id,
@@ -505,6 +516,8 @@ private:
     mutable std::vector<std::pair<std::int32_t, std::int32_t>> scratch_pc_b_;
     mutable std::vector<std::uint16_t> scratch_cell_epoch_;
     mutable std::uint16_t scratch_cell_stamp_ = 0;
+    KvWarmGatherOps warm_gather_ops_{make_builtin_kv_warm_gather_ops("warm_none")};
+    bool warm_gather_ops_frozen_ = false;
     mutable std::unordered_set<std::int32_t> scratch_cell_overflow_seen_;
 };
 

@@ -66,7 +66,7 @@ fi
 source "$project/scripts/llama-pin.env"
 # shellcheck source=ggml-ext.sh
 source "$project/scripts/ggml-ext.sh"
-ppr_resolve_ggml_ext "$project" "$mode" "$backend"
+ppr_resolve_ggml_ext "$project" "$mode" "macos-$backend"
 trace_patch="$project/engine/router-trace.patch"
 source_dir="$build_root/$mode/source"
 binary_dir="$build_root/$mode/cmake"
@@ -125,6 +125,7 @@ else
     fi
     ppr_verify_ggml_ext_tree "$source_dir" "$reference_tree" "$tree"
 fi
+ppr_check_build_cache_consistency "$build_root/$mode" "$binary_dir" "$tree" "$adapter_patch_sha256"
 
 metal_flag=OFF
 metal_embed_flag=OFF
@@ -158,3 +159,4 @@ ncpu=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
     -DLLAMA_BUILD_UI=OFF -DLLAMA_BUILD_MTMD=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_LLGUIDANCE=OFF
 
 "$cmake_bin" --build "$binary_dir" --target llama ppr-inspect ppr-typec-probe ppr-pack-aos ${extra_targets[@]+"${extra_targets[@]}"} --parallel "$ncpu"
+ppr_write_build_manifest "$project" "$build_root/$mode" "$binary_dir" "$mode" "$commit" "$base_tree" "$reference_tree" "$tree" "$adapter_patch_sha256" "macos-$backend"

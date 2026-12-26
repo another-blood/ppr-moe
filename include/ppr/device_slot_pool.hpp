@@ -29,8 +29,9 @@ struct DeviceVramBudgetOptions {
     // Optional resolved desktop VRAM cap percentage (<0.0 = fall back to PPR_DESKTOP_VRAM_MAX_PCT env,
     // 0.0 = explicitly disabled, [50.0, 99.5] = authoritative cap).
     double desktop_vram_max_pct = -1.0;
-    // Matches HeteroExperts/llama-context multi-GPU rule: only the primary display GPU carries
-    // desktop GUI safety headroom; secondary GPUs reserve kHeadlessVramReserveBytes.
+    // Optional per-device 3-state display probe (preferred over legacy boolean flag).
+    std::optional<DeviceDisplayProbe> device_display_probe;
+    // Legacy compatibility fallback used only when device_display_probe is unset and desktop_probe_override is set.
     bool is_primary_display_device = true;
 };
 
@@ -120,7 +121,44 @@ DeviceSlotPoolPlan plan_device_slot_pool(const ExpertSource & source,
                                          const DeviceInfo & device,
                                          const DeviceSlotPoolConfig & config);
 
-// Pure per-device resident-layer selection planner (P1-02 + P2-09).
+// Memory residency regime classification for MoE resident/paged split planning.
+enum class MemoryRegime : std::uint8_t {
+    Q1FullRes     = 0,
+    Q2TypeCUpload = 1,
+    Q3TypeCDisk   = 2,
+    Q4aUmaMid     = 3,
+    Q4bUmaLow     = 4,
+};
+
+const char * memory_regime_name(MemoryRegime regime) noexcept;
+
+struct PagedFloorInput {
+    DeviceTopologyClass topology = DeviceTopologyClass::discrete_gpu;
+    bool is_adreno_vulkan = false;
+    bool is_upload_bound_typec = false;
+    double gross_residency_ratio = 0.0;
+    bool fits_all_resident = false;
+    std::size_t experts_per_layer = 0;
+    std::size_t top_k = 0;
+    std::uint32_t effective_ubatch = 512;
+    std::uint32_t explicit_paged_floor_pct = 0; // 0 = auto, [20..95] = manual override
+};
+
+struct PagedFloorDecision {
+    MemoryRegime regime = MemoryRegime::Q3TypeCDisk;
+    std::uint32_t floor_bps = 2500;
+    std::uint32_t floor_pct = 25;
+    double active_working_set_est = 0.0;
+    std::uint32_t effective_ubatch = 512;
+    bool explicit_override = false;
+    const char * reason = "q3_typec_disk_conservative";
+};
+
+// Single-source pure classifier and paged-floor estimator shared by JointCapacitySolver
+// and HeteroExperts resident-layer selection.
+PagedFloorDecision compute_effective_paged_floor_bps(const PagedFloorInput & input) noexcept;
+
+// Pure per-device resident-layer selection planner.
 // Accounts for splittable per-layer paged bank capacity (matching DeviceSlotPool multi-bank
 // splitting) and updates per-class resident lock counts dynamically only when a layer locks.
 struct HeteroResidentLayerInput {
@@ -140,6 +178,10 @@ struct HeteroResidentPlanInput {
     DeviceTopologyClass topology = DeviceTopologyClass::discrete_gpu;
     bool is_adreno_vulkan = false;
     std::uint64_t host_usable_for_hs = 0;
+    std::size_t experts_per_layer = 0;
+    std::size_t top_k = 0;
+    std::uint32_t effective_ubatch = 512;
+    std::uint32_t explicit_paged_floor_pct = 0; // 0 = auto, [20..95] = manual override
 };
 
 struct HeteroResidentPlanResult {
@@ -147,6 +189,12 @@ struct HeteroResidentPlanResult {
     std::uint64_t resident_bytes = 0;
     std::uint64_t rem_paged_bytes = 0;
     std::size_t rem_paged_count = 0;
+    MemoryRegime memory_regime = MemoryRegime::Q1FullRes;
+    std::uint32_t effective_paged_floor_bps = 0;
+    std::uint32_t effective_paged_floor_pct = 0;
+    double paged_residency_ratio = 1.0;
+    bool explicit_paged_floor_override = false;
+    const char * floor_reason = "q1_full_resident";
 };
 
 HeteroResidentPlanResult select_hetero_resident_layers(const HeteroResidentPlanInput & input);
@@ -341,5 +389,117 @@ private:
     std::uint64_t decode_group_epoch_ = 0;
     DeviceSlotPoolStats stats_{};
 };
+
+// Frequency-protected 2Q slot bank state and anti-thrashing policy controls.
+struct Freq2qPolicyParams {
+    std::uint16_t promo_hysteresis = 2;
+    std::uint64_t evict_cooldown_steps = 4;
+    std::uint64_t promo_grace_steps = 2;
+    std::size_t max_promo_per_layer = 1;
+    bool promo_hysteresis_explicit = false;
+    bool evict_cooldown_explicit = false;
+    bool promo_grace_explicit = false;
+    bool max_promo_per_layer_explicit = false;
+    bool prefill_protect_decode_hot = false;
+    bool l1l2_antipingpong = true;
+};
+
+struct Freq2qPromoteCounters {
+    std::uint64_t vram_promotions = 0;
+    std::uint64_t promo_blocked_cooldown = 0;
+    std::uint64_t promo_blocked_hysteresis = 0;
+    std::uint64_t grace_overrides = 0;
+};
+
+struct Freq2qSlotEntry {
+    std::size_t layer = SIZE_MAX;
+    std::size_t expert = 0;
+    std::uint64_t last_use = 0;
+    std::uint64_t grace_until_step = 0;
+    std::uint16_t reside_hits = 0;
+    bool occupied = false;
+    bool protected_hot = false;
+};
+
+struct Freq2qBankState {
+    std::vector<Freq2qSlotEntry> entries;
+    std::size_t slots = 0;
+    std::size_t occupied_count = 0;
+    std::size_t protected_cap = 0;
+    std::size_t protected_count = 0;
+    std::size_t weakest_prot_slot = SIZE_MAX;
+    std::uint16_t weakest_prot_freq = 0;
+    std::uint64_t weakest_prot_step = 0;
+    bool weakest_prot_valid = false;
+    mutable std::size_t free_scan_cursor = 0;
+    std::vector<std::uint32_t> prob_slots;
+    std::vector<std::int32_t> slot_prob_pos;
+
+    void invalidate_weakest_prot() noexcept {
+        weakest_prot_valid = false;
+        weakest_prot_slot = SIZE_MAX;
+        weakest_prot_freq = 0;
+        weakest_prot_step = 0;
+    }
+    void add_prob_slot(std::size_t s) {
+        if (s < slot_prob_pos.size() && slot_prob_pos[s] < 0) {
+            slot_prob_pos[s] = static_cast<std::int32_t>(prob_slots.size());
+            prob_slots.push_back(static_cast<std::uint32_t>(s));
+        }
+    }
+    void remove_prob_slot(std::size_t s) noexcept {
+        if (s < slot_prob_pos.size()) {
+            const std::int32_t pos = slot_prob_pos[s];
+            if (pos >= 0) {
+                const std::size_t idx = static_cast<std::size_t>(pos);
+                const std::uint32_t back = prob_slots.back();
+                prob_slots[idx] = back;
+                slot_prob_pos[back] = pos;
+                prob_slots.pop_back();
+                slot_prob_pos[s] = -1;
+            }
+        }
+    }
+};
+
+// Compute effective raw frequency margin for freq_2q Protected replacement
+// (expert_freq_ accumulates 4 units per token hit).
+std::uint32_t freq2q_hysteresis_raw_margin(std::uint16_t promo_hysteresis,
+                                           bool explicit_enabled) noexcept;
+
+// Resolve effective prefill_protect_decode_hot state from physical regime facts.
+// Automatically enables protection on disk-paged regimes (Q3 / Q4a / Q4b) with
+// active paged layers under the freq_2q policy unless explicitly overridden.
+bool resolve_auto_prefill_protect_decode_hot(MemoryRegime regime,
+                                             std::size_t paged_layers,
+                                             bool policy_is_freq_2q,
+                                             bool has_explicit_override,
+                                             bool explicit_value) noexcept;
+
+// Evaluate and apply freq_2q Probation -> Protected promotion with optional anti-thrashing guards.
+bool freq2q_promote_to_protected(Freq2qBankState & cls,
+                                 std::size_t slot,
+                                 std::size_t il,
+                                 std::size_t expert,
+                                 const std::vector<std::vector<std::uint16_t>> & expert_freq,
+                                 std::vector<std::vector<std::uint64_t>> * cooldown_until_step,
+                                 std::uint64_t decode_steps,
+                                 const Freq2qPolicyParams & params,
+                                 bool is_decode_step,
+                                 std::size_t & prot_promos_this_layer,
+                                 Freq2qPromoteCounters & counters);
+
+// Select eviction victim from a freq_2q bank respecting Probation/Protected tiers,
+// anti-pingpong cold recycling, active-batch pins, and grace windows.
+std::size_t freq2q_select_victim(Freq2qBankState & cls,
+                                 std::size_t il,
+                                 const std::vector<std::uint32_t> & seen_gen,
+                                 std::uint32_t current_gen,
+                                 const std::vector<std::vector<std::uint16_t>> & expert_freq,
+                                 std::uint64_t decode_steps,
+                                 bool l1l2_antipingpong_enabled,
+                                 bool allow_grace_override,
+                                 bool * out_overrode_grace = nullptr,
+                                 bool * out_cold_recycled = nullptr);
 
 } // namespace ppr

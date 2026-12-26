@@ -484,6 +484,7 @@ StreamingKvPool::StreamingKvPool(const KvStreamingConfig & cfg,
     const unsigned hw = std::thread::hardware_concurrency();
     max_worker_threads_ = (hw >= 16u) ? 7u : ((hw >= 8u) ? 3u : ((hw >= 4u) ? 1u : 0u));
     valid_ = true;
+    stream_move_ops_ = make_builtin_kv_stream_move_ops("direct_merged_copy");
 }
 
 void StreamingKvPool::release_gpu_staging() noexcept {
@@ -640,6 +641,10 @@ void StreamingKvPool::bind_upload_backend(ggml_backend_t backend, std::uint32_t 
 
     auto * default_buft = ggml_backend_get_default_buffer_type(backend);
     if (!default_buft) {
+        if (!stream_move_ops_frozen_) {
+            stream_move_ops_ = make_builtin_kv_stream_move_ops("direct_merged_copy");
+            stream_move_ops_frozen_ = true;
+        }
         return;
     }
 
@@ -657,29 +662,44 @@ void StreamingKvPool::bind_upload_backend(ggml_backend_t backend, std::uint32_t 
     const char * be_name = ggml_backend_name(backend);
     const bool is_vulkan_backend = (be_name != nullptr) &&
         (std::strncmp(be_name, "Vulkan", 6) == 0 || std::strncmp(be_name, "vulkan", 6) == 0);
+    const bool is_metal_backend = (be_name != nullptr) &&
+        (std::strncmp(be_name, "Metal", 5) == 0 || std::strncmp(be_name, "metal", 5) == 0);
+    auto freeze_direct_fallback = [&]() noexcept {
+        if (!stream_move_ops_frozen_) {
+            stream_move_ops_ = make_builtin_kv_stream_move_ops(
+                is_metal_backend ? "metal_shared_direct" : "direct_merged_copy");
+            stream_move_ops_frozen_ = true;
+        }
+    };
     if (is_vulkan_backend && (wr_type_k != GGML_TYPE_F16 || wr_type_v != GGML_TYPE_F16)) {
+        freeze_direct_fallback();
         return;
     }
     for (const auto & ls : layers_) {
         if (!ls.cs_k || !ls.cs_v || !ls.cs_k->buffer || !ls.cs_v->buffer ||
             !ls.cs_k->data || !ls.cs_v->data) {
+            freeze_direct_fallback();
             return;
         }
         if ((ls.k_row_bytes % 2u) != 0u || (ls.v_row_bytes % 2u) != 0u ||
             ls.k_row_bytes != max_k_row_bytes_ || ls.v_row_bytes != max_v_row_bytes_) {
+            freeze_direct_fallback();
             return;
         }
         if (ls.cs_k->type != wr_type_k || ls.cs_v->type != wr_type_v ||
             ls.cs_k->ne[0] != wr_embd_k || ls.cs_v->ne[0] != wr_embd_v ||
             wr_embd_k <= 0 || wr_embd_v <= 0) {
+            freeze_direct_fallback();
             return;
         }
         if (ls.cs_k->ne[1] < static_cast<std::int64_t>(cfg_.cs_size) + 1 ||
             ls.cs_v->ne[1] < static_cast<std::int64_t>(cfg_.cs_size) + 1) {
+            freeze_direct_fallback();
             return;
         }
         if (ggml_backend_buffer_get_type(ls.cs_k->buffer) != default_buft ||
             ggml_backend_buffer_get_type(ls.cs_v->buffer) != default_buft) {
+            freeze_direct_fallback();
             return;
         }
     }
@@ -793,6 +813,10 @@ void StreamingKvPool::bind_upload_backend(ggml_backend_t backend, std::uint32_t 
     now_pinned_idx_ = 0u;
 
     gpu_scatter_ready_ = true;
+    if (!stream_move_ops_frozen_) {
+        stream_move_ops_ = make_builtin_kv_stream_move_ops("packed_h2d_gpu_scatter");
+        stream_move_ops_frozen_ = true;
+    }
     std::fprintf(stderr,
                  "[ppr-stream-kv] packed_h2d_scatter=on pinned_host=%d stage_rows=%u wr_rows=%u stage_vram=%.2f MiB\n",
                  pinned_ok ? 1 : 0,
@@ -802,6 +826,9 @@ void StreamingKvPool::bind_upload_backend(ggml_backend_t backend, std::uint32_t 
 }
 
 std::uint32_t StreamingKvPool::scatter_rows_for_subchunk(std::uint32_t cnt, std::uint32_t n_sel) const noexcept {
+    if (stream_move_ops_.compute_scatter_rows != nullptr) {
+        return stream_move_ops_.compute_scatter_rows(&stream_move_ops_, stage_cap_rows_, cnt, n_sel);
+    }
     if (!gpu_scatter_ready_ || stage_cap_rows_ == 0u) {
         return 0u;
     }
@@ -2976,8 +3003,12 @@ bool StreamingKvPool::execute_layer_sync(std::int32_t il,
     std::uint64_t h2d_pre_sync_ns = 0ULL;
     std::uint64_t h2d_step_bytes = 0ULL;
 
+    const bool ops_allows_packed =
+        (stream_move_ops_.should_use_packed_scatter != nullptr)
+            ? stream_move_ops_.should_use_packed_scatter(&stream_move_ops_, scatter_n, upload_backend_ != nullptr)
+            : (gpu_scatter_ready_ && scatter_n > 0u && upload_backend_ != nullptr);
     const bool use_packed_scatter =
-        gpu_scatter_ready_ && scatter_n > 0u && upload_backend_ != nullptr &&
+        ops_allows_packed &&
         pinned_k_ptr_[0] != nullptr && pinned_v_ptr_[0] != nullptr &&
         pinned_k_ptr_[1] != nullptr && pinned_v_ptr_[1] != nullptr &&
         gpu_stage_k_ != nullptr && gpu_stage_v_ != nullptr;

@@ -1,5 +1,11 @@
 // HeteroExperts core lifecycle, allocation, turn-boundary controls and accessors.
 #include "llama_hetero_internal.hpp"
+#include "ppr/desktop_budget.hpp"
+#include "ppr/pass_joint_solver.hpp"
+#include "ppr/pass_planner.hpp"
+#include "ppr/runtime_coordinator.hpp"
+#include "ppr/startup_capacity.hpp"
+#include "ppr/toml_config.hpp"
 
 namespace ppr {
 using namespace hetero_detail;
@@ -531,6 +537,7 @@ HeteroExperts::HeteroExperts(std::shared_ptr<const ExpertSource> source,
             ds.device_info.backend_name = be_name;
             ds.device_info.device_name = dev_desc;
             ds.device_info.arch_name = ggml_backend_dev_name(dev) ? ggml_backend_dev_name(dev) : "";
+            ds.device_info.pci_bus_id = init_vram.pci_bus_id;
             ds.device_info.device_index = spec.device_index;
             ds.device_info.total_vram_bytes = init_vram.total_bytes;
             ds.device_info.free_vram_bytes = init_vram.effective_free_bytes;
@@ -545,6 +552,9 @@ HeteroExperts::HeteroExperts(std::shared_ptr<const ExpertSource> source,
             if (ds.device_info.topology != DeviceTopologyClass::strong_uma_gpu) {
                 all_strong_uma_ = false;
             }
+            ds.display_probe = probe_device_display_for_device_info(ds.device_info, spec.device_index);
+            ds.resolved_device_guard = resolve_device_desktop_vram_guard(
+                config_.desktop_guard, ds.display_probe, config_.safety_headroom_bytes);
             ds.dev_stats.device_index = spec.device_index;
             ds.dev_stats.backend_name = be_name;
             ds.dev_stats.device_name = dev_desc;
@@ -572,11 +582,14 @@ HeteroExperts::HeteroExperts(std::shared_ptr<const ExpertSource> source,
             ds.dev_stats.owned_layers = ds.owned_layers.size();
         }
 
-        // Resolve all Type C runtime knobs uniformly through RuntimeOptions / ResolvedRuntimeConfig
-        // (CLI > --config > --config-dir > env > auto_preset > default).
+        // Resolve all Type C runtime knobs uniformly through per-instance ResolvedRuntimeConfig
+        // (preferred for instance isolation) or RuntimeOptions / server layers.
         const RuntimeOptions * scoped_rt = active_local_runtime_options();
+        const bool has_frozen_rt = config_.resolved_runtime_config.has_value();
         ResolvedRuntimeConfig rt;
-        if (scoped_rt) {
+        if (has_frozen_rt) {
+            rt = *config_.resolved_runtime_config;
+        } else if (scoped_rt) {
             rt = resolve_runtime_config(*scoped_rt, /*resolve_io_backend=*/true);
         } else {
             AutoPresetContext auto_ctx;
@@ -598,6 +611,8 @@ HeteroExperts::HeteroExperts(std::shared_ptr<const ExpertSource> source,
             }
             rt = resolve_server_runtime_config(auto_ctx, /*resolve_io_backend=*/true);
         }
+        scattered_overrides_ = rt.scattered;
+        const bool has_explicit_rt = has_frozen_rt || (scoped_rt != nullptr);
         normalize_pinned_sync_env(rt);
 
         // Enforce explicit GPU backend preference (e.g. PPR_BACKEND=metal / cuda / hip / vulkan)
@@ -630,45 +645,74 @@ HeteroExperts::HeteroExperts(std::shared_ptr<const ExpertSource> source,
         auto_opt_enabled_ = (rt.auto_opt == AutoOptMode::on);
         host_budget_broker_ = active_host_budget_broker();
 
-        if (config_.desktop_guard == DesktopVramGuardMode::auto_detect) {
+        desktop_policy_rt_ = rt;
+        aos_cache_setting_ = rt.aos_cache;
+        aos_cache_dir_ = rt.aos_cache_dir;
+        aos_pack_scope_ = rt.aos_pack_scope;
+        aos_pack_min_free_bytes_ = rt.aos_pack_min_free_bytes;
+        if (rt.has_authorized_desktop_policy) {
+            config_.desktop_guard = rt.desktop_vram_guard;
+        } else if (config_.desktop_guard == DesktopVramGuardMode::auto_detect) {
             config_.desktop_guard = rt.desktop_vram_guard;
         }
-        // Single-source budget contract: never re-read env vars when caller already resolved
-        // RuntimeOptions (scoped_rt) or explicitly supplied a budget (including explicit 0).
-        if (!scoped_rt && !config_.vram_cs_budget_explicit && config_.vram_cs_budget_bytes == 0) {
-            if (const auto env_cs = parse_optional_u64_env_with_alias(
-                    "PPR_CS_BUDGET", "PPR_VRAM_CS_BUDGET", 0, std::numeric_limits<std::uint64_t>::max())) {
-                config_.vram_cs_budget_bytes = *env_cs;
+        // Single-source budget contract: honor per-instance TOML/CLI overrides first,
+        // falling back to environment variables only when unset and not scoped.
+        if (!config_.vram_cs_budget_explicit && config_.vram_cs_budget_bytes == 0) {
+            if (rt.scattered.cs_budget.is_explicit_value()) {
+                config_.vram_cs_budget_bytes = rt.scattered.cs_budget.value;
                 config_.vram_cs_budget_explicit = true;
+            } else if (!rt.scattered.cs_budget.is_explicit_auto() && !scoped_rt) {
+                if (const auto env_cs = parse_optional_u64_env_with_alias(
+                        "PPR_CS_BUDGET", "PPR_VRAM_CS_BUDGET", 0, std::numeric_limits<std::uint64_t>::max())) {
+                    config_.vram_cs_budget_bytes = *env_cs;
+                    config_.vram_cs_budget_explicit = true;
+                }
             }
         }
-        if (!scoped_rt && !config_.host_hs_budget_explicit && config_.host_hs_budget_bytes == 0) {
-            if (const auto env_hs = parse_optional_u64_env_with_alias(
-                    "PPR_HS_BUDGET", "PPR_HOST_HS_BUDGET", 0, std::numeric_limits<std::uint64_t>::max())) {
-                config_.host_hs_budget_bytes = *env_hs;
+        if (!config_.host_hs_budget_explicit && config_.host_hs_budget_bytes == 0) {
+            if (rt.scattered.hs_budget.is_explicit_value()) {
+                config_.host_hs_budget_bytes = rt.scattered.hs_budget.value;
                 config_.host_hs_budget_explicit = true;
+            } else if (!rt.scattered.hs_budget.is_explicit_auto() && !scoped_rt) {
+                if (const auto env_hs = parse_optional_u64_env_with_alias(
+                        "PPR_HS_BUDGET", "PPR_HOST_HS_BUDGET", 0, std::numeric_limits<std::uint64_t>::max())) {
+                    config_.host_hs_budget_bytes = *env_hs;
+                    config_.host_hs_budget_explicit = true;
+                }
             }
         }
-        if (scoped_rt || rt.sources.hetero_vram_policy != ConfigSource::default_value) {
+        if (has_explicit_rt || rt.sources.hetero_vram_policy != ConfigSource::default_value) {
             config_.vram_policy = rt.hetero_vram_policy;
         }
-        if (scoped_rt || rt.sources.hetero_cold_cpu != ConfigSource::default_value) {
+        if (has_explicit_rt || rt.sources.hetero_cold_cpu != ConfigSource::default_value) {
             config_.cold_cpu_mode = rt.hetero_cold_cpu;
+        }
+        // Runtime strict_exact safety net: forbid active Cold-CPU and elastic KV under strict_exact.
+        if (rt.strict_exact) {
+            if (config_.cold_cpu_mode == HeteroColdCpuMode::always_on) {
+                throw Error(Failure::invalid_group,
+                            "strict_exact forbids Cold-CPU cooperative decode");
+            }
+            config_.cold_cpu_mode = HeteroColdCpuMode::off;
+            config_.elastic_kv.mode = ElasticKvBorrowMode::off;
         }
         resolved_ppr_preset_ = rt.ppr_preset;
         resolved_cold_cpu_source_ = rt.sources.hetero_cold_cpu;
         resolved_async_h2d_source_ = rt.sources.async_h2d;
-        // v0.6.3 Track C2: When Cold-CPU is active (auto/on, i.e., non-exact mode), allow
-        // Cold-CPU inside speculative verify batches by default so verify does not fall back
-        // to pure GPU H2D (which caused 4x H2D blowup and -45% slowdown in Track A2).
-        // Exact preset sets cold_cpu_mode=off -> spec_cold_cpu=false; explicit PPR_SPEC_COLD_CPU=0/1
-        // always overrides.
-        if (const char * sc_env = std::getenv("PPR_SPEC_COLD_CPU"); sc_env && *sc_env) {
+        // When Cold-CPU is active (auto/on, i.e., non-exact mode), allow Cold-CPU inside
+        // speculative verify batches by default; explicit config/env overrides take priority.
+        if (rt.strict_exact) {
+            config_.spec_cold_cpu = false;
+        } else if (rt.scattered.spec_cold_cpu.is_explicit_value()) {
+            config_.spec_cold_cpu = rt.scattered.spec_cold_cpu.value;
+        } else if (rt.scattered.spec_cold_cpu.is_explicit_auto()) {
+            config_.spec_cold_cpu = (config_.cold_cpu_mode != HeteroColdCpuMode::off);
+        } else if (const char * sc_env = std::getenv("PPR_SPEC_COLD_CPU"); sc_env && *sc_env) {
             config_.spec_cold_cpu = env_flag_enabled("PPR_SPEC_COLD_CPU");
         } else if (!config_.spec_cold_cpu) {
             config_.spec_cold_cpu = (config_.cold_cpu_mode != HeteroColdCpuMode::off);
         }
-        if (const char * ap = std::getenv("PPR_COLD_NVME_ASYNC_PATH"); ap && *ap) {
+        auto parse_cold_nvme_str = [&](const char * ap) {
             if (std::strcmp(ap, "workers") == 0) {
                 cold_nvme_async_path_ = ColdNvmeAsyncPath::workers;
             } else if (std::strcmp(ap, "uring_async") == 0) {
@@ -678,8 +722,15 @@ HeteroExperts::HeteroExperts(std::shared_ptr<const ExpertSource> source,
             } else {
                 cold_nvme_async_path_ = ColdNvmeAsyncPath::auto_select;
             }
+        };
+        if (rt.scattered.cold_nvme_async_path.is_explicit_value()) {
+            parse_cold_nvme_str(rt.scattered.cold_nvme_async_path.value.c_str());
+        } else if (rt.scattered.cold_nvme_async_path.is_explicit_auto()) {
+            cold_nvme_async_path_ = ColdNvmeAsyncPath::auto_select;
+        } else if (const char * ap = std::getenv("PPR_COLD_NVME_ASYNC_PATH"); ap && *ap) {
+            parse_cold_nvme_str(ap);
         }
-        if (const char * cr = std::getenv("PPR_COLD_HS_COST_ROUTE"); cr && *cr) {
+        auto parse_cost_route_str = [&](const char * cr) {
             if (std::strcmp(cr, "off") == 0 || std::strcmp(cr, "0") == 0 || std::strcmp(cr, "false") == 0) {
                 cold_hs_cost_route_mode_ = ColdHsCostRouteMode::off;
             } else if (std::strcmp(cr, "on") == 0 || std::strcmp(cr, "1") == 0 || std::strcmp(cr, "true") == 0) {
@@ -687,15 +738,58 @@ HeteroExperts::HeteroExperts(std::shared_ptr<const ExpertSource> source,
             } else {
                 cold_hs_cost_route_mode_ = ColdHsCostRouteMode::auto_select;
             }
+        };
+        if (rt.scattered.cold_hs_cost_route.is_explicit_value()) {
+            parse_cost_route_str(rt.scattered.cold_hs_cost_route.value.c_str());
+        } else if (rt.scattered.cold_hs_cost_route.is_explicit_auto()) {
+            cold_hs_cost_route_mode_ = ColdHsCostRouteMode::auto_select;
+        } else if (const char * cr = std::getenv("PPR_COLD_HS_COST_ROUTE"); cr && *cr) {
+            parse_cost_route_str(cr);
         }
-        if (const char * ms_env = std::getenv("PPR_HETERO_MULTI_SEQ_PLACE"); ms_env && *ms_env) {
-            multi_seq_place_enabled_ = env_flag_enabled("PPR_HETERO_MULTI_SEQ_PLACE");
+        if (rt.scattered.multi_seq_place.is_explicit_value()) {
+            multi_seq_place_enabled_ = rt.scattered.multi_seq_place.value;
+        } else if (rt.scattered.multi_seq_place.is_unset()) {
+            if (const char * ms_env = std::getenv("PPR_HETERO_MULTI_SEQ_PLACE"); ms_env && *ms_env) {
+                multi_seq_place_enabled_ = env_flag_enabled("PPR_HETERO_MULTI_SEQ_PLACE");
+            }
+        }
+        if (rt.scattered.slot_rebalance.is_explicit_value()) {
+            slot_rebalance_enabled_ = rt.scattered.slot_rebalance.value;
+        } else if (rt.scattered.slot_rebalance.is_explicit_auto()) {
+            slot_rebalance_enabled_ = true;
+        } else {
+            slot_rebalance_enabled_ = !env_flag_disabled("PPR_HETERO_SLOT_REBALANCE");
+        }
+        if (rt.scattered.metal_direct_shared.is_explicit_value()) {
+            metal_direct_shared_enabled_ = rt.scattered.metal_direct_shared.value;
+        } else if (rt.scattered.metal_direct_shared.is_explicit_auto()) {
+            metal_direct_shared_enabled_ = true;
+        } else {
+            metal_direct_shared_enabled_ = !env_flag_disabled("PPR_METAL_DIRECT_SHARED");
         }
         desktop_vram_max_pct_ = rt.desktop_vram_max_pct;
-        // v0.6.4 Adreno 735 Layer 1 (core-0diff): Detect Adreno Vulkan devices and enforce a
-        // default safe ubatch ceiling of 8 (staying on ggml-vulkan mul_mat_vec instead of the
-        // b12992 MULMAT_QUANT mul_mm.comp uber-shader that fails QGLC compilation on Adreno 735).
-        // Override with PPR_ADRENO_MAX_UBATCH=0 (disable) or 1..512.
+        if (desktop_policy_rt_.has_authorized_desktop_policy &&
+            desktop_vram_max_pct_ > kHardPoolPctCeiling) {
+            desktop_vram_max_pct_ = kHardPoolPctCeiling;
+        }
+        // Refresh per-device resolved guards using the policy-authorized runtime config.
+        for (auto & ds : devices_) {
+            if (desktop_policy_rt_.has_authorized_desktop_policy) {
+                ds.resolved_device_guard = resolve_authorized_device_desktop_guard(
+                    desktop_policy_rt_, ds.device_info, ds.display_probe,
+                    ds.device_index, config_.safety_headroom_bytes,
+                    nullptr, nullptr, &ds.authorized_budget);
+                if (ds.authorized_budget.matched) {
+                    ds.mem_pool_id = ds.authorized_budget.mem_pool_id;
+                }
+            } else {
+                ds.authorized_budget = AuthorizedDeviceBudgetSnapshot{};
+                ds.resolved_device_guard = resolve_device_desktop_vram_guard(
+                    config_.desktop_guard, ds.display_probe, config_.safety_headroom_bytes);
+            }
+        }
+        // Detect Adreno Vulkan devices and enforce default safe ubatch ceiling of 8.
+        // Override with adreno_max_ubatch=0 (disable) or 1..512.
         for (auto & ds : devices_) {
             if (ascii_contains_icase(ds.device_info.backend_name, "vulkan") &&
                 ascii_contains_icase(ds.device_info.device_name, "adreno")) {
@@ -705,13 +799,20 @@ HeteroExperts::HeteroExperts(std::shared_ptr<const ExpertSource> source,
         }
         if (has_adreno_vulkan_) {
             adreno_max_ubatch_limit_ = 8U;
-            if (const char * aub = std::getenv("PPR_ADRENO_MAX_UBATCH"); aub && *aub) {
-                char * end = nullptr;
-                const unsigned long long parsed = std::strtoull(aub, &end, 10);
-                if (end != aub) {
-                    adreno_max_ubatch_limit_ = (parsed == 0ULL)
-                        ? 0U
-                        : static_cast<std::size_t>(std::min<unsigned long long>(parsed, 512ULL));
+            if (rt.scattered.adreno_max_ubatch.is_explicit_value()) {
+                const std::uint32_t v = rt.scattered.adreno_max_ubatch.value;
+                adreno_max_ubatch_limit_ = (v == 0U)
+                    ? 0U
+                    : static_cast<std::size_t>(std::min<std::uint32_t>(v, 512U));
+            } else if (rt.scattered.adreno_max_ubatch.is_unset()) {
+                if (const char * aub = std::getenv("PPR_ADRENO_MAX_UBATCH"); aub && *aub) {
+                    char * end = nullptr;
+                    const unsigned long long parsed = std::strtoull(aub, &end, 10);
+                    if (end != aub) {
+                        adreno_max_ubatch_limit_ = (parsed == 0ULL)
+                            ? 0U
+                            : static_cast<std::size_t>(std::min<unsigned long long>(parsed, 512ULL));
+                    }
                 }
             }
             if (adreno_max_ubatch_limit_ > 0U) {
@@ -726,31 +827,59 @@ HeteroExperts::HeteroExperts(std::shared_ptr<const ExpertSource> source,
                          "removed in v0.6.1; ignoring. Use PPRHOT01, PPR_HS_WARMER, and PPR_COLD_NVME_ASYNC_PATH=auto.\n");
             config_.lookahead_prefetch = false;
         }
-        if (scoped_rt || rt.sources.hetero_max_promo_per_layer != ConfigSource::default_value) {
+        if (has_explicit_rt || rt.sources.hetero_max_promo_per_layer != ConfigSource::default_value) {
             config_.max_promotions_per_layer = rt.hetero_max_promo_per_layer;
         }
-        if (scoped_rt || rt.sources.hetero_promo_hysteresis != ConfigSource::default_value) {
+        if (rt.sources.hetero_max_promo_per_layer != ConfigSource::default_value) {
+            config_.freq2q_max_promo_per_layer_explicit = true;
+        }
+        if (has_explicit_rt || rt.sources.hetero_promo_hysteresis != ConfigSource::default_value) {
             config_.vram_promo_hysteresis = rt.hetero_promo_hysteresis;
         }
-        if (scoped_rt || rt.sources.hetero_promo_grace != ConfigSource::default_value) {
+        if (rt.sources.hetero_promo_hysteresis != ConfigSource::default_value) {
+            config_.freq2q_promo_hysteresis_explicit = true;
+        }
+        if (has_explicit_rt || rt.sources.hetero_promo_grace != ConfigSource::default_value) {
             config_.vram_promo_grace_steps = rt.hetero_promo_grace;
         }
-        if (scoped_rt || rt.sources.hetero_evict_cooldown != ConfigSource::default_value) {
+        if (rt.sources.hetero_promo_grace != ConfigSource::default_value) {
+            config_.freq2q_promo_grace_explicit = true;
+        }
+        if (has_explicit_rt || rt.sources.hetero_evict_cooldown != ConfigSource::default_value) {
             config_.vram_evict_cooldown_steps = rt.hetero_evict_cooldown;
         }
-        if (scoped_rt || rt.sources.hetero_hs_tiering != ConfigSource::default_value) {
+        if (rt.sources.hetero_evict_cooldown != ConfigSource::default_value) {
+            config_.freq2q_evict_cooldown_explicit = true;
+        }
+        if (has_explicit_rt || rt.sources.hetero_prefill_protect_decode_hot != ConfigSource::default_value) {
+            config_.prefill_protect_decode_hot = rt.hetero_prefill_protect_decode_hot;
+        }
+        if (rt.sources.hetero_prefill_protect_decode_hot != ConfigSource::default_value) {
+            config_.prefill_protect_decode_hot_explicit = true;
+        }
+        freq2q_promo_hysteresis_explicit_ = config_.freq2q_promo_hysteresis_explicit;
+        freq2q_evict_cooldown_explicit_ = config_.freq2q_evict_cooldown_explicit;
+        freq2q_promo_grace_explicit_ = config_.freq2q_promo_grace_explicit;
+        freq2q_max_promo_per_layer_explicit_ = config_.freq2q_max_promo_per_layer_explicit;
+        prefill_protect_decode_hot_explicit_ =
+            config_.prefill_protect_decode_hot_explicit || config_.prefill_protect_decode_hot;
+        prefill_protect_decode_hot_enabled_ = config_.prefill_protect_decode_hot;
+        if (has_explicit_rt || rt.sources.hetero_hs_tiering != ConfigSource::default_value) {
             config_.hs_cold_warm_tiering = (rt.hetero_hs_tiering != HeteroHsTieringMode::off);
         }
-        if (scoped_rt || rt.sources.hetero_resident_mode != ConfigSource::default_value) {
+        if (has_explicit_rt || rt.sources.hetero_resident_mode != ConfigSource::default_value) {
             config_.enable_resident_layers = rt.hetero_resident_mode;
         }
-        if (scoped_rt || rt.sources.hetero_resident_routes != ConfigSource::default_value) {
+        if (has_explicit_rt || rt.sources.hetero_paged_floor_pct != ConfigSource::default_value) {
+            config_.explicit_paged_floor_pct = rt.hetero_paged_floor_pct;
+        }
+        if (has_explicit_rt || rt.sources.hetero_resident_routes != ConfigSource::default_value) {
             config_.resident_route_observation = rt.hetero_resident_routes;
         }
-        if (scoped_rt || rt.sources.hetero_adaptive_ubatch != ConfigSource::default_value) {
+        if (has_explicit_rt || rt.sources.hetero_adaptive_ubatch != ConfigSource::default_value) {
             config_.adaptive_ubatch = rt.hetero_adaptive_ubatch;
         }
-        if (scoped_rt || rt.sources.hetero_driver_reserve != ConfigSource::default_value) {
+        if (has_explicit_rt || rt.sources.hetero_driver_reserve != ConfigSource::default_value) {
             config_.driver_misc_reserve_bytes = rt.hetero_driver_reserve;
         }
         if (rt.hetero_io_threads > 0) {
@@ -778,7 +907,7 @@ HeteroExperts::HeteroExperts(std::shared_ptr<const ExpertSource> source,
         uring_qd_ = std::clamp<std::size_t>(rt.io_uring_qd > 0 ? rt.io_uring_qd : 32, 4, 128);
         if (config_.direct_io_mode.has_value()) {
             direct_io_mode_ = *config_.direct_io_mode;
-        } else if (scoped_rt || rt.sources.io_uring_direct != ConfigSource::default_value) {
+        } else if (has_explicit_rt || rt.sources.io_uring_direct != ConfigSource::default_value) {
             direct_io_mode_ = rt.io_uring_direct;
         } else {
             direct_io_mode_ = source_->direct_io_mode();
@@ -788,20 +917,33 @@ HeteroExperts::HeteroExperts(std::shared_ptr<const ExpertSource> source,
         }
         async_overlap_mode_ = rt.async_overlap;
         async_h2d_mode_ = (rt.async_overlap == AsyncOverlapMode::off) ? AsyncOverlapMode::off : rt.async_h2d;
+        std::optional<AsyncOverlapMode> dual_branch_override = config_.async_dual_branch;
+        if (!dual_branch_override.has_value()) {
+            if (rt.scattered.async_dual_branch.is_explicit_value()) {
+                dual_branch_override = rt.scattered.async_dual_branch.value;
+            } else if (rt.scattered.async_dual_branch.is_explicit_auto()) {
+                dual_branch_override = AsyncOverlapMode::auto_select;
+            }
+        }
+        async_dual_branch_mode_ = resolve_async_dual_branch_mode(dual_branch_override);
         vk_async_h2d_min_bytes_ = config_.vk_async_h2d_min_bytes;
-        if (const char * v = std::getenv("PPR_VK_ASYNC_H2D_MIN_BYTES"); v && v[0] != '\0') {
-            char * end = nullptr;
-            const unsigned long long parsed = std::strtoull(v, &end, 10);
-            if (end != v) {
-                std::uint64_t scale = 1ULL;
-                if (*end == 'k' || *end == 'K') {
-                    scale = 1024ULL;
-                } else if (*end == 'm' || *end == 'M') {
-                    scale = 1024ULL * 1024ULL;
-                } else if (*end == 'g' || *end == 'G') {
-                    scale = 1024ULL * 1024ULL * 1024ULL;
+        if (rt.scattered.vk_async_h2d_min_bytes.is_explicit_value()) {
+            vk_async_h2d_min_bytes_ = rt.scattered.vk_async_h2d_min_bytes.value;
+        } else if (rt.scattered.vk_async_h2d_min_bytes.is_unset()) {
+            if (const char * v = std::getenv("PPR_VK_ASYNC_H2D_MIN_BYTES"); v && v[0] != '\0') {
+                char * end = nullptr;
+                const unsigned long long parsed = std::strtoull(v, &end, 10);
+                if (end != v) {
+                    std::uint64_t scale = 1ULL;
+                    if (*end == 'k' || *end == 'K') {
+                        scale = 1024ULL;
+                    } else if (*end == 'm' || *end == 'M') {
+                        scale = 1024ULL * 1024ULL;
+                    } else if (*end == 'g' || *end == 'G') {
+                        scale = 1024ULL * 1024ULL * 1024ULL;
+                    }
+                    vk_async_h2d_min_bytes_ = static_cast<std::uint64_t>(parsed) * scale;
                 }
-                vk_async_h2d_min_bytes_ = static_cast<std::uint64_t>(parsed) * scale;
             }
         }
         stats_.async_overlap_mode = async_overlap_mode_;
@@ -813,16 +955,24 @@ HeteroExperts::HeteroExperts(std::shared_ptr<const ExpertSource> source,
         spec_adaptive_d_mode_str_ = rt.spec_adaptive_d;
         hotspot_profile_path_ = config_.hotspot_profile_path;
         if (hotspot_profile_path_.empty()) {
-            if (const char * v = std::getenv("PPR_HOTSPOT_PROFILE"); v && v[0] != '\0') {
-                hotspot_profile_path_ = v;
+            if (rt.scattered.hotspot_profile.is_explicit_value()) {
+                hotspot_profile_path_ = rt.scattered.hotspot_profile.value;
+            } else if (rt.scattered.hotspot_profile.is_unset()) {
+                if (const char * v = std::getenv("PPR_HOTSPOT_PROFILE"); v && v[0] != '\0') {
+                    hotspot_profile_path_ = v;
+                }
             }
         }
         hotspot_prefill_vram_enabled_ = config_.hotspot_prefill_vram;
-        if (const char * v = std::getenv("PPR_HOTSPOT_PREFILL_VRAM"); v && v[0] != '\0') {
-            hotspot_prefill_vram_enabled_ =
-                !(std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 ||
-                  std::strcmp(v, "OFF") == 0 || std::strcmp(v, "false") == 0 ||
-                  std::strcmp(v, "no") == 0);
+        if (rt.scattered.hotspot_prefill_vram.is_explicit_value()) {
+            hotspot_prefill_vram_enabled_ = rt.scattered.hotspot_prefill_vram.value;
+        } else if (rt.scattered.hotspot_prefill_vram.is_unset()) {
+            if (const char * v = std::getenv("PPR_HOTSPOT_PREFILL_VRAM"); v && v[0] != '\0') {
+                hotspot_prefill_vram_enabled_ =
+                    !(std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 ||
+                      std::strcmp(v, "OFF") == 0 || std::strcmp(v, "false") == 0 ||
+                      std::strcmp(v, "no") == 0);
+            }
         }
         {
             std::size_t max_exp = 0;
@@ -849,6 +999,16 @@ HeteroExperts::HeteroExperts(std::shared_ptr<const ExpertSource> source,
         if (config_.hs_warmer_mode.has_value()) {
             hs_warmer_mode_ = *config_.hs_warmer_mode;
             hs_warmer_explicit_ = true;
+        } else if (rt.scattered.hs_warmer.is_explicit_value()) {
+            const std::string & v = rt.scattered.hs_warmer.value;
+            if (v == "off" || v == "0" || v == "false") hs_warmer_mode_ = HeteroHsWarmerMode::off;
+            else if (v == "sync") hs_warmer_mode_ = HeteroHsWarmerMode::sync;
+            else if (v == "on" || v == "1" || v == "true") hs_warmer_mode_ = HeteroHsWarmerMode::on;
+            else hs_warmer_mode_ = HeteroHsWarmerMode::auto_select;
+            hs_warmer_explicit_ = true;
+        } else if (rt.scattered.hs_warmer.is_explicit_auto()) {
+            hs_warmer_mode_ = HeteroHsWarmerMode::auto_select;
+            hs_warmer_explicit_ = true;
         } else {
             hs_warmer_mode_ = parse_hs_warmer_env(hs_warmer_explicit_);
             if (!hs_warmer_explicit_ && !auto_opt_enabled_) {
@@ -858,18 +1018,45 @@ HeteroExperts::HeteroExperts(std::shared_ptr<const ExpertSource> source,
         if (config_.pinned_hs_cap_bytes.has_value()) {
             pinned_hs_cap_bytes_ = config_.pinned_hs_cap_bytes;
             pinned_hs_explicit_ = true;
+        } else if (rt.scattered.pinned_hs_cap_mib.is_explicit_value()) {
+            const std::uint64_t mib = rt.scattered.pinned_hs_cap_mib.value;
+            pinned_hs_cap_bytes_ = (mib > (std::numeric_limits<std::uint64_t>::max() >> 20))
+                ? std::numeric_limits<std::uint64_t>::max()
+                : (mib << 20);
+            pinned_hs_explicit_ = true;
+        } else if (rt.scattered.pinned_hs_cap_mib.is_explicit_auto()) {
+            pinned_hs_cap_bytes_ = std::nullopt;
+            pinned_hs_explicit_ = true;
         } else {
             pinned_hs_cap_bytes_ = parse_pinned_hs_cap_env(pinned_hs_explicit_);
             if (!pinned_hs_explicit_ && !auto_opt_enabled_) {
                 pinned_hs_cap_bytes_ = 0ULL;
             }
         }
-        if (const char * trace_out = std::getenv("PPR_HETERO_TRACE_OUT"); trace_out && *trace_out) {
-            trace_out_path_ = trace_out;
+        if (rt.scattered.hetero_trace_out.is_explicit_value()) {
+            trace_out_path_ = rt.scattered.hetero_trace_out.value;
+        } else if (rt.scattered.hetero_trace_out.is_unset()) {
+            if (const char * trace_out = std::getenv("PPR_HETERO_TRACE_OUT"); trace_out && *trace_out) {
+                trace_out_path_ = trace_out;
+            }
         }
-        stage_trace_enabled_ = env_flag_enabled("PPR_HETERO_STAGE_TRACE") || !trace_out_path_.empty();
-        l2_device_timing_enabled_ = env_flag_enabled("PPR_L2_DEVICE_TIMING");
-        route_block_trace_enabled_ = env_flag_enabled("PPR_ROUTE_BLOCK_TRACE");
+        if (rt.scattered.hetero_stage_trace.is_explicit_value()) {
+            stage_trace_enabled_ = rt.scattered.hetero_stage_trace.value || !trace_out_path_.empty();
+        } else if (rt.scattered.hetero_stage_trace.is_unset()) {
+            stage_trace_enabled_ = env_flag_enabled("PPR_HETERO_STAGE_TRACE") || !trace_out_path_.empty();
+        } else {
+            stage_trace_enabled_ = !trace_out_path_.empty();
+        }
+        if (rt.scattered.l2_device_timing.is_explicit_value()) {
+            l2_device_timing_enabled_ = rt.scattered.l2_device_timing.value;
+        } else if (rt.scattered.l2_device_timing.is_unset()) {
+            l2_device_timing_enabled_ = env_flag_enabled("PPR_L2_DEVICE_TIMING");
+        }
+        if (rt.scattered.route_block_trace.is_explicit_value()) {
+            route_block_trace_enabled_ = rt.scattered.route_block_trace.value;
+        } else if (rt.scattered.route_block_trace.is_unset()) {
+            route_block_trace_enabled_ = env_flag_enabled("PPR_ROUTE_BLOCK_TRACE");
+        }
         stats_.stage_trace_enabled = stage_trace_enabled_;
         if (stage_trace_enabled_) {
             trace_origin_ns_ = steady_now_ns();
@@ -877,7 +1064,11 @@ HeteroExperts::HeteroExperts(std::shared_ptr<const ExpertSource> source,
                 trace_events_.reserve(4096);
             }
         }
-        roctx_enabled_ = env_flag_enabled("PPR_HETERO_TRACE_ROCTX");
+        if (rt.scattered.hetero_trace_roctx.is_explicit_value()) {
+            roctx_enabled_ = rt.scattered.hetero_trace_roctx.value;
+        } else if (rt.scattered.hetero_trace_roctx.is_unset()) {
+            roctx_enabled_ = env_flag_enabled("PPR_HETERO_TRACE_ROCTX");
+        }
         if (roctx_enabled_) {
             auto load_sym = [](void * h, const char * sym) -> void * {
                 return dlsym(h, sym);
@@ -913,14 +1104,45 @@ HeteroExperts::HeteroExperts(std::shared_ptr<const ExpertSource> source,
         resolved_probe_ = config_.desktop_probe_override
             ? *config_.desktop_probe_override
             : probe_desktop_environment();
-        resolved_guard_ = resolve_desktop_vram_guard(
-            config_.desktop_guard, resolved_probe_, config_.safety_headroom_bytes);
+        if (desktop_policy_rt_.has_authorized_desktop_policy && !devices_.empty()) {
+            resolved_guard_ = devices_[0].resolved_device_guard;
+            for (std::size_t di = 1u; di < devices_.size(); ++di) {
+                const auto & dg = devices_[di].resolved_device_guard;
+                if (dg.guard_active) {
+                    resolved_guard_.guard_active = true;
+                }
+                if (dg.unsafe_override_warning) {
+                    resolved_guard_.unsafe_override_warning = true;
+                }
+                resolved_guard_.safety_headroom_bytes =
+                    std::max(resolved_guard_.safety_headroom_bytes, dg.safety_headroom_bytes);
+                resolved_guard_.min_free_vram_guard_bytes =
+                    std::max(resolved_guard_.min_free_vram_guard_bytes, dg.min_free_vram_guard_bytes);
+            }
+        } else {
+            resolved_guard_ = resolve_desktop_vram_guard(
+                config_.desktop_guard, resolved_probe_, config_.safety_headroom_bytes);
+        }
 
         if (resolved_guard_.unsafe_override_warning) {
             std::fprintf(stderr,
                          "[ppr-hetero] WARNING: desktop-vram-guard=off while desktop session is active (%s); "
                          "VRAM exhaustion may crash Wayland/X11 compositor\n",
                          resolved_probe_.reason.c_str());
+            for (const auto & ds : devices_) {
+                if (ds.resolved_device_guard.unsafe_override_warning) {
+                    const std::string & sid = !ds.display_probe.stable_device_id.empty()
+                        ? ds.display_probe.stable_device_id
+                        : ds.device_info.pci_bus_id;
+                    std::fprintf(stderr,
+                                 "[ppr-hetero] WARNING: high-risk guard override on gpu[%d] stable_device_id=%s "
+                                 "pool=%u reason=%s\n",
+                                 ds.device_index,
+                                 sid.empty() ? "<unknown>" : sid.c_str(),
+                                 ds.mem_pool_id,
+                                 ds.display_probe.probe_reason.empty() ? "override" : ds.display_probe.probe_reason.c_str());
+                }
+            }
         }
 
         // Create tiny host slot_map tensors upfront (~24 KiB for 48L) so probe dry-runs and
@@ -1164,6 +1386,18 @@ std::vector<std::string> format_adreno_quant_risk_warnings(const AdrenoQuantRisk
     return warnings;
 }
 
+std::optional<std::string> format_adreno_integer_dot_hint(const AdrenoQuantRiskSummary & summary,
+                                                          bool integer_dot_disabled) {
+    const std::size_t q4k_total = summary.q4_k_non_expert + summary.q4_k_expert;
+    if (integer_dot_disabled || q4k_total == 0) {
+        return std::nullopt;
+    }
+    return "[ppr-adreno] HINT: " + std::to_string(q4k_total) +
+           " Q4_K tensor(s) placed on Adreno Vulkan with integer dot product enabled; "
+           "if you hit pipeline creation or shader errors on Android 15/16 Adreno drivers, "
+           "set GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1.";
+}
+
 bool has_vulkan_adreno_q4k_ext() noexcept {
     return ggml_ext::kCaps.vulkan_adreno_q4k;
 }
@@ -1283,6 +1517,8 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
         }
         std::uint64_t cumulative_paged_expert_bytes = 0;
         std::uint64_t remaining_discrete_owned_bytes = total_discrete_owned_bytes;
+        std::map<std::uint32_t, std::uint64_t> shared_pool_rem_by_id;
+        std::map<std::uint32_t, bool> shared_pool_seeded;
 
         for (std::size_t d = 0; d < n_devices; ++d) {
             auto & ds = devices_[d];
@@ -1313,17 +1549,91 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
             ds.vram_budget.resident_non_expert_bytes = lin.model_resident_non_expert_bytes;
             ds.vram_budget.kv_and_ssm_bytes = lin.kv_and_ssm_bytes;
             ds.vram_budget.compute_workspace_bytes = compute_res;
-            // P1-5: Align with llama-context.cpp multi-GPU iron rule: only primary display GPU (d == 0)
-            // carries desktop GUI safety headroom; secondary GPUs reserve headless headroom only.
-            const std::uint64_t eff_headroom = (d == 0)
-                ? compute_effective_desktop_headroom(guard, ds.device_info.total_vram_bytes, desktop_vram_max_pct_)
-                : kHeadlessVramReserveBytes;
-            const std::uint64_t dev_min_free_guard = (d == 0)
-                ? guard.min_free_vram_guard_bytes
-                : kHeadlessMinFreeVramGuardBytes;
+            // Per-device 3-state display guard resolution (policy-authorized when planner ran;
+            // eliminates device_index == 0 assumption and honors dual-permission locks & unified pool balance).
+            std::optional<std::uint64_t> dev_uma_reserved_floor;
+            AuthorizedDeviceBudgetSnapshot dev_budget_snap{};
+            const ResolvedDesktopVramGuard dev_guard = desktop_policy_rt_.has_authorized_desktop_policy
+                ? resolve_authorized_device_desktop_guard(
+                      desktop_policy_rt_, ds.device_info, ds.display_probe,
+                      ds.device_index, config_.safety_headroom_bytes,
+                      nullptr, &dev_uma_reserved_floor, &dev_budget_snap)
+                : resolve_device_desktop_vram_guard(
+                      config_.desktop_guard, ds.display_probe, config_.safety_headroom_bytes);
+            ds.resolved_device_guard = dev_guard;
+            ds.authorized_budget = dev_budget_snap;
+            if (dev_budget_snap.matched) {
+                ds.mem_pool_id = dev_budget_snap.mem_pool_id;
+            }
+            const double dev_eff_max_pct = dev_budget_snap.explicit_max_pct.has_value()
+                ? *dev_budget_snap.explicit_max_pct
+                : desktop_vram_max_pct_;
+            std::uint64_t eff_headroom = dev_guard.guard_active
+                ? compute_effective_desktop_headroom(dev_guard, ds.device_info.total_vram_bytes, dev_eff_max_pct)
+                : dev_guard.safety_headroom_bytes;
+            if (!dev_guard.guard_active &&
+                dev_budget_snap.explicit_max_pct.has_value() &&
+                *dev_budget_snap.explicit_max_pct >= 50.0 &&
+                *dev_budget_snap.explicit_max_pct <= 99.5 &&
+                ds.device_info.total_vram_bytes > 0ULL) {
+                const double reserve_frac = (100.0 - *dev_budget_snap.explicit_max_pct) / 100.0;
+                const auto pct_headroom = static_cast<std::uint64_t>(
+                    static_cast<double>(ds.device_info.total_vram_bytes) * reserve_frac);
+                if (pct_headroom > eff_headroom) {
+                    eff_headroom = pct_headroom;
+                }
+            }
+            const std::uint64_t dev_min_free_guard = dev_guard.min_free_vram_guard_bytes;
+            const bool is_uma_dev =
+                !ds.device_info.discrete_gpu ||
+                ds.device_info.topology == DeviceTopologyClass::strong_uma_gpu ||
+                ds.device_info.topology == DeviceTopologyClass::weak_igpu;
+            std::uint64_t uma_staging_reserve = 0ULL;
+            if (is_uma_dev && d == 0 && source_ && source_->layers() > 0) {
+                const std::size_t st_page = static_cast<std::size_t>(source_->page_size());
+                const std::size_t st_stride = align_up_sz(max_expert_stride_in(*source_), st_page);
+                if (st_stride > 0) {
+                    const std::size_t st_slots = (config_.staging_slots > 0)
+                        ? config_.staging_slots
+                        : ((ds.is_metal_uma && metal_direct_shared_enabled_)
+                               ? std::size_t(1)
+                               : std::min<std::size_t>(
+                                     std::max<std::size_t>(1, (256ULL * 1024 * 1024) / st_stride),
+                                     std::max<std::size_t>(source_->top_k() * 4, 64)));
+                    uma_staging_reserve = capacity_mul(st_slots, st_stride);
+                }
+            }
+            // Reserve pure driver/allocator metadata overhead plus UMA staging (which lives in
+            // the same physical pool on UMA) and a modest backend chunk-allocator cushion so
+            // multi-chunk GPU allocations, worker I/O bounces, and UMA staging never push
+            // pre-commit watermarks below D.
+            const std::uint64_t alloc_overhead_cushion =
+                dev_budget_snap.has_authorized_pool_cap_d ? (256ULL << 20) : 0ULL;
+            const std::uint64_t dev_pool_overhead = capacity_add(
+                capacity_add(pure_driver_res, uma_staging_reserve), alloc_overhead_cushion);
+            // When the authorized baseline snapshot was sampled after llama_model_load (Direct C API),
+            // non-expert model weights are already deducted from pool_remaining_bytes & device cap D.
+            const std::uint64_t non_exp_deduct =
+                (dev_budget_snap.matched && dev_budget_snap.model_weights_already_in_baseline)
+                    ? 0ULL
+                    : lin.model_resident_non_expert_bytes;
+            const std::uint64_t dev_non_expert_committed = capacity_add(
+                capacity_add(non_exp_deduct, lin.kv_and_ssm_bytes),
+                capacity_add(capacity_add(compute_res, extra_res), dev_pool_overhead));
+            std::uint64_t pool_rem_after_non_expert = 0ULL;
+            if (dev_budget_snap.matched && dev_budget_snap.has_authorized_pool_cap_d) {
+                const std::uint32_t pid = dev_budget_snap.mem_pool_id;
+                if (!shared_pool_seeded[pid]) {
+                    shared_pool_rem_by_id[pid] = dev_budget_snap.pool_remaining_bytes;
+                    shared_pool_seeded[pid] = true;
+                }
+                auto & rem_ref = shared_pool_rem_by_id[pid];
+                rem_ref = (rem_ref > dev_non_expert_committed) ? (rem_ref - dev_non_expert_committed) : 0ULL;
+                pool_rem_after_non_expert = rem_ref;
+            }
             ds.vram_budget.safety_headroom_bytes = eff_headroom;
             ds.vram_budget.max_chunk_bytes = effective_max_chunk;
-            ds.vram_budget.desktop_guard = guard;
+            ds.vram_budget.desktop_guard = dev_guard;
             ds.vram_budget.desktop_guard.safety_headroom_bytes = eff_headroom;
 
             ds.dev_stats.model_non_expert_bytes = lin.model_resident_non_expert_bytes;
@@ -1362,8 +1672,15 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                 ds.owned_expert_count = 0;
                 ds.cold_cpu_capable = false;
                 ds.effective_vram_policy = HeteroVramPolicy::lru;
+                ds.effective_prefill_protect_decode_hot =
+                    prefill_protect_decode_hot_explicit_ ? config_.prefill_protect_decode_hot : false;
                 ds.dev_stats.resident_layers = 0;
                 ds.dev_stats.paged_layers = 0;
+                ds.dev_stats.owned_experts = 0;
+                ds.dev_stats.resident_slots = 0;
+                ds.dev_stats.paged_slots = 0;
+                ds.dev_stats.resident_layer_ids.clear();
+                ds.dev_stats.paged_layer_ids.clear();
                 ds.dev_stats.vram_budget_bytes = 0;
                 ds.dev_stats.vram_allocated_bytes = 0;
                 ds.dev_stats.resident_vram_bytes = 0;
@@ -1405,6 +1722,42 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                     throw Error(Failure::insufficient_budget, ds.vram_budget.error);
                 }
                 avail_cs = settled.net_expert_vram_bytes;
+                if (dev_budget_snap.matched && dev_budget_snap.has_authorized_pool_cap_d) {
+                    std::uint64_t auth_rem = pool_rem_after_non_expert;
+                    const std::uint64_t dev_cap_rem =
+                        (dev_budget_snap.authorized_device_cap_d_bytes > dev_non_expert_committed)
+                            ? (dev_budget_snap.authorized_device_cap_d_bytes - dev_non_expert_committed)
+                            : 0ULL;
+                    auth_rem = std::min(auth_rem, dev_cap_rem);
+                    if (is_uma_dev && dev_uma_reserved_floor.has_value()) {
+                        const HostMemory live_host = inspect_host_memory();
+                        const std::uint64_t live_rem_after_floor = compute_uma_post_model_remaining_bytes(
+                            live_now.effective_free_bytes,
+                            live_host.available,
+                            live_host.cgroup_available,
+                            dev_budget_snap.uma_reserved_floor_bytes,
+                            dev_budget_snap.cgroup_reserved_floor_bytes);
+                        const std::uint64_t uma_live_deduct =
+                            capacity_add(capacity_add(compute_res, extra_res), dev_pool_overhead);
+                        const std::uint64_t live_rem_net =
+                            (live_rem_after_floor > uma_live_deduct)
+                                ? (live_rem_after_floor - uma_live_deduct)
+                                : 0ULL;
+                        auth_rem = std::min(auth_rem, live_rem_net);
+                    }
+                    avail_cs = std::min(avail_cs, auth_rem);
+                    if (avail_cs == 0) {
+                        ds.vram_budget.fits = false;
+                        ds.vram_budget.error =
+                            "GPU " + std::to_string(ds.device_index) +
+                            " insufficient budget within authorized pool=" +
+                            std::to_string(dev_budget_snap.mem_pool_id) +
+                            " cap D=" + std::to_string(dev_budget_snap.authorized_pool_cap_d_bytes) +
+                            " B (device_cap=" + std::to_string(dev_budget_snap.authorized_device_cap_d_bytes) +
+                            " B, non_expert_committed=" + std::to_string(dev_non_expert_committed) + " B)";
+                        throw Error(Failure::insufficient_budget, ds.vram_budget.error);
+                    }
+                }
                 if (dev_cap_budget > 0) {
                     avail_cs = std::min(avail_cs, dev_cap_budget);
                 }
@@ -1484,6 +1837,38 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
             ds.vram_budget.fits = dev_hard_budget > 0;
 
             // Partition owned_layers into R_d (native direct resident) and P_d (paged).
+            std::size_t dev_max_experts = 0;
+            std::size_t dev_max_top_k = 0;
+            for (const std::size_t il : ds.owned_layers) {
+                dev_max_experts = std::max(dev_max_experts, source_->layer_experts(il));
+                dev_max_top_k = std::max(dev_max_top_k, source_->layer_top_k(il));
+            }
+            const std::uint32_t dev_eff_ubatch =
+                (ds.is_adreno_vulkan && adreno_max_ubatch_limit_ > 0U)
+                    ? std::min<std::uint32_t>(
+                          config_.effective_ubatch > 0u ? config_.effective_ubatch : 512u,
+                          static_cast<std::uint32_t>(adreno_max_ubatch_limit_))
+                    : (config_.effective_ubatch > 0u
+                           ? config_.effective_ubatch
+                           : (ds.is_adreno_vulkan ? 8u : 512u));
+
+            // Estimate per-device share of remaining shared Host HS RAM for non-Adreno discrete GPUs.
+            std::uint64_t host_usable_for_hs = 0;
+            const bool is_discrete_d = (ds.device_info.topology == DeviceTopologyClass::discrete_gpu);
+            if (is_discrete_d && !ds.is_adreno_vulkan &&
+                total_host_usable_for_hs > cumulative_paged_expert_bytes) {
+                const std::uint64_t rem_host_hs =
+                    total_host_usable_for_hs - cumulative_paged_expert_bytes;
+                if (remaining_discrete_owned_bytes > ds.owned_expert_bytes && ds.owned_expert_bytes > 0) {
+                    host_usable_for_hs = static_cast<std::uint64_t>(
+                        (static_cast<long double>(rem_host_hs) *
+                         static_cast<long double>(ds.owned_expert_bytes)) /
+                        static_cast<long double>(remaining_discrete_owned_bytes));
+                } else {
+                    host_usable_for_hs = rem_host_hs;
+                }
+            }
+
             std::vector<bool> chosen_res(n_layers, false);
             if (config_.enable_resident_layers) {
                 if (all_can_be_resident && all_owned_res_bytes <= dev_hard_budget) {
@@ -1491,26 +1876,23 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                         chosen_res[il] = true;
                         ds.resident_layers.push_back(il);
                     }
+                    ds.dev_stats.memory_regime = MemoryRegime::Q1FullRes;
+                    ds.dev_stats.effective_paged_floor_pct = 0u;
+                    ds.dev_stats.paged_residency_ratio = 1.0;
                 } else {
                     const std::uint64_t max_stride = max_expert_stride_in(*source_);
                     const std::uint64_t min_paged_floor = capacity_mul(
                         std::max<std::size_t>(source_->top_k() * 2 + 1, 17), max_stride);
 
-                    // P1-02: Group owned layers by full BankClassKey (matching DeviceSlotPool)
+                    // Group owned layers by full BankClassKey (matching DeviceSlotPool)
                     // and compute each layer's splittable max paged allocation capacity under
                     // effective_max_chunk (+1 guard slot, backend alignment, scales, and Metal 1023).
-                    // DeviceSlotPool splits multi-layer classes into up to L banks, so the class
-                    // capacity ceiling is the sum of per-layer bank caps rather than a single bank.
                     const bool is_metal_dev =
                         ds.is_metal_uma ||
                         ascii_contains_icase(ds.device_info.backend_name, "mtl") ||
                         ascii_contains_icase(ds.device_info.backend_name, "metal");
-                    std::size_t dev_owned_max_top_k = 0;
-                    for (const std::size_t il : ds.owned_layers) {
-                        dev_owned_max_top_k = std::max(dev_owned_max_top_k, source_->layer_top_k(il));
-                    }
                     const std::size_t metal_bank_cap =
-                        (is_metal_dev && dev_owned_max_top_k <= 1023)
+                        (is_metal_dev && dev_max_top_k <= 1023)
                         ? static_cast<std::size_t>(1023)
                         : static_cast<std::size_t>(0);
 
@@ -1596,37 +1978,46 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                         });
                     }
 
-                    // P1-1 + P2-3 + P2-09: Estimate per-device share of remaining shared Host HS RAM
-                    // strictly for non-Adreno discrete GPUs.
-                    std::uint64_t host_usable_for_hs = 0;
-                    const bool is_discrete_d = (ds.device_info.topology == DeviceTopologyClass::discrete_gpu);
-                    if (is_discrete_d && !ds.is_adreno_vulkan &&
-                        total_host_usable_for_hs > cumulative_paged_expert_bytes) {
-                        const std::uint64_t rem_host_hs =
-                            total_host_usable_for_hs - cumulative_paged_expert_bytes;
-                        if (remaining_discrete_owned_bytes > ds.owned_expert_bytes && ds.owned_expert_bytes > 0) {
-                            host_usable_for_hs = static_cast<std::uint64_t>(
-                                (static_cast<long double>(rem_host_hs) *
-                                 static_cast<long double>(ds.owned_expert_bytes)) /
-                                static_cast<long double>(remaining_discrete_owned_bytes));
-                        } else {
-                            host_usable_for_hs = rem_host_hs;
-                        }
-                    }
-
                     rpin.num_classes = rclasses.size();
                     rpin.dev_hard_budget = dev_hard_budget;
                     rpin.min_paged_floor = min_paged_floor;
                     rpin.topology = ds.device_info.topology;
                     rpin.is_adreno_vulkan = ds.is_adreno_vulkan;
                     rpin.host_usable_for_hs = host_usable_for_hs;
+                    rpin.experts_per_layer = dev_max_experts;
+                    rpin.top_k = dev_max_top_k;
+                    rpin.effective_ubatch = dev_eff_ubatch;
+                    rpin.explicit_paged_floor_pct = config_.explicit_paged_floor_pct;
 
                     const HeteroResidentPlanResult rpres = select_hetero_resident_layers(rpin);
                     ds.resident_layers = rpres.resident_layers;
+                    ds.dev_stats.memory_regime = rpres.memory_regime;
+                    ds.dev_stats.effective_paged_floor_pct = rpres.effective_paged_floor_pct;
+                    ds.dev_stats.paged_residency_ratio = rpres.paged_residency_ratio;
                     for (const std::size_t il : ds.resident_layers) {
                         chosen_res[il] = true;
                     }
                 }
+            } else {
+                PagedFloorInput pfin{};
+                pfin.topology = ds.device_info.topology;
+                pfin.is_adreno_vulkan = ds.is_adreno_vulkan;
+                pfin.is_upload_bound_typec =
+                    is_discrete_d &&
+                    host_usable_for_hs > 0ULL &&
+                    all_owned_res_bytes <= host_usable_for_hs;
+                pfin.gross_residency_ratio = (all_owned_res_bytes > 0ULL)
+                    ? (static_cast<double>(dev_hard_budget) / static_cast<double>(all_owned_res_bytes))
+                    : 1.0;
+                pfin.fits_all_resident = false;
+                pfin.experts_per_layer = dev_max_experts;
+                pfin.top_k = dev_max_top_k;
+                pfin.effective_ubatch = dev_eff_ubatch;
+                pfin.explicit_paged_floor_pct = config_.explicit_paged_floor_pct;
+                const PagedFloorDecision pfdec = compute_effective_paged_floor_bps(pfin);
+                ds.dev_stats.memory_regime = pfdec.regime;
+                ds.dev_stats.effective_paged_floor_pct = pfdec.floor_pct;
+                ds.dev_stats.paged_residency_ratio = std::clamp(pfin.gross_residency_ratio, 0.0, 1.0);
             }
             std::uint64_t dev_paged_expert_bytes = 0;
             for (const std::size_t il : ds.owned_layers) {
@@ -2137,11 +2528,9 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                     if (!added) break;
                 }
 
-                // A-P0-1: Same-budget bank-class slot rebalancing to cross whole-layer expert thresholds
-                // or raise the minimum safe_ubatch across heterogeneous bank classes (e.g. GLM-4.5-Air
-                // 125/144 -> 128/141 lifts safe_ubatch from 15 to unrestricted within the same budget).
-                // Diagnostic override: PPR_HETERO_SLOT_REBALANCE=0|off disables rebalancing for A/B tests.
-                if (!env_flag_disabled("PPR_HETERO_SLOT_REBALANCE") && n_classes >= 2) {
+                // Same-budget bank-class slot rebalancing to cross whole-layer expert thresholds
+                // or raise the minimum safe_ubatch across heterogeneous bank classes.
+                if (slot_rebalance_enabled_ && n_classes >= 2) {
                     std::vector<BankClassSlotConstraint> reb_in(n_classes);
                     for (std::size_t c = 0; c < n_classes; ++c) {
                         if (owned_in_class[c] == 0) continue;
@@ -2279,7 +2668,7 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                                         " B) to protect free VRAM guard (free=" +
                                         std::to_string(live.effective_free_bytes) +
                                         " B, api_free=" + std::to_string(live.api_free_bytes) +
-                                        " B, guard=" + std::to_string(guard.min_free_vram_guard_bytes) + " B)");
+                                        " B, guard=" + std::to_string(dev_min_free_guard) + " B)");
                         }
 
                         ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(ds.gpu_buft, buf_bytes);
@@ -2328,7 +2717,7 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                     {
                         const auto shared_probe = ggml_ext::TransferBridge::probe_metal_shared_bank(
                             cs.banks, cs.role_bytes, class_role_buf_bytes[c], cs.guard_slot,
-                            ds.is_metal_uma, !env_flag_disabled("PPR_METAL_DIRECT_SHARED"));
+                            ds.is_metal_uma, metal_direct_shared_enabled_);
                         if (shared_probe.enabled) {
                             cs.metal_direct_shared = true;
                             cs.metal_role_ptrs = shared_probe.role_ptrs;
@@ -2343,6 +2732,10 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
             }
 
             const std::uint64_t dev_vram_alloc = capacity_add(dev_resident_alloc, dev_paged_alloc);
+            if (dev_budget_snap.matched && dev_budget_snap.has_authorized_pool_cap_d) {
+                auto & rem_ref = shared_pool_rem_by_id[dev_budget_snap.mem_pool_id];
+                rem_ref = (rem_ref > dev_vram_alloc) ? (rem_ref - dev_vram_alloc) : 0ULL;
+            }
             const std::size_t dev_slots = capacity_add(dev_resident_slots, dev_paged_slots);
             std::size_t dev_owned_experts = 0;
             for (const std::size_t il : ds.owned_layers) {
@@ -2350,21 +2743,46 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
             }
             ds.base_vram_slots = dev_slots;
             ds.owned_expert_count = dev_owned_experts;
-            ds.vram_residency_ratio = dev_owned_experts > 0
-                ? static_cast<double>(dev_slots) / static_cast<double>(dev_owned_experts)
-                : 1.0;
-            ds.effective_vram_residency_ratio = ds.vram_residency_ratio;
 
-            if (config_.vram_policy == HeteroVramPolicy::auto_select) {
-                ds.effective_vram_policy = (ds.vram_residency_ratio >= 0.20)
-                    ? HeteroVramPolicy::freq_2q
-                    : HeteroVramPolicy::lru;
-            } else {
-                ds.effective_vram_policy = config_.vram_policy;
+            ExpertCacheRuntimePolicyInput cache_pol_in{};
+            cache_pol_in.requested_policy = config_.vram_policy;
+            cache_pol_in.resident_slots = static_cast<std::uint64_t>(dev_resident_slots);
+            cache_pol_in.paged_slots = static_cast<std::uint64_t>(dev_paged_slots);
+            cache_pol_in.owned_experts = static_cast<std::uint64_t>(dev_owned_experts);
+            const ExpertCacheRuntimePolicyDecision cache_pol = resolve_expert_cache_runtime_policy(cache_pol_in);
+            ds.vram_residency_ratio = cache_pol.residency_ratio;
+            ds.effective_vram_residency_ratio = cache_pol.residency_ratio;
+            ds.effective_vram_policy = cache_pol.effective_policy;
+            {
+                const bool explicit_pfprot = prefill_protect_decode_hot_explicit_ || !auto_opt_enabled_;
+                ds.effective_prefill_protect_decode_hot = resolve_auto_prefill_protect_decode_hot(
+                    ds.dev_stats.memory_regime,
+                    ds.paged_layers.size(),
+                    ds.effective_vram_policy == HeteroVramPolicy::freq_2q,
+                    explicit_pfprot,
+                    config_.prefill_protect_decode_hot);
             }
 
             ds.dev_stats.resident_layers = ds.resident_layers.size();
             ds.dev_stats.paged_layers = ds.paged_layers.size();
+            ds.dev_stats.owned_experts = dev_owned_experts;
+            ds.dev_stats.resident_slots = dev_resident_slots;
+            ds.dev_stats.paged_slots = dev_paged_slots;
+            ds.dev_stats.requested_vram_policy = cache_pol.requested_policy;
+            ds.dev_stats.vram_residency_numerator = cache_pol.residency_numerator;
+            ds.dev_stats.vram_residency_denominator = cache_pol.residency_denominator;
+            ds.dev_stats.resident_layer_ids.clear();
+            ds.dev_stats.resident_layer_ids.reserve(ds.resident_layers.size());
+            for (const std::size_t il : ds.resident_layers) {
+                ds.dev_stats.resident_layer_ids.push_back(static_cast<std::uint32_t>(il));
+            }
+            std::sort(ds.dev_stats.resident_layer_ids.begin(), ds.dev_stats.resident_layer_ids.end());
+            ds.dev_stats.paged_layer_ids.clear();
+            ds.dev_stats.paged_layer_ids.reserve(ds.paged_layers.size());
+            for (const std::size_t il : ds.paged_layers) {
+                ds.dev_stats.paged_layer_ids.push_back(static_cast<std::uint32_t>(il));
+            }
+            std::sort(ds.dev_stats.paged_layer_ids.begin(), ds.dev_stats.paged_layer_ids.end());
             ds.dev_stats.vram_policy = ds.effective_vram_policy;
             ds.dev_stats.vram_budget_bytes = ds.vram_budget.available_for_cs_bytes;
             ds.dev_stats.vram_allocated_bytes = dev_vram_alloc;
@@ -2384,6 +2802,19 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
             agg_vram_chunks += dev_chunks;
             agg_vram_slots += dev_slots;
             agg_paged_vram_slots += dev_paged_slots;
+        }
+
+        if (prefill_protect_decode_hot_explicit_) {
+            prefill_protect_decode_hot_enabled_ = config_.prefill_protect_decode_hot;
+        } else {
+            bool any_dev_pfprot = false;
+            for (const auto & ds : devices_) {
+                if (ds.effective_prefill_protect_decode_hot) {
+                    any_dev_pfprot = true;
+                    break;
+                }
+            }
+            prefill_protect_decode_hot_enabled_ = any_dev_pfprot;
         }
 
         if (verified_res_load) {
@@ -2442,17 +2873,217 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
             }
         }
 
+        // Resolve and optionally auto-pack AoS sidecar after device placement & regimes settle,
+        // strictly before io_uring fd registration and worker thread startup (zero shared mutation).
+        {
+            aos_sidecar_receipt_ = AosSidecarReceipt{};
+            aos_sidecar_receipt_.populated = true;
+            const bool allow_aos_direct = (direct_io_mode_ != IoDirectMode::off || source_->has_direct_io());
+
+            if (source_->has_aos_cache()) {
+                aos_sidecar_receipt_.status = source_->aos_cache_origin().empty()
+                    ? std::string("reused_adjacent")
+                    : source_->aos_cache_origin();
+                aos_sidecar_receipt_.path = source_->aos_cache_path();
+                aos_sidecar_receipt_.packed_experts = static_cast<std::uint64_t>(source_->aos_packed_experts());
+                aos_sidecar_receipt_.direct_io_active = source_->aos_direct_io_active();
+                aos_sidecar_receipt_.detail = "loaded_at_model_open";
+            } else if (aos_cache_setting_ == "off") {
+                aos_sidecar_receipt_.status = "skipped_disabled";
+                aos_sidecar_receipt_.detail = "aos_cache_disabled";
+            } else {
+                // First check explicit aos_cache_dir read-only when auto/auto_pack is configured via pass config.
+                const bool is_auto_mode = (aos_cache_setting_.empty() || aos_cache_setting_ == "auto");
+                const bool is_auto_pack = (aos_cache_setting_ == "auto_pack");
+                std::string fp16;
+                if ((is_auto_mode || is_auto_pack) && !source_->model_path().empty()) {
+                    try {
+                        fp16 = format_aos_fingerprint_hex16(source_->aos_model_fingerprint());
+                    } catch (...) {
+                        fp16.clear();
+                    }
+                }
+                const std::string resolved_dir = (is_auto_mode || is_auto_pack)
+                    ? resolve_default_aos_cache_dir(aos_cache_dir_)
+                    : std::string{};
+                if ((is_auto_mode || is_auto_pack) && !resolved_dir.empty() && !fp16.empty() &&
+                    aos_pack_scope_ != "paged_only") {
+                    const std::string ro_target = build_aos_cache_target_path(
+                        resolved_dir, source_->model_path(), fp16);
+                    if (!ro_target.empty() && ::access(ro_target.c_str(), R_OK) == 0) {
+                        auto mounted = ExpertSource::open_with_aos_sidecar_path(
+                            *source_, ro_target, allow_aos_direct);
+                        if (mounted && mounted->has_aos_cache()) {
+                            source_ = std::move(mounted);
+                            aos_sidecar_receipt_.status = "reused_cache_dir";
+                            aos_sidecar_receipt_.path = source_->aos_cache_path();
+                            aos_sidecar_receipt_.packed_experts = static_cast<std::uint64_t>(source_->aos_packed_experts());
+                            aos_sidecar_receipt_.direct_io_active = source_->aos_direct_io_active();
+                            aos_sidecar_receipt_.detail = "reused_existing_cache_dir";
+                        }
+                    }
+                }
+
+                if (!source_->has_aos_cache()) {
+                    if (!is_auto_pack) {
+                        aos_sidecar_receipt_.status = is_auto_mode ? "not_active" : "fallback_pack_error";
+                        aos_sidecar_receipt_.detail = is_auto_mode
+                            ? "auto_mode_readonly_no_sidecar"
+                            : "explicit_sidecar_unavailable";
+                    } else {
+                        bool any_disk_paged_regime = false;
+                        std::vector<std::size_t> all_paged_layers;
+                        for (const auto & ds : devices_) {
+                            if (!ds.paged_layers.empty()) {
+                                all_paged_layers.insert(all_paged_layers.end(),
+                                                        ds.paged_layers.begin(), ds.paged_layers.end());
+                                if (ds.dev_stats.memory_regime == MemoryRegime::Q3TypeCDisk ||
+                                    ds.dev_stats.memory_regime == MemoryRegime::Q4aUmaMid ||
+                                    ds.dev_stats.memory_regime == MemoryRegime::Q4bUmaLow) {
+                                    any_disk_paged_regime = true;
+                                }
+                            }
+                        }
+                        if (!any_disk_paged_regime || agg_paged_layers == 0 || all_paged_layers.empty()) {
+                            aos_sidecar_receipt_.status = "skipped_regime";
+                            aos_sidecar_receipt_.detail = "regime_not_disk_paged_or_zero_paged_layers";
+                        } else if (resolved_dir.empty() || fp16.empty()) {
+                            aos_sidecar_receipt_.status = "fallback_space_or_perm";
+                            aos_sidecar_receipt_.detail = resolved_dir.empty()
+                                ? "cache_dir_unresolved"
+                                : "model_path_or_fingerprint_missing";
+                            std::fprintf(stderr,
+                                         "[ppr-aos] warning: auto_pack skipped (%s); falling back to original GGUF\n",
+                                         aos_sidecar_receipt_.detail.c_str());
+                        } else {
+                            AosPackOptions pack_opts{};
+                            std::string scope_tag;
+                            if (aos_pack_scope_ == "paged_only") {
+                                std::sort(all_paged_layers.begin(), all_paged_layers.end());
+                                all_paged_layers.erase(
+                                    std::unique(all_paged_layers.begin(), all_paged_layers.end()),
+                                    all_paged_layers.end());
+                                std::uint64_t lh = 1469598103934665603ULL;
+                                for (const std::size_t pl : all_paged_layers) {
+                                    lh ^= static_cast<std::uint64_t>(pl) + 0x9e3779b97f4a7c15ULL;
+                                    lh *= 1099511628211ULL;
+                                    if (pack_opts.layer_ranges.empty() ||
+                                        pack_opts.layer_ranges.back().second + 1u != pl) {
+                                        pack_opts.layer_ranges.emplace_back(pl, pl);
+                                    } else {
+                                        pack_opts.layer_ranges.back().second = pl;
+                                    }
+                                }
+                                char tag_buf[32];
+                                std::snprintf(tag_buf, sizeof(tag_buf), "paged_%08x",
+                                              static_cast<unsigned>(lh & 0xFFFFFFFFULL));
+                                scope_tag = tag_buf;
+                            }
+
+                            const std::string target_path = build_aos_cache_target_path(
+                                resolved_dir, source_->model_path(), fp16, scope_tag);
+                            const AosSidecarEstimate est = estimate_aos_sidecar_bytes(*source_, pack_opts);
+                            const double est_mib = static_cast<double>(est.estimated_file_bytes) / (1024.0 * 1024.0);
+                            auto last_progress_tp = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+                            pack_opts.progress_cb = [&, est_mib](std::size_t done, std::size_t total, std::uint64_t written) {
+                                const auto now_tp = std::chrono::steady_clock::now();
+                                if (done == 1u || done == total ||
+                                    std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - last_progress_tp).count() >= 2000) {
+                                    last_progress_tp = now_tp;
+                                    std::fprintf(stderr,
+                                                 "[ppr-aos] auto-packing layer %zu/%zu (%.1f / %.1f MiB)...\n",
+                                                 done, total,
+                                                 static_cast<double>(written) / (1024.0 * 1024.0),
+                                                 est_mib);
+                                }
+                            };
+
+                            std::shared_ptr<const ExpertSource> verified_mounted;
+                            auto verify_cb = [&](const std::string & p) -> bool {
+                                auto cand = ExpertSource::open_with_aos_sidecar_path(
+                                    *source_, p, allow_aos_direct);
+                                if (cand && cand->has_aos_cache()) {
+                                    verified_mounted = std::move(cand);
+                                    return true;
+                                }
+                                return false;
+                            };
+
+                            const AosAutoPackResult ap_res = ensure_aos_sidecar_auto_packed(
+                                *source_, target_path, pack_opts, aos_pack_min_free_bytes_, verify_cb);
+                            aos_sidecar_receipt_.pack_elapsed_ms = ap_res.elapsed_ms;
+                            if (ap_res.ok) {
+                                if (!verified_mounted) {
+                                    verified_mounted = ExpertSource::open_with_aos_sidecar_path(
+                                        *source_, ap_res.target_path, allow_aos_direct);
+                                }
+                                if (verified_mounted && verified_mounted->has_aos_cache()) {
+                                    source_ = std::move(verified_mounted);
+                                    aos_sidecar_receipt_.status = ap_res.status;
+                                    aos_sidecar_receipt_.path = source_->aos_cache_path();
+                                    aos_sidecar_receipt_.packed_experts = static_cast<std::uint64_t>(source_->aos_packed_experts());
+                                    aos_sidecar_receipt_.direct_io_active = source_->aos_direct_io_active();
+                                    aos_sidecar_receipt_.detail = ap_res.detail;
+                                    std::fprintf(stderr,
+                                                 "[ppr-aos] auto_pack ready: status=%s path='%s' experts=%zu elapsed=%llu ms direct_io=%d stale_tmp_cleaned=%zu\n",
+                                                 aos_sidecar_receipt_.status.c_str(),
+                                                 aos_sidecar_receipt_.path.c_str(),
+                                                 source_->aos_packed_experts(),
+                                                 static_cast<unsigned long long>(ap_res.elapsed_ms),
+                                                 source_->aos_direct_io_active() ? 1 : 0,
+                                                 ap_res.stale_tmp_cleaned);
+                                } else {
+                                    aos_sidecar_receipt_.status = "fallback_pack_error";
+                                    aos_sidecar_receipt_.path = ap_res.target_path;
+                                    aos_sidecar_receipt_.detail = "post_pack_open_verification_failed";
+                                    std::fprintf(stderr,
+                                                 "[ppr-aos] warning: auto-packed sidecar '%s' failed post-pack verification; falling back to original GGUF\n",
+                                                 ap_res.target_path.c_str());
+                                }
+                            } else {
+                                aos_sidecar_receipt_.status = ap_res.status;
+                                aos_sidecar_receipt_.path = ap_res.target_path;
+                                aos_sidecar_receipt_.detail = ap_res.detail;
+                                std::fprintf(stderr,
+                                             "[ppr-aos] warning: auto_pack did not activate (status=%s, detail=%s); falling back to original GGUF\n",
+                                             ap_res.status.c_str(), ap_res.detail.c_str());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         std::size_t staging_bytes = 0;
         cold_cpu_active_ = false;
         if (agg_paged_layers > 0) {
             const std::size_t page = static_cast<std::size_t>(source_->page_size());
             staging_slot_stride_ = align_up_sz(max_expert_stride_in(*source_), page);
+            std::size_t wave_slots = 1;
             if (config_.staging_slots > 0) {
-                staging_slots_ = config_.staging_slots;
+                wave_slots = config_.staging_slots;
             } else {
                 const std::size_t cap_256m = std::max<std::size_t>(1, (256ULL * 1024 * 1024) / staging_slot_stride_);
-                staging_slots_ = std::min<std::size_t>(cap_256m, std::max<std::size_t>(source_->top_k() * 4, 64));
+                wave_slots = std::min<std::size_t>(cap_256m, std::max<std::size_t>(source_->top_k() * 4, 64));
             }
+            // On Apple Metal UMA when every paged class uses zero-copy direct-shared reads into
+            // Metal buffers, keep full parallel wave_slots in demand_slots_ while allocating only
+            // a single fallback slot in staging_buf_ (saves ~184 MiB of unused UMA staging RAM).
+            bool all_paged_metal_direct_shared = true;
+            for (const auto & ds : devices_) {
+                for (const auto & cs : ds.classes) {
+                    if (cs.slots > 0 && !cs.metal_direct_shared) {
+                        all_paged_metal_direct_shared = false;
+                        break;
+                    }
+                }
+                if (!all_paged_metal_direct_shared) {
+                    break;
+                }
+            }
+            staging_slots_ = (config_.staging_slots == 0 && all_paged_metal_direct_shared)
+                ? std::size_t(1)
+                : wave_slots;
             staging_bytes = capacity_mul(staging_slots_, staging_slot_stride_);
             ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
             ggml_backend_dev_t primary_dev = ggml_backend_get_device(devices_[0].gpu_backend);
@@ -2506,18 +3137,18 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
             }
 
             worker_count_ = config_.io_threads > 1 ? config_.io_threads : 0;
-            demand_slots_ = staging_slots_;
+            demand_slots_ = wave_slots;
 
-            wave_ready_ = std::make_unique<std::atomic<std::uint8_t>[]>(staging_slots_);
-            wave_role_ready_mask_ = std::make_unique<std::atomic<std::uint8_t>[]>(staging_slots_);
-            wave_roles_left_ = std::make_unique<std::atomic<std::uint8_t>[]>(staging_slots_);
-            wave_from_hs_ = std::make_unique<std::atomic<std::uint8_t>[]>(staging_slots_);
-            wave_issued_.assign(staging_slots_, 0);
-            wave_role_issued_.assign(staging_slots_, 0);
-            wave_retain_leases_.resize(staging_slots_);
-            wave_metal_dst_ptrs_.assign(staging_slots_, {nullptr, nullptr, nullptr});
-            wave_tasks_.reserve(staging_slots_ * 3);
-            for (std::size_t i = 0; i < staging_slots_; ++i) {
+            wave_ready_ = std::make_unique<std::atomic<std::uint8_t>[]>(demand_slots_);
+            wave_role_ready_mask_ = std::make_unique<std::atomic<std::uint8_t>[]>(demand_slots_);
+            wave_roles_left_ = std::make_unique<std::atomic<std::uint8_t>[]>(demand_slots_);
+            wave_from_hs_ = std::make_unique<std::atomic<std::uint8_t>[]>(demand_slots_);
+            wave_issued_.assign(demand_slots_, 0);
+            wave_role_issued_.assign(demand_slots_, 0);
+            wave_retain_leases_.resize(demand_slots_);
+            wave_metal_dst_ptrs_.assign(demand_slots_, {nullptr, nullptr, nullptr});
+            wave_tasks_.reserve(demand_slots_ * 3);
+            for (std::size_t i = 0; i < demand_slots_; ++i) {
                 wave_ready_[i].store(0, std::memory_order_relaxed);
                 wave_role_ready_mask_[i].store(0, std::memory_order_relaxed);
                 wave_roles_left_[i].store(0, std::memory_order_relaxed);
@@ -2740,32 +3371,31 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                 ds.cold_auto_threshold = (config_.n_seq_max > 1) ? 0.55 : 0.25;
                 ds.cold_cpu_capable = config_.allow_cold_cpu && has_usable_hs && !is_uma &&
                                       !ds.paged_layers.empty() && paged_types_cpu_supported;
-                if (!config_.allow_cold_cpu || !has_usable_hs || is_uma || ds.paged_layers.empty() ||
-                    config_.cold_cpu_mode == HeteroColdCpuMode::off) {
-                    ds.cold_cpu_active = false;
-                } else if (!paged_types_cpu_supported) {
-                    if (config_.cold_cpu_mode == HeteroColdCpuMode::always_on) {
-                        throw Error(Failure::unsupported,
-                                    std::string("Cold-CPU executor does not support expert block type ") +
-                                    ggml_type_name(unsupported_cold_type));
-                    }
-                    ds.cold_cpu_active = false;
-                } else if (config_.cold_cpu_mode == HeteroColdCpuMode::always_on) {
-                    ds.cold_cpu_active = true;
-                } else {
-                    // Enforce Type A / UMA contract: auto Cold-CPU is strictly forbidden in Type A & UMA.
-                    // On Type C discrete GPUs with usable Host HS:
-                    //   - Single-stream (-np 1): threshold < 0.25 preserves 100% SHA-256 exact mode
-                    //     on ~30%+ coverage models (where warm bs=1 matches Cold-CPU within 0.0%).
-                    //   - Multi-concurrency (-np >= 2): relax to < 0.55 because concurrent batches
-                    //     multiply unique active experts/layer (+22%..+110% on 80B/100-120B).
-                    // Note (v0.6.1 Phase 1.2): cold_executor_ capability is allocated here based on
-                    // base VRAM residency so that when Elastic KV L2 later yields back to KV at long
-                    // context, auto Cold-CPU can activate seamlessly at batch boundaries without
-                    // reallocating buffers or threads.
-                    ds.cold_cpu_active = (env_class_ == EnvClass::type_c) &&
-                                         (ds.vram_residency_ratio < ds.cold_auto_threshold);
+                if (config_.allow_cold_cpu && has_usable_hs && !is_uma && !ds.paged_layers.empty() &&
+                    !paged_types_cpu_supported && config_.cold_cpu_mode == HeteroColdCpuMode::always_on) {
+                    throw Error(Failure::unsupported,
+                                std::string("Cold-CPU executor does not support expert block type ") +
+                                ggml_type_name(unsupported_cold_type));
                 }
+                const std::vector<PerDeviceResidencyFacts> dev_res = {{
+                    ds.device_index,
+                    is_uma,
+                    !ds.paged_layers.empty(),
+                    ds.base_vram_slots,
+                    ds.owned_expert_count,
+                }};
+                const ColdCpuDecision cdec = evaluate_cold_cpu_per_device(
+                    config_.cold_cpu_mode,
+                    env_class_,
+                    has_usable_hs,
+                    /*model_traits_ok=*/config_.allow_cold_cpu,
+                    /*quant_types_ok=*/paged_types_cpu_supported,
+                    /*n_slots=*/static_cast<std::size_t>(std::max<std::uint32_t>(1u, config_.n_seq_max)),
+                    /*fallback_global_coverage=*/ds.vram_residency_ratio,
+                    /*is_uma_or_cpu=*/is_uma,
+                    /*is_paged_moe=*/!ds.paged_layers.empty(),
+                    dev_res);
+                ds.cold_cpu_active = cdec.any_active;
                 ds.dev_stats.cold_cpu_active = ds.cold_cpu_active;
                 if (ds.cold_cpu_active) {
                     cold_cpu_active_ = true;
@@ -2887,6 +3517,7 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
         stats_.async_h2d_active = async_h2d_active();
 
         finalized_ = true;
+        bind_and_freeze_instance_ops();
 
         // v0.6.2 Step 4: Configure MoE paging-aware adaptive speculative draft length controller
         if (config_.spec_verify_max_tokens > 1U) {
@@ -2900,9 +3531,11 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
             } else {
                 scfg.mode = parse_spec_adaptive_draft_env();
             }
-            scfg.policy = parse_spec_adaptive_policy_env();
-            scfg.sleep_mode = parse_spec_sleep_mode_env();
-            scfg.max_d_cap = parse_spec_adaptive_cap_d_env();
+            ResolvedRuntimeConfig spec_rt{};
+            spec_rt.scattered = scattered_overrides_;
+            scfg.policy = resolve_spec_adaptive_policy(spec_rt);
+            scfg.sleep_mode = resolve_spec_sleep_mode(spec_rt);
+            scfg.max_d_cap = resolve_spec_adaptive_cap_d(spec_rt);
             scfg.user_max_d = static_cast<std::uint32_t>(
                 std::min<std::size_t>(config_.spec_verify_max_tokens - 1U, 15U));
             scfg.paged_layers = stats_.paged_layers;
@@ -2960,11 +3593,13 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                     /*allow_approx_sysfs_fallback=*/(d == 0 && n_devices == 1)).effective_free_bytes;
             }
             std::fprintf(stderr,
-                         "[ppr-hetero] init gpu[%zu] %s (%s, topo=%s, layers=%zu/%zu [res=%zu paged=%zu]): "
+                         "[ppr-hetero] init gpu[%zu] %s (%s, topo=%s, regime=%s, floor=%u%%, layers=%zu/%zu [res=%zu paged=%zu]): "
                          "api_free=%.1f MiB sysfs_free=%.1f MiB kv=%.1f MiB comp=%.1f MiB drv=%.1f MiB extra=%.1f MiB "
                          "vram=%.1f MiB (res=%.1f + paged=%.1f, %zu slots, %.1f%% residency, %zu chunks, policy=%s, cold_cpu=%d)\n",
                          d, ds.device_info.backend_name.c_str(), ds.device_info.device_name.c_str(),
                          device_topology_name(ds.device_info.topology),
+                         memory_regime_name(ds.dev_stats.memory_regime),
+                         ds.dev_stats.effective_paged_floor_pct,
                          ds.owned_layers.size(), n_layers, ds.resident_layers.size(), ds.paged_layers.size(),
                          static_cast<double>(init_vrams[d].api_free_bytes) / (1024.0 * 1024.0),
                          init_vrams[d].sysfs_available
@@ -3003,7 +3638,7 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                      "desktop_guard=%s(%s, headroom=%.0f MiB) "
                      "total_vram=%.1f MiB (%zu slots, %zu chunks, safe_ubatch=%zu) "
                      "host_hs=%.1f MiB (%zu slots, tiering=%d) "
-                     "cold_cpu=%d(threads=%d, max_promo=%zu, hyst=%u, grace=%llu, cool=%llu) "
+                     "cold_cpu=%d(threads=%d, max_promo=%zu, hyst=%u, grace=%llu, cool=%llu, prefill_prot=%d) "
                      "staging=%.1f MiB (%zu demand + 2x%zu pf, io_threads=%zu, io_uring=%d, direct_io=%s) ggml_ext=%s\n",
                      n_devices, source_->architecture().c_str(), source_->shard_count(),
                      source_->layers(), agg_resident_layers, agg_paged_layers, stats_.resident_load_ms,
@@ -3020,6 +3655,7 @@ void HeteroExperts::finalize_allocation(const std::vector<HeteroDeviceLedgerInpu
                      static_cast<unsigned>(config_.vram_promo_hysteresis),
                      static_cast<unsigned long long>(config_.vram_promo_grace_steps),
                      static_cast<unsigned long long>(config_.vram_evict_cooldown_steps),
+                     prefill_protect_decode_hot_enabled_ ? 1 : 0,
                      static_cast<double>(staging_bytes) / (1024.0 * 1024.0),
                      demand_slots_, static_cast<std::size_t>(0), stats_.io_threads,
 #ifdef __linux__
@@ -3223,15 +3859,24 @@ void HeteroExperts::audit_post_warmup_vram_once(const char * trigger) noexcept {
         const std::uint64_t planned_res = capacity_add(
             capacity_add(ds.dev_stats.compute_workspace_bytes, ds.dev_stats.driver_misc_reserve_bytes),
             ds.dev_stats.extra_vram_reserve_bytes);
-        const std::uint64_t dev_hard_floor = (d == 0)
-            ? resolved_guard_.min_free_vram_guard_bytes
-            : kHeadlessMinFreeVramGuardBytes;
+        const std::uint64_t dev_hard_floor = ds.resolved_device_guard.min_free_vram_guard_bytes;
         const PostWarmupVramAuditResult aud = evaluate_post_warmup_vram_audit(
             ds.ready_effective_free_bytes,
             now.effective_free_bytes,
             planned_res,
             ds.vram_budget.safety_headroom_bytes,
             dev_hard_floor);
+        if (dev_hard_floor > 0ULL && now.effective_free_bytes < dev_hard_floor) {
+            default_pool_reservation_ledger().pause_pool(
+                ds.mem_pool_id, "runtime_vram_watermark_below_floor");
+            std::fprintf(stderr,
+                         "[ppr-vram-audit] WARNING: gpu[%zu] pool=%u live_free=%.1f MiB < floor=%.1f MiB; "
+                         "new reservations paused on pool %u\n",
+                         d, ds.mem_pool_id,
+                         static_cast<double>(now.effective_free_bytes) / (1024.0 * 1024.0),
+                         static_cast<double>(dev_hard_floor) / (1024.0 * 1024.0),
+                         ds.mem_pool_id);
+        }
         const std::uint64_t ready_used =
             (now.total_bytes > ds.ready_effective_free_bytes)
                 ? (now.total_bytes - ds.ready_effective_free_bytes)
@@ -3642,7 +4287,8 @@ bool HeteroExperts::async_h2d_dual_branch_enabled() const noexcept {
     if constexpr (!ggml_ext::TransferBridge::has_dual_stream_async_h2d()) {
         return false;
     } else {
-        if (async_overlap_mode_ == AsyncOverlapMode::off || async_h2d_mode_ == AsyncOverlapMode::off) {
+        if (async_overlap_mode_ == AsyncOverlapMode::off || async_h2d_mode_ == AsyncOverlapMode::off ||
+            async_dual_branch_mode_ == AsyncOverlapMode::off) {
             return false;
         }
         if (!finalized_) {
@@ -3656,12 +4302,12 @@ bool HeteroExperts::async_h2d_dual_branch_enabled() const noexcept {
             }
             return !devices_.empty();
         }
-        if (async_h2d_mode_ == AsyncOverlapMode::auto_select &&
+        if (async_dual_branch_mode_ == AsyncOverlapMode::auto_select &&
+            async_h2d_mode_ == AsyncOverlapMode::auto_select &&
             async_overlap_level_ == AsyncOverlapLevel::level_1_h2d_only) {
-            // v0.6.12: Empirically verified on both Vulkan and ROCm HIP (level_1_h2d_only = Host-RAM
-            // Upload-Bound with ~0.07 ms PCIe expert transfers): adding miss_slot_map dual-branch
-            // adds an extra copy_callback sync + second MUL_MAT_ID/ADD per paged layer (-0.6%..-9.3%).
-            // Reserve auto dual-branch for Disk-Bound level_2b_full_pipeline (or explicit PPR_ASYNC_H2D=on).
+            // Upload-bound host-RAM expert transfers are short enough that dual-branch split/merge
+            // adds net launch overhead; reserve auto dual-branch for disk-bound full pipeline unless
+            // explicitly forced via async_dual_branch or async_h2d override.
             return false;
         }
         return async_h2d_active();
@@ -3673,6 +4319,34 @@ bool HeteroExperts::async_h2d_dual_branch_enabled_for_layer(std::size_t layer) c
         return false;
     }
     return layer < miss_slot_maps_.size() && miss_slot_maps_[layer] != nullptr;
+}
+
+bool HeteroExperts::bind_test_device_evict_ops(std::size_t dev_idx, const MoeEvictOps & ops) noexcept {
+    if (dispatch_ops_frozen_ || dev_idx >= devices_.size() || devices_[dev_idx].evict_ops_frozen) {
+        return false;
+    }
+    devices_[dev_idx].evict_ops = ops;
+    return true;
+}
+
+BoundInstanceDispatchReceipt HeteroExperts::bound_dispatch_receipt() const {
+    BoundInstanceDispatchReceipt r{};
+    r.populated           = finalized_;
+    r.frozen              = dispatch_ops_frozen_;
+    r.context_instance_id = context_instance_id_;
+    r.moe_transfer_bound  = transfer_ops_.strategy_id ? transfer_ops_.strategy_id : "sync_ordinary";
+    std::string primary_evict = "none";
+    for (const auto & ds : devices_) {
+        const std::string dev_ops_id =
+            ds.evict_ops.strategy_id ? std::string(ds.evict_ops.strategy_id) : std::string("none");
+        r.per_device_evict_bound.emplace_back(ds.device_index, dev_ops_id);
+        if (primary_evict == "none" && dev_ops_id != "none") {
+            primary_evict = dev_ops_id;
+        }
+    }
+    r.moe_evict_bound = primary_evict;
+    r.aos_receipt = aos_sidecar_receipt_;
+    return r;
 }
 
 ggml_tensor * HeteroExperts::merge_miss_branch(ggml_context * ctx,

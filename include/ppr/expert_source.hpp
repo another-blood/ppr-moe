@@ -96,6 +96,14 @@ public:
     static std::shared_ptr<const ExpertSource> open(const std::vector<std::string> & paths);
     static std::shared_ptr<const ExpertSource> open(FILE * file);
     static std::shared_ptr<const ExpertSource> open(const std::vector<FILE *> & files);
+    // Read-only metadata-only open for pre-load fingerprinting & size estimation (skips sidecar I/O & O_DIRECT).
+    static std::shared_ptr<const ExpertSource> open_metadata_only(const std::vector<std::string> & paths);
+    // Clones an existing read-only ExpertSource (duplicating shard fds) and attaches a validated
+    // PPRAOS01 v2 sidecar without mutating the shared base instance. Returns nullptr on mismatch.
+    static std::shared_ptr<const ExpertSource> open_with_aos_sidecar_path(
+        const ExpertSource & base,
+        const std::string & sidecar_path,
+        bool allow_direct_probe = true);
     ~ExpertSource();
     ExpertSource(const ExpertSource &) = delete;
     ExpertSource & operator=(const ExpertSource &) = delete;
@@ -135,9 +143,15 @@ public:
     std::uint32_t embedding_length() const { return embedding_length_; }
     std::uint32_t expert_ffn_length() const { return expert_ffn_length_; }
     std::uint32_t layer_ffn_length(std::size_t layer) const;
+    std::uint32_t kv_head_dim_k() const noexcept { return kv_head_dim_k_; }
+    std::uint32_t kv_head_dim_v() const noexcept { return kv_head_dim_v_; }
+    const std::vector<std::uint32_t> & layer_kv_heads() const noexcept { return layer_kv_heads_; }
     std::uint64_t tensor_count() const { return tensor_count_; }
     std::uint64_t expert_bytes() const { return expert_bytes_; }
     std::uint64_t resident_tensor_bytes() const { return resident_tensor_bytes_; }
+    std::uint64_t gpu_resident_non_expert_bytes() const noexcept { return gpu_resident_non_expert_bytes_; }
+    std::uint64_t host_lookup_table_bytes() const noexcept { return host_lookup_table_bytes_; }
+    std::uint64_t nextn_mtp_tensor_bytes() const noexcept { return nextn_mtp_tensor_bytes_; }
     std::uint64_t shared_expert_bytes() const { return shared_expert_bytes_; }
     std::uint64_t router_bytes() const { return router_bytes_; }
     std::size_t mapped_weight_window() const { return mapped_weight_window_; }
@@ -180,6 +194,7 @@ public:
                !aos_runtime_disabled_.load(std::memory_order_acquire);
     }
     const std::string & aos_cache_path() const noexcept { return aos_cache_path_; }
+    const std::string & aos_cache_origin() const noexcept { return aos_cache_origin_; }
     bool aos_direct_io_active() const noexcept {
         return has_aos_cache() && aos_direct_fd_ >= 0;
     }
@@ -242,9 +257,19 @@ private:
                  IoDirectMode requested_direct_mode,
                  const ::gguf_context * pre_parsed_shard0 = nullptr,
                  std::string model_path = {},
-                 bool allow_aos_direct_probe = true);
+                 bool allow_aos_direct_probe = true,
+                 bool probe_sidecar = true);
+    ExpertSource(const ExpertSource & base,
+                 std::vector<ShardHandle> dup_shards,
+                 const std::string & sidecar_path,
+                 bool allow_direct_probe);
     FileIdentity current_identity(std::uint32_t shard) const;
     void try_open_aos_sidecar(bool allow_direct_probe) noexcept;
+    bool try_load_aos_sidecar_file(const std::string & cand_path,
+                                   bool explicit_mode,
+                                   bool allow_direct_probe,
+                                   bool quiet_enoent,
+                                   const char * origin_tag) noexcept;
 
     std::string model_path_;
     std::vector<ShardHandle> shards_;
@@ -285,6 +310,9 @@ private:
     std::uint64_t tensor_count_ = 0;
     std::uint64_t expert_bytes_ = 0;
     std::uint64_t resident_tensor_bytes_ = 0;
+    std::uint64_t gpu_resident_non_expert_bytes_ = 0;
+    std::uint64_t host_lookup_table_bytes_ = 0;
+    std::uint64_t nextn_mtp_tensor_bytes_ = 0;
     std::uint64_t shared_expert_bytes_ = 0;
     std::uint64_t router_bytes_ = 0;
     std::size_t mapped_weight_window_ = 0;
@@ -296,6 +324,7 @@ private:
 
     // Optional offline AoS sidecar state (read-only, fail-safe fallback to GGUF).
     std::string aos_cache_path_;
+    std::string aos_cache_origin_;
     int aos_fd_ = -1;
     int aos_direct_fd_ = -1;
     FileIdentity aos_identity_{};

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ppr/execution_facts.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -8,6 +10,8 @@
 #include <vector>
 
 namespace ppr {
+
+struct ResolvedRuntimeConfig;
 
 enum class SpecAdaptiveDraftMode : std::uint8_t {
     off         = 0,
@@ -253,6 +257,11 @@ SpecAdaptiveDraftPolicy parse_spec_adaptive_policy_env() noexcept;
 SpecSleepMode parse_spec_sleep_mode_env() noexcept;
 std::uint32_t parse_spec_adaptive_cap_d_env() noexcept;
 
+// Per-instance resolvers honoring ResolvedRuntimeConfig overrides first, falling back to env only when Unset.
+SpecAdaptiveDraftPolicy resolve_spec_adaptive_policy(const ResolvedRuntimeConfig & rt) noexcept;
+SpecSleepMode           resolve_spec_sleep_mode(const ResolvedRuntimeConfig & rt) noexcept;
+std::uint32_t           resolve_spec_adaptive_cap_d(const ResolvedRuntimeConfig & rt) noexcept;
+
 // v0.6.14: Lightweight EAGLE-3 --spec-auto compatibility validator & metadata-driven
 // external draft VRAM estimator (shared by llama-server and unit tests; 0 ggml/ diff).
 struct Eagle3DraftMeta {
@@ -406,5 +415,122 @@ std::int32_t compute_mixed_batch_prefill_limit(
     std::int32_t n_ubatch,
     std::int32_t current_batch_size,
     bool         has_active_decode) noexcept;
+
+// Tighten-only mixed-batch prefill cap: for explicit numeric caps, never exceeds the auto
+// ubatch-bounded total limit (min(auto_total_limit, current_batch_size + explicit_cap)).
+// Preserves legacy compute_mixed_batch_prefill_limit() semantics for existing callers.
+std::int32_t compute_mixed_batch_prefill_limit_tighten_only(
+    const char * mode_str,
+    std::int32_t n_batch,
+    std::int32_t n_ubatch,
+    std::int32_t current_batch_size,
+    bool         has_active_decode) noexcept;
+
+// Separated concurrent slot counts for sparse-MoE speculative gating vs catch-up deferral.
+// Distinguishes generating slots that batch together (active_same_batch_gen_slots) from all
+// generating slots across independent batch partitions (catchup_all_gen_slots).
+struct SpecConcurrencySlotCounts {
+    std::uint32_t active_same_batch_gen_slots = 0u;
+    std::uint32_t catchup_all_gen_slots       = 0u;
+    std::uint32_t cancelled_or_idle_slots     = 0u;
+};
+
+struct SpecCatchupDeferDecision {
+    bool          defer_catchup               = false;
+    std::uint32_t active_same_batch_gen_slots = 0u;
+    std::uint32_t catchup_all_gen_slots       = 0u;
+};
+
+SpecCatchupDeferDecision evaluate_spec_catchup_defer(
+    SpecConcurrencyGateMode         mode,
+    const SpecConcurrencySlotCounts & counts,
+    std::uint32_t                   n_expert,
+    bool                            slot_is_generating) noexcept;
+
+// Multi-slot recurrent/conv speculative rollback boundary coordination (shared across ngram,
+// built-in MTP, and external draft paths).
+enum class RecurrentRollbackAction : std::uint8_t {
+    Allow         = 0,
+    ShrinkDepth   = 1,
+    RequireReplay = 2,
+    DisableSpec   = 3,
+};
+
+inline const char * recurrent_rollback_action_name(RecurrentRollbackAction a) noexcept {
+    switch (a) {
+        case RecurrentRollbackAction::Allow:         return "allow";
+        case RecurrentRollbackAction::ShrinkDepth:   return "shrink_depth";
+        case RecurrentRollbackAction::RequireReplay: return "require_replay";
+        case RecurrentRollbackAction::DisableSpec:   return "disable_spec";
+    }
+    return "disable_spec";
+}
+
+struct RecurrentRollbackDecision {
+    RecurrentRollbackAction action            = RecurrentRollbackAction::Allow;
+    std::uint32_t           allowed_max_draft = 0u;
+    bool                    uses_replay       = false;
+    bool                    uses_checkpoint   = false;
+    std::string             reason;
+};
+
+RecurrentRollbackDecision evaluate_recurrent_spec_rollback_boundary(
+    const ModelTraits::RecurrentRollbackCaps & caps,
+    std::uint32_t                              requested_max_draft,
+    bool                                       requires_cross_ubatch_rollback = false,
+    bool                                       has_multiple_slots             = false);
+
+struct RecurrentSlotRollbackResult {
+    bool          ok               = true;
+    bool          used_replay      = false;
+    bool          used_checkpoint  = false;
+    std::int32_t  committed_pos    = -1;
+    std::uint64_t state_hash       = 0u;
+    std::string   error;
+};
+
+// Thread-safe per-slot recurrent rollback state tracker verifying partial accept, full reject,
+// cross-microbatch boundaries, cancellation cleanup, slot reuse isolation, and neighbor slot isolation.
+class RecurrentSlotRollbackTracker {
+public:
+    RecurrentSlotRollbackTracker() = default;
+
+    void configure(const ModelTraits::RecurrentRollbackCaps & caps) noexcept;
+    void begin_slot(std::int32_t slot_id, std::uint64_t initial_state_hash, std::int32_t base_pos = 0);
+    bool save_checkpoint(std::int32_t slot_id);
+    RecurrentSlotRollbackResult record_verify_ubatch(
+        std::int32_t                       slot_id,
+        std::uint32_t                      n_drafted,
+        const std::vector<std::uint64_t> & step_state_hashes,
+        bool                               crosses_ubatch = false);
+    RecurrentSlotRollbackResult resolve_verify(
+        std::int32_t  slot_id,
+        std::uint32_t n_accepted);
+    bool cancel_slot(std::int32_t slot_id) noexcept;
+
+    bool slot_state_hash(std::int32_t slot_id, std::uint64_t * out_hash) const noexcept;
+    bool slot_committed_pos(std::int32_t slot_id, std::int32_t * out_pos) const noexcept;
+    bool slot_has_pending_tail(std::int32_t slot_id) const noexcept;
+    std::size_t active_slot_count() const noexcept;
+
+private:
+    struct SlotRollbackState {
+        std::int32_t               committed_pos = 0;
+        std::uint64_t              committed_state_hash = 0u;
+        bool                       has_checkpoint = false;
+        std::int32_t               checkpoint_pos = 0;
+        std::uint64_t              checkpoint_state_hash = 0u;
+        bool                       pending_verify = false;
+        bool                       pending_crosses_ubatch = false;
+        std::uint32_t              pending_n_drafted = 0u;
+        std::int32_t               pre_draft_pos = 0;
+        std::uint64_t              pre_draft_state_hash = 0u;
+        std::vector<std::uint64_t> tail_state_hashes;
+    };
+
+    ModelTraits::RecurrentRollbackCaps           caps_{};
+    std::unordered_map<std::int32_t, SlotRollbackState> slots_;
+    mutable std::mutex                           mu_;
+};
 
 } // namespace ppr

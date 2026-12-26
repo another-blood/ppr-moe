@@ -539,6 +539,12 @@ bool parse_expert_role_suffix(std::string_view rest, Role & out_role, bool & out
     return false;
 }
 
+bool is_host_lookup_table_tensor_name(std::string_view name) noexcept {
+    return name.find("per_layer_token_embd") != std::string_view::npos ||
+           name.find("ple_embd") != std::string_view::npos ||
+           name.find("engram") != std::string_view::npos;
+}
+
 bool is_shared_expert_suffix(std::string_view rest) {
     return rest.find("ffn_") == 0 && rest.find("_shexp") != std::string_view::npos;
 }
@@ -966,11 +972,131 @@ std::shared_ptr<const ExpertSource> ExpertSource::open(const std::vector<FILE *>
         direct_mode != DirectOpenMode::off));
 }
 
+std::shared_ptr<const ExpertSource> ExpertSource::open_metadata_only(const std::vector<std::string> & paths) {
+    if (paths.empty()) {
+        throw Error(Failure::invalid_metadata, "expected at least one GGUF shard path");
+    }
+    std::vector<OwnedShard> owned;
+    owned.reserve(paths.size());
+    for (const auto & p : paths) {
+        owned.push_back(open_shard_path(p.c_str(), /*fadv_random=*/false, DirectOpenMode::off));
+    }
+    std::vector<ShardHandle> handles;
+    handles.reserve(owned.size());
+    for (auto & s : owned) {
+        handles.push_back({s.fd.release(), s.direct_fd.release(), s.identity});
+    }
+    return std::unique_ptr<ExpertSource>(new ExpertSource(
+        std::move(handles), /*fadv_random_applied=*/false, IoDirectMode::off,
+        nullptr, paths[0], /*allow_aos_direct_probe=*/false, /*probe_sidecar=*/false));
+}
+
+std::shared_ptr<const ExpertSource> ExpertSource::open_with_aos_sidecar_path(
+    const ExpertSource & base,
+    const std::string & sidecar_path,
+    bool allow_direct_probe) {
+    if (sidecar_path.empty() || base.shards_.empty()) {
+        return nullptr;
+    }
+    std::vector<ShardHandle> dup_shards;
+    dup_shards.reserve(base.shards_.size());
+    auto close_all = [&]() noexcept {
+        for (auto & sh : dup_shards) {
+            if (sh.direct_fd >= 0) {
+                ::close(sh.direct_fd);
+                sh.direct_fd = -1;
+            }
+            if (sh.fd >= 0) {
+                ::close(sh.fd);
+                sh.fd = -1;
+            }
+        }
+        dup_shards.clear();
+    };
+    try {
+        for (const auto & src_sh : base.shards_) {
+            ShardHandle sh{};
+            sh.identity = src_sh.identity;
+            sh.fd = ::fcntl(src_sh.fd, F_DUPFD_CLOEXEC, 0);
+            if (sh.fd < 0) {
+                close_all();
+                return nullptr;
+            }
+            if (src_sh.direct_fd >= 0) {
+                sh.direct_fd = ::fcntl(src_sh.direct_fd, F_DUPFD_CLOEXEC, 0);
+                if (sh.direct_fd < 0) {
+                    ::close(sh.fd);
+                    close_all();
+                    return nullptr;
+                }
+            }
+            dup_shards.push_back(sh);
+        }
+        std::shared_ptr<ExpertSource> cloned(
+            new ExpertSource(base, std::move(dup_shards), sidecar_path, allow_direct_probe));
+        if (!cloned->has_aos_cache()) {
+            return nullptr;
+        }
+        return cloned;
+    } catch (...) {
+        close_all();
+        return nullptr;
+    }
+}
+
+ExpertSource::ExpertSource(const ExpertSource & base,
+                           std::vector<ShardHandle> dup_shards,
+                           const std::string & sidecar_path,
+                           bool allow_direct_probe)
+    : model_path_(base.model_path_),
+      shards_(std::move(dup_shards)),
+      architecture_(base.architecture_),
+      has_shared_expert_(base.has_shared_expert_),
+      has_expert_bias_(base.has_expert_bias_),
+      has_expert_scale_(base.has_expert_scale_),
+      has_expert_input_scale_(base.has_expert_input_scale_),
+      has_scaled_quant_experts_(base.has_scaled_quant_experts_),
+      expert_scale_bytes_(base.expert_scale_bytes_),
+      role_prec_a4_disabled_(base.role_prec_a4_disabled_),
+      layer_scales_(base.layer_scales_),
+      layer_scale_values_(base.layer_scale_values_),
+      page_size_(base.page_size_),
+      fadv_random_applied_(base.fadv_random_applied_),
+      fadv_dontneed_enabled_(base.fadv_dontneed_enabled_),
+      direct_io_mode_(base.direct_io_mode_),
+      kv_head_dim_k_(base.kv_head_dim_k_),
+      kv_head_dim_v_(base.kv_head_dim_v_),
+      layer_kv_heads_(base.layer_kv_heads_),
+      experts_(base.experts_),
+      top_k_(base.top_k_),
+      moe_layer_count_(base.moe_layer_count_),
+      embedding_length_(base.embedding_length_),
+      expert_ffn_length_(base.expert_ffn_length_),
+      tensor_count_(base.tensor_count_),
+      expert_bytes_(base.expert_bytes_),
+      resident_tensor_bytes_(base.resident_tensor_bytes_),
+      gpu_resident_non_expert_bytes_(base.gpu_resident_non_expert_bytes_),
+      host_lookup_table_bytes_(base.host_lookup_table_bytes_),
+      nextn_mtp_tensor_bytes_(base.nextn_mtp_tensor_bytes_),
+      shared_expert_bytes_(base.shared_expert_bytes_),
+      router_bytes_(base.router_bytes_),
+      mapped_weight_window_(base.mapped_weight_window_),
+      layer_layouts_(base.layer_layouts_),
+      layer_ffn_lengths_(base.layer_ffn_lengths_),
+      layer_top_ks_(base.layer_top_ks_),
+      layer_experts_(base.layer_experts_),
+      layers_(base.layers_) {
+    (void) try_load_aos_sidecar_file(
+        sidecar_path, /*explicit_mode=*/true, allow_direct_probe,
+        /*quiet_enoent=*/false, "auto_packed");
+}
+
 ExpertSource::ExpertSource(std::vector<ShardHandle> shards, bool fadv_random_applied,
                            IoDirectMode requested_direct_mode,
                            const ::gguf_context * pre_parsed_shard0,
                            std::string model_path,
-                           bool allow_aos_direct_probe)
+                           bool allow_aos_direct_probe,
+                           bool probe_sidecar)
     : model_path_(std::move(model_path)),
       shards_(std::move(shards)),
       fadv_random_applied_(fadv_random_applied),
@@ -1238,6 +1364,13 @@ ExpertSource::ExpertSource(std::vector<ShardHandle> shards, bool fadv_random_app
                 Role role = Role::gate;
                 bool fused_gate_up = false;
                 const bool is_blk_tensor = parse_blk_layer(name, blk_layer, blk_rest);
+                const bool is_nextn_tensor =
+                    (is_blk_tensor && blk_layer >= layer_count) ||
+                    (name.find("nextn") != std::string_view::npos);
+                if (is_nextn_tensor) {
+                    nextn_mtp_tensor_bytes_ = checked_add(nextn_mtp_tensor_bytes_, extent);
+                    continue;
+                }
                 ScaleKind scale_kind = ScaleKind::weight;
                 const int scale_slot = (is_blk_tensor && blk_layer < layer_count)
                     ? parse_expert_scale_suffix(blk_rest, scale_kind)
@@ -1323,6 +1456,9 @@ ExpertSource::ExpertSource(std::vector<ShardHandle> shards, bool fadv_random_app
                 }
 
                 // Non-expert resident tensor accounting and mapped window estimation.
+                if (is_host_lookup_table_tensor_name(name)) {
+                    host_lookup_table_bytes_ = checked_add(host_lookup_table_bytes_, extent);
+                }
                 const auto span = capacity_add(static_cast<std::size_t>(abs_offset % page),
                                                static_cast<std::size_t>(extent));
                 const auto tail = span % page;
@@ -1515,9 +1651,17 @@ ExpertSource::ExpertSource(std::vector<ShardHandle> shards, bool fadv_random_app
         if (moe_layer_count_ == 0) {
             throw Error(Failure::unsupported, "no MoE expert layers found in model " + architecture_);
         }
-        resident_tensor_bytes_ = total_tensor_bytes - expert_bytes_ - expert_scale_bytes_;
+        const std::uint64_t non_gpu_trunk_bytes = checked_add(
+            checked_add(expert_bytes_, expert_scale_bytes_),
+            checked_add(host_lookup_table_bytes_, nextn_mtp_tensor_bytes_));
+        gpu_resident_non_expert_bytes_ = (total_tensor_bytes >= non_gpu_trunk_bytes)
+            ? (total_tensor_bytes - non_gpu_trunk_bytes)
+            : 0ULL;
+        resident_tensor_bytes_ = gpu_resident_non_expert_bytes_;
         verify_identity();
-        try_open_aos_sidecar(allow_aos_direct_probe);
+        if (probe_sidecar) {
+            try_open_aos_sidecar(allow_aos_direct_probe);
+        }
     } catch (...) {
         if (aos_direct_fd_ >= 0) {
             ::close(aos_direct_fd_);
@@ -1921,11 +2065,19 @@ std::size_t ExpertSource::read_contiguous(std::size_t layer, std::size_t first_e
 void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
     try {
         std::string cache_setting;
-        if (const auto local_rt = active_local_or_server_explicit_options();
-            local_rt && local_rt->aos_cache.has_value()) {
-            cache_setting = *local_rt->aos_cache;
-        } else if (const char * env_val = std::getenv("PPR_AOS_CACHE"); env_val && *env_val) {
-            cache_setting = env_val;
+        std::string cache_dir_opt;
+        if (const auto local_rt = active_local_or_server_explicit_options(); local_rt) {
+            if (local_rt->aos_cache.has_value()) {
+                cache_setting = *local_rt->aos_cache;
+            }
+            if (local_rt->aos_cache_dir.has_value()) {
+                cache_dir_opt = *local_rt->aos_cache_dir;
+            }
+        }
+        if (cache_setting.empty()) {
+            if (const char * env_val = std::getenv("PPR_AOS_CACHE"); env_val && *env_val) {
+                cache_setting = env_val;
+            }
         }
         std::string cache_lc;
         cache_lc.reserve(cache_setting.size());
@@ -1934,21 +2086,63 @@ void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
                 cache_lc.push_back(static_cast<char>(std::tolower(c)));
             }
         }
-        bool explicit_mode = false;
-        std::string cand_path;
-        if (cache_lc.empty() || cache_lc == "auto") {
+        if (cache_lc == "off" || cache_lc == "0" ||
+            cache_lc == "none" || cache_lc == "false") {
+            return;
+        }
+        if (cache_lc.empty() || cache_lc == "auto" ||
+            cache_lc == "auto_pack" || cache_lc == "auto-pack") {
             if (model_path_.empty()) {
                 return;
             }
-            cand_path = model_path_ + ".ppr-aos";
-        } else if (cache_lc == "off" || cache_lc == "0" ||
-                   cache_lc == "none" || cache_lc == "false") {
+            // Priority 1: adjacent offline `<model>.ppr-aos` sidecar.
+            if (try_load_aos_sidecar_file(model_path_ + ".ppr-aos",
+                                          /*explicit_mode=*/false,
+                                          allow_direct_probe,
+                                          /*quiet_enoent=*/true,
+                                          "reused_adjacent")) {
+                return;
+            }
+            // Priority 2: read-only probe of deterministic cache directory path.
+            const std::string resolved_dir = resolve_default_aos_cache_dir(cache_dir_opt);
+            if (!resolved_dir.empty()) {
+                const std::string fp16 = format_aos_fingerprint_hex16(compute_aos_model_fingerprint(*this));
+                const std::string cached_path = build_aos_cache_target_path(resolved_dir, model_path_, fp16);
+                if (!cached_path.empty()) {
+                    (void) try_load_aos_sidecar_file(cached_path,
+                                                     /*explicit_mode=*/false,
+                                                     allow_direct_probe,
+                                                     /*quiet_enoent=*/true,
+                                                     "reused_cache_dir");
+                }
+            }
             return;
-        } else {
-            explicit_mode = true;
-            cand_path = cache_setting;
         }
+        (void) try_load_aos_sidecar_file(cache_setting,
+                                         /*explicit_mode=*/true,
+                                         allow_direct_probe,
+                                         /*quiet_enoent=*/false,
+                                         "explicit");
+    } catch (const std::exception & ex) {
+        std::fprintf(stderr,
+                     "[ppr-aos] warning: exception while probing AoS sidecar (%s); "
+                     "falling back to original GGUF\n", ex.what());
+    } catch (...) {
+        std::fprintf(stderr,
+                     "[ppr-aos] warning: unknown error while probing AoS sidecar; "
+                     "falling back to original GGUF\n");
+    }
+}
 
+bool ExpertSource::try_load_aos_sidecar_file(const std::string & cand_path,
+                                             bool explicit_mode,
+                                             bool allow_direct_probe,
+                                             bool quiet_enoent,
+                                             const char * origin_tag) noexcept {
+    try {
+        if (cand_path.empty()) {
+            return false;
+        }
         auto warn_fallback = [&](const std::string & reason) {
             std::fprintf(stderr,
                          "[ppr-aos] warning: failed to load %s AoS sidecar '%s' (%s); "
@@ -1960,22 +2154,22 @@ void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
         const int raw_fd = ::open(cand_path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         if (raw_fd < 0) {
             const int err = errno;
-            if (!explicit_mode && err == ENOENT) {
-                return;
+            if (quiet_enoent && err == ENOENT) {
+                return false;
             }
             warn_fallback(std::string("open failed: ") + std::strerror(err));
-            return;
+            return false;
         }
         FileDescriptor guard(raw_fd);
 
         struct stat st{};
         if (::fstat(raw_fd, &st) != 0) {
             warn_fallback(std::string("fstat failed: ") + std::strerror(errno));
-            return;
+            return false;
         }
         if (!S_ISREG(st.st_mode) || st.st_size < static_cast<off_t>(kAosHeaderBytes + kAosTrailerBytes)) {
             warn_fallback("not a regular file or too small");
-            return;
+            return false;
         }
         const FileIdentity ident = get_identity(raw_fd);
         const std::uint64_t file_size = ident.size;
@@ -1984,26 +2178,26 @@ void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
         const auto hr = pread_all(raw_fd, hdr_raw, 0, sizeof(hdr_raw));
         if (hr.error != 0 || hr.bytes != sizeof(hdr_raw)) {
             warn_fallback("short or failed header read");
-            return;
+            return false;
         }
 
         AosHeader hdr{};
         if (!decode_aos_header(hdr_raw, hdr)) {
             warn_fallback("bad magic (expected PPRAOS01)");
-            return;
+            return false;
         }
         if (hdr.version != kAosVersion) {
             warn_fallback("unsupported version " + std::to_string(hdr.version) +
                           " (expected v" + std::to_string(kAosVersion) + "; re-pack with ppr-pack-aos)");
-            return;
+            return false;
         }
         if (hdr.align_bytes < kAosDefaultAlign || (hdr.align_bytes & (hdr.align_bytes - 1U)) != 0U) {
             warn_fallback("invalid align_bytes " + std::to_string(hdr.align_bytes));
-            return;
+            return false;
         }
         if (hdr.n_layers != layers_.size() || hdr.n_experts != experts_ || hdr.n_shards != shards_.size()) {
             warn_fallback("model geometry or shard count mismatch");
-            return;
+            return false;
         }
         const std::uint64_t expected_entries =
             static_cast<std::uint64_t>(hdr.n_layers) * static_cast<std::uint64_t>(hdr.n_experts);
@@ -2013,13 +2207,13 @@ void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
         if (static_cast<std::uint64_t>(hdr.dir_offset) != expected_dir_offset ||
             static_cast<std::uint64_t>(hdr.dir_entries) != expected_entries) {
             warn_fallback("invalid directory offset or entry count");
-            return;
+            return false;
         }
 
         const auto expected_fp = compute_aos_model_fingerprint(*this);
         if (hdr.model_fingerprint != expected_fp) {
             warn_fallback("model_fingerprint mismatch (sidecar belongs to a different GGUF)");
-            return;
+            return false;
         }
 
         const std::uint64_t dir_bytes = expected_entries * kAosDirEntryBytes;
@@ -2029,7 +2223,7 @@ void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
         const std::uint64_t data_start = rem == 0 ? raw_after_dir : (raw_after_dir + (align_u64 - rem));
         if (file_size < data_start + kAosTrailerBytes) {
             warn_fallback("truncated file (smaller than header + shard table + directory + trailer)");
-            return;
+            return false;
         }
 
         std::vector<std::uint8_t> shard_raw(static_cast<std::size_t>(shard_table_bytes));
@@ -2037,7 +2231,7 @@ void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
             const auto sr = pread_all(raw_fd, shard_raw.data(), kAosHeaderBytes, shard_raw.size());
             if (sr.error != 0 || sr.bytes != shard_raw.size()) {
                 warn_fallback("short or failed shard identity table read");
-                return;
+                return false;
             }
         }
 
@@ -2046,7 +2240,7 @@ void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
             const auto dr = pread_all(raw_fd, dir_raw.data(), hdr.dir_offset, dir_raw.size());
             if (dr.error != 0 || dr.bytes != dir_raw.size()) {
                 warn_fallback("short or failed directory read");
-                return;
+                return false;
             }
         }
 
@@ -2054,7 +2248,7 @@ void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
         const auto tr = pread_all(raw_fd, trailer_disk, file_size - kAosTrailerBytes, sizeof(trailer_disk));
         if (tr.error != 0 || tr.bytes != sizeof(trailer_disk)) {
             warn_fallback("short or failed trailer SHA-256 read");
-            return;
+            return false;
         }
 
         Sha256 sha;
@@ -2073,7 +2267,7 @@ void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
         }
         if (diff != 0) {
             warn_fallback("SHA-256 integrity check failed (corrupted or truncated sidecar)");
-            return;
+            return false;
         }
 
         std::vector<AosShardIdent> stored_shards(hdr.n_shards);
@@ -2109,14 +2303,14 @@ void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
                         ent.role_size[1] != 0 || ent.role_size[2] != 0 ||
                         ent.role_hash[0] != 0 || ent.role_hash[1] != 0 || ent.role_hash[2] != 0) {
                         warn_fallback("malformed unpacked directory entry");
-                        return;
+                        return false;
                     }
                     dir[idx] = ent;
                     continue;
                 }
                 if (!moe || e >= layer_experts_[l] || has_any_scale) {
                     warn_fallback("directory entry marks non-MoE, out-of-range, or scaled expert as packed");
-                    return;
+                    return false;
                 }
                 if (ent.file_offset < data_start ||
                     (ent.file_offset % align_u64) != 0 ||
@@ -2124,7 +2318,7 @@ void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
                     ent.file_offset > data_end ||
                     static_cast<std::uint64_t>(ent.total_aligned_bytes) > data_end - ent.file_offset) {
                     warn_fallback("directory entry offset/length unaligned or out of bounds");
-                    return;
+                    return false;
                 }
                 for (std::size_t r = 0; r < 3; ++r) {
                     if (has_role(l, roles[r])) {
@@ -2133,12 +2327,12 @@ void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
                             static_cast<std::uint64_t>(ent.role_off[r]) +
                             static_cast<std::uint64_t>(ent.role_size[r]) > ent.total_aligned_bytes) {
                             warn_fallback("directory role offset/size mismatch with GGUF");
-                            return;
+                            return false;
                         }
                         sum_payload_bytes += ent.role_size[r];
                     } else if (ent.role_size[r] != 0 || ent.role_hash[r] != 0) {
                         warn_fallback("directory contains unexpected inactive role");
-                        return;
+                        return false;
                     }
                 }
                 for (std::size_t i = 0; i < 3; ++i) {
@@ -2151,7 +2345,7 @@ void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
                         const std::uint64_t b1 = b0 + ent.role_size[j];
                         if (!(a1 <= b0 || b1 <= a0)) {
                             warn_fallback("overlapping role ranges in directory entry");
-                            return;
+                            return false;
                         }
                     }
                 }
@@ -2163,20 +2357,13 @@ void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
 
         if (packed_count == 0) {
             warn_fallback("sidecar contains 0 packed experts");
-            return;
+            return false;
         }
         if (data_end != max_end || sum_payload_bytes != hdr.packed_payload_bytes) {
             warn_fallback("file size or payload total does not match directory bounds");
-            return;
+            return false;
         }
 
-        // P1-1 & P1-2: Verify source GGUF binding and sidecar payload integrity.
-        // 1) Check per-shard nanosecond source identities with a 2s racy-timestamp guard.
-        // 2) If any shard identity changed/is racy (or PPR_AOS_VERIFY=full), re-verify packed
-        //    weights directly from source GGUF against hdr.packed_payload_sha256 & role_hash[3]
-        //    (automatic up to 256 MiB; fail-closed for >256 MiB unless PPR_AOS_VERIFY=full).
-        // 3) For sidecars <= 256 MiB (or PPR_AOS_VERIFY=full), also verify sidecar weight bytes
-        //    at open time; larger sidecars verify per-role XXH64 on every read with GGUF fallback.
         bool force_full_verify = false;
         std::string verify_raw;
         if (const auto local_rt = active_local_or_server_explicit_options();
@@ -2220,8 +2407,17 @@ void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
                 }
                 const std::int64_t m_ns = to_ns(live_sid.mtime_sec, live_sid.mtime_nsec);
                 const std::int64_t c_ns = to_ns(live_sid.ctime_sec, live_sid.ctime_nsec);
-                const std::int64_t latest_mod_ns = std::max(m_ns, c_ns);
-                if (hdr.pack_start_ns <= latest_mod_ns || (hdr.pack_start_ns - latest_mod_ns) < kRacyWindowNs) {
+                // Kernel-maintained ctime must strictly precede pack_start_ns by >= kRacyWindowNs.
+                // Preserved mtime from cross-host copies (e.g. adb push / tar -p) may sit ahead of
+                // the local clock; reject mtime inside +/- kRacyWindowNs around pack_start_ns while
+                // enforcing exact (dev, ino, size, mtime, ctime) identity match above.
+                const bool ctime_racy = (hdr.pack_start_ns <= c_ns) ||
+                                        ((hdr.pack_start_ns - c_ns) < kRacyWindowNs);
+                const bool mtime_in_racy_window =
+                    (m_ns <= hdr.pack_start_ns)
+                        ? ((hdr.pack_start_ns - m_ns) < kRacyWindowNs)
+                        : ((m_ns - hdr.pack_start_ns) < kRacyWindowNs);
+                if (ctime_racy || mtime_in_racy_window) {
                     all_shards_trusted = false;
                     break;
                 }
@@ -2297,15 +2493,15 @@ void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
             if (!can_auto_verify && !force_full_verify) {
                 warn_fallback("source GGUF shard identity changed or within racy timestamp window; "
                               "re-pack sidecar or set PPR_AOS_VERIFY=full to verify large sidecar");
-                return;
+                return false;
             }
             if (!verify_packed_stream(/*from_source_gguf=*/true, "source GGUF")) {
-                return;
+                return false;
             }
         }
         if (can_auto_verify || force_full_verify) {
             if (!verify_packed_stream(/*from_source_gguf=*/false, "AoS sidecar")) {
-                return;
+                return false;
             }
         }
 
@@ -2319,8 +2515,6 @@ void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
 
         int direct_fd = -1;
 #if defined(__APPLE__) && defined(F_NOCACHE)
-        // macOS F_NOCACHE bypasses the unified buffer cache cleanly at APFS 4 KiB block alignment
-        // even when vm_page_size is 16 KiB on Apple Silicon.
         const bool aos_direct_align_ok =
             (hdr.align_bytes >= kAosDefaultAlign && (hdr.align_bytes % kAosDefaultAlign) == 0);
 #else
@@ -2334,24 +2528,28 @@ void ExpertSource::try_open_aos_sidecar(bool allow_direct_probe) noexcept {
         aos_fd_ = guard.release();
         aos_direct_fd_ = direct_fd;
         aos_identity_ = ident;
-        aos_cache_path_ = std::move(cand_path);
+        aos_cache_path_ = cand_path;
+        aos_cache_origin_ = origin_tag ? std::string(origin_tag) : std::string("explicit");
         aos_align_bytes_ = hdr.align_bytes;
         aos_packed_experts_ = packed_count;
         aos_dir_ = std::move(dir);
 
         std::fprintf(stderr,
-                     "[ppr-aos] loaded sidecar '%s' (packed_experts=%zu, direct_io=%d, size=%.1f MiB)\n",
-                     aos_cache_path_.c_str(), aos_packed_experts_,
+                     "[ppr-aos] loaded sidecar '%s' (origin=%s, packed_experts=%zu, direct_io=%d, size=%.1f MiB)\n",
+                     aos_cache_path_.c_str(), aos_cache_origin_.c_str(), aos_packed_experts_,
                      aos_direct_fd_ >= 0 ? 1 : 0,
                      static_cast<double>(file_size) / (1024.0 * 1024.0));
+        return true;
     } catch (const std::exception & ex) {
         std::fprintf(stderr,
                      "[ppr-aos] warning: exception while loading AoS sidecar (%s); "
                      "falling back to original GGUF\n", ex.what());
+        return false;
     } catch (...) {
         std::fprintf(stderr,
                      "[ppr-aos] warning: unknown error while loading AoS sidecar; "
                      "falling back to original GGUF\n");
+        return false;
     }
 }
 

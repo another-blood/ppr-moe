@@ -90,7 +90,10 @@ bool HeteroExperts::attach_elastic_kv_tail(const std::vector<ElasticKvTensorDesc
             ds.elastic_l2_zero_role_idx = zero_role;
             const auto & slices = ds.elastic_kv.slices();
             const auto & tplans = ds.elastic_kv.tensor_plans();
-            const bool allow_metal_shared = ds.is_metal_uma && !env_flag_disabled("PPR_METAL_DIRECT_SHARED");
+            const bool allow_metal_shared = ds.is_metal_uma &&
+                (!scattered_overrides_.metal_direct_shared.is_unset()
+                     ? metal_direct_shared_enabled_
+                     : !env_flag_disabled("PPR_METAL_DIRECT_SHARED"));
             ds.l2_tensor_shared_ptrs.assign(tplans.size(), nullptr);
             if (allow_metal_shared) {
                 for (std::size_t ti = 0; ti < tplans.size(); ++ti) {

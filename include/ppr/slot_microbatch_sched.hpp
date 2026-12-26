@@ -8,6 +8,8 @@
 
 namespace ppr {
 
+struct ResolvedRuntimeConfig;
+
 enum class SlotMicrobatchMode {
     auto_select = 0,
     on          = 1,
@@ -61,6 +63,7 @@ struct SlotMicrobatchStats {
     std::uint64_t cluster_grouped_batches = 0;
     std::uint64_t urgent_fairness_grants = 0;
     std::uint32_t max_observed_wait = 0;
+    std::uint32_t current_max_wait = 0;
 };
 
 // Computes a deterministic 64-bit prefix cluster fingerprint from the leading prompt tokens
@@ -86,6 +89,8 @@ public:
     //   PPR_SLOT_SCHED_MAX_WAIT=<1..16>         (default 3)
     //   PPR_SLOT_SCHED_MAX_PREFILL_WAIT=<1..16> (default 4)
     static SlotMicrobatchConfig config_from_env();
+    // Build configuration honoring per-instance ResolvedRuntimeConfig overrides first, falling back to env only when Unset.
+    static SlotMicrobatchConfig config_from_runtime_config(const ResolvedRuntimeConfig & rt);
 
     void configure(const SlotMicrobatchConfig & cfg);
     void reset() noexcept;
@@ -106,9 +111,12 @@ public:
 
     const SlotMicrobatchConfig & config() const noexcept { return cfg_; }
     const SlotMicrobatchStats & stats() const noexcept { return stats_; }
+    std::uint32_t current_max_wait_age() const noexcept { return stats_.current_max_wait; }
     std::string summary_line() const;
 
 private:
+    void refresh_current_max_wait() noexcept;
+
     SlotMicrobatchConfig cfg_{};
     SlotMicrobatchStats stats_{};
     std::unordered_map<int, std::uint32_t> slot_wait_iters_;

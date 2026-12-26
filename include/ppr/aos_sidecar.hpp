@@ -97,6 +97,30 @@ struct AosPackStats {
     std::array<std::uint8_t, 32> packed_payload_sha256{};
 };
 
+// Pure read-only size and packability estimate for a PPRAOS01 v2 sidecar (no disk I/O).
+struct AosSidecarEstimate {
+    std::size_t total_moe_layers = 0;
+    std::size_t packable_layers = 0;
+    std::size_t skipped_scaled_layers = 0;
+    std::size_t packable_experts = 0;
+    std::uint64_t payload_bytes = 0;
+    std::uint64_t aligned_data_bytes = 0;
+    std::uint64_t estimated_file_bytes = 0;
+};
+
+// Outcome of startup auto-pack orchestration (fail-soft on space/permission/I/O errors).
+struct AosAutoPackResult {
+    bool ok = false;
+    bool packed_now = false;
+    bool reused_existing = false;
+    std::string status;
+    std::string target_path;
+    std::string detail;
+    std::size_t stale_tmp_cleaned = 0;
+    std::uint64_t final_file_bytes = 0;
+    std::uint64_t elapsed_ms = 0;
+};
+
 // Fast portable 64-bit XXH64 content digest for per-role AoS runtime verification.
 std::uint64_t aos_hash_role_bytes(const void * data, std::size_t bytes) noexcept;
 
@@ -106,6 +130,36 @@ bool capture_aos_shard_ident_fd(int fd, AosShardIdent & out) noexcept;
 // Deterministic SHA-256 fingerprint derived from GGUF layer count, expert count, shard sizes,
 // tensor layouts, and shard payload samples (fast-path rejection).
 std::array<std::uint8_t, 32> compute_aos_model_fingerprint(const ExpertSource & source);
+
+// Computes exact sidecar size and packable expert counts in memory without writing to disk.
+AosSidecarEstimate estimate_aos_sidecar_bytes(const ExpertSource & source,
+                                              const AosPackOptions & options = {}) noexcept;
+
+// Resolves the platform-appropriate AoS sidecar cache directory without creating it.
+std::string resolve_default_aos_cache_dir(const std::string & explicit_dir = "") noexcept;
+
+// Sanitizes a model path basename into a deterministic, filesystem-safe stem.
+std::string sanitize_aos_model_stem(const std::string & model_path);
+
+// Encodes the first 8 bytes of a 32-byte model fingerprint as 16 lowercase hex digits.
+std::string format_aos_fingerprint_hex16(const std::array<std::uint8_t, 32> & fp);
+
+// Builds a deterministic sidecar cache path `<cache_dir>/<stem>.<fp16>[.<scope_tag>].ppr-aos`.
+std::string build_aos_cache_target_path(const std::string & cache_dir,
+                                        const std::string & model_path,
+                                        const std::string & fp_hex16,
+                                        const std::string & scope_tag = "");
+
+// Read-only statvfs() free-space probe walking up to the nearest existing ancestor directory.
+bool probe_aos_cache_dir_space(const std::string & dir_path,
+                               std::uint64_t & out_avail_bytes,
+                               std::string & out_error) noexcept;
+
+// Creates `dir_path` recursively when absent (used only during load-time packing, never dry-run).
+bool ensure_aos_cache_dir(const std::string & dir_path, std::string & out_error) noexcept;
+
+// Unlinks orphaned `<target_basename>.tmp.<pid>[.<seq>]` files whose creator PID is dead.
+std::size_t cleanup_dead_pid_aos_tmps(const std::string & target_path) noexcept;
 
 // Explicit little-endian serialization helpers (no struct padding / host-endian assumptions).
 void encode_aos_header(const AosHeader & hdr, std::uint8_t out[kAosHeaderBytes]) noexcept;
@@ -121,5 +175,14 @@ void decode_aos_dir_entry(const std::uint8_t in[kAosDirEntryBytes], AosDirEntry 
 AosPackStats pack_aos_sidecar(const ExpertSource & source,
                               const std::string & out_path,
                               const AosPackOptions & options = {});
+
+// Coordinates exclusive lock acquisition, dead-PID orphan cleanup, secondary cache reuse check,
+// space precheck, and fail-soft packing into `target_path`.
+AosAutoPackResult ensure_aos_sidecar_auto_packed(
+    const ExpertSource & source,
+    const std::string & target_path,
+    const AosPackOptions & options,
+    std::uint64_t min_free_bytes,
+    const std::function<bool(const std::string &)> & verify_existing_cb) noexcept;
 
 } // namespace ppr

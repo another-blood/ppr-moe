@@ -50,7 +50,7 @@ index 5d581c0..c3ab8ad 100644
      cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
      cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index bb8bbac..d5b5db8 100644
+index bb8bbac..5db7c23 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -75,6 +75,8 @@
@@ -62,7 +62,19 @@ index bb8bbac..d5b5db8 100644
  #include <charconv>
  #include <cinttypes>
  #include <climits>
-@@ -1022,6 +1024,46 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+@@ -677,6 +679,11 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+         }
+         GGML_LOG_DEBUG(GGML_CUDA_NAME " buffer pool full, increase MAX_CUDA_BUFFERS\n");
+         ggml_cuda_set_device(device);
++        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
++        if (ctx.ppr_h2d_stream != nullptr) {
++            CUDA_CHECK(cudaStreamSynchronize(ctx.ppr_h2d_stream));
++            ctx.ppr_h2d_pending = false;
++        }
+         CUDA_CHECK(cudaFree(ptr));
+         pool_size -= size;
+         invalidate_cuda_graphs();
+@@ -1022,6 +1029,46 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
      if (copy_event != nullptr) {
          CUDA_CHECK(cudaEventDestroy(copy_event));
      }
@@ -109,7 +121,7 @@ index bb8bbac..d5b5db8 100644
      for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
          for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
              if (streams[i][j] != nullptr) {
-@@ -2453,10 +2495,316 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
+@@ -2453,10 +2500,324 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
  
      CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
@@ -372,6 +384,10 @@ index bb8bbac..d5b5db8 100644
 +            ++cuda_ctx->ppr_pinned_sync_fallbacks;
 +            CUDA_CHECK(cudaStreamSynchronize(stream));
 +        }
++        if (cuda_ctx->ppr_h2d_pending && cuda_ctx->ppr_h2d_stream != nullptr) {
++            CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->ppr_h2d_stream));
++            cuda_ctx->ppr_h2d_pending = false;
++        }
 +        memcpy(data, stage, size);
 +        if (has_aux) {
 +            memcpy(aux_data, stage + aux_off, aux_size);
@@ -386,6 +402,10 @@ index bb8bbac..d5b5db8 100644
 +        CUDA_CHECK(cudaMemcpyAsync(aux_data, (const char *) aux_tensor->data, aux_size, cudaMemcpyDeviceToHost, stream));
 +    }
 +    CUDA_CHECK(cudaStreamSynchronize(stream));
++    if (cuda_ctx->ppr_h2d_pending && cuda_ctx->ppr_h2d_stream != nullptr) {
++        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->ppr_h2d_stream));
++        cuda_ctx->ppr_h2d_pending = false;
++    }
 +}
 +
 +void ggml_backend_cuda_ppr_event_timing_begin(ggml_backend_t backend) {
@@ -426,7 +446,7 @@ index bb8bbac..d5b5db8 100644
  #ifdef USE_CUDA_GRAPH
  static bool ggml_cuda_graph_debug_enabled() {
      static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_GRAPH_DEBUG");
-@@ -2917,6 +3265,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -2917,12 +3278,13 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
      const void * graph_key = nullptr;
  
  #ifdef USE_CUDA_GRAPH
@@ -434,7 +454,14 @@ index bb8bbac..d5b5db8 100644
      graph_key = ggml_cuda_graph_get_key(cgraph);
  
      ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
-@@ -2945,6 +3294,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+ 
+     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+-    if (graph->is_enabled()) {
++    if (graph->is_enabled() && !cuda_ctx->ppr_h2d_pending) {
+         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
+         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
+         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
+@@ -2945,6 +3307,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
                  if (properties_changed) {
                      // Properties changed - reset warmup, execute directly until stable again
                      graph->warmup_complete = false;
@@ -442,7 +469,7 @@ index bb8bbac..d5b5db8 100644
                      if (ggml_cuda_graph_debug_enabled()) {
                          GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
                      }
-@@ -2953,6 +3303,15 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -2953,6 +3316,15 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
                      cuda_graph_update_required = graph->instances.empty();
                  }
              }

@@ -77,6 +77,21 @@ struct HostMemory {
 
 HostMemory inspect_host_memory();
 
+// Computes reclaimable host memory on macOS XNU from vm_statistics64 page counts.
+// In XNU: free_count includes speculative_count, active+inactive+speculative ==
+// external_page_count + internal_page_count, and purgeable_count <= internal_page_count.
+// Summing disjoint (free_count - speculative_count) + external_page_count +
+// min(purgeable_count, internal_page_count) includes clean active/inactive/speculative
+// file-backed pages (invariant to read-only mmap/GGUF page-cache warmup) while excluding
+// wired, compressed, and non-purgeable anonymous/GPU allocations.
+std::uint64_t compute_macos_reclaimable_bytes(std::uint64_t free_pages,
+                                              std::uint64_t speculative_pages,
+                                              std::uint64_t external_pages,
+                                              std::uint64_t purgeable_pages,
+                                              std::uint64_t internal_pages,
+                                              std::uint64_t page_size,
+                                              std::uint64_t total_mem_bytes) noexcept;
+
 struct CapacityUsage {
     std::size_t expert_budget = 0;
     std::size_t bank = 0;

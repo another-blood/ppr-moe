@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <sstream>
 #include <utility>
 
@@ -100,17 +101,27 @@ DeviceVramBudgetPlan plan_device_vram_budget(const DeviceInfo & device,
         : source.resident_tensor_bytes();
     plan.kv_and_ssm_bytes = options.kv_and_ssm_bytes;
     plan.compute_workspace_bytes = options.compute_workspace_bytes;
-    const DesktopEnvironmentProbe probe = options.desktop_probe_override
-        ? *options.desktop_probe_override
-        : probe_desktop_environment();
-    plan.desktop_guard = resolve_desktop_vram_guard(
-        options.desktop_guard, probe, options.safety_headroom_bytes);
-    const bool apply_desktop_headroom =
-        options.is_primary_display_device &&
+    const bool gpu_eligible =
         (device.discrete_gpu || device.topology == DeviceTopologyClass::strong_uma_gpu);
-    plan.safety_headroom_bytes = apply_desktop_headroom
-        ? compute_effective_desktop_headroom(plan.desktop_guard, device.total_vram_bytes, options.desktop_vram_max_pct)
-        : (options.safety_headroom_bytes > 0 ? options.safety_headroom_bytes : kHeadlessVramReserveBytes);
+    if (options.device_display_probe.has_value() || options.desktop_probe_override == nullptr) {
+        const DeviceDisplayProbe dev_probe = options.device_display_probe.has_value()
+            ? *options.device_display_probe
+            : probe_device_display_for_device_info(device, device.device_index);
+        plan.desktop_guard = resolve_device_desktop_vram_guard(
+            options.desktop_guard, dev_probe, options.safety_headroom_bytes);
+        const bool apply_desktop_headroom = gpu_eligible && plan.desktop_guard.guard_active;
+        plan.safety_headroom_bytes = apply_desktop_headroom
+            ? compute_effective_desktop_headroom(plan.desktop_guard, device.total_vram_bytes, options.desktop_vram_max_pct)
+            : (options.safety_headroom_bytes > 0 ? options.safety_headroom_bytes : plan.desktop_guard.safety_headroom_bytes);
+    } else {
+        const DesktopEnvironmentProbe probe = *options.desktop_probe_override;
+        plan.desktop_guard = resolve_desktop_vram_guard(
+            options.desktop_guard, probe, options.safety_headroom_bytes);
+        const bool apply_desktop_headroom = options.is_primary_display_device && gpu_eligible;
+        plan.safety_headroom_bytes = apply_desktop_headroom
+            ? compute_effective_desktop_headroom(plan.desktop_guard, device.total_vram_bytes, options.desktop_vram_max_pct)
+            : (options.safety_headroom_bytes > 0 ? options.safety_headroom_bytes : kHeadlessVramReserveBytes);
+    }
     plan.desktop_guard.safety_headroom_bytes = plan.safety_headroom_bytes;
     plan.max_chunk_bytes = device.max_chunk_bytes ? device.max_chunk_bytes : kDefaultMaxDeviceChunkBytes;
 
@@ -600,6 +611,127 @@ DeviceSlotPoolPlan plan_device_slot_pool(const ExpertSource & source,
     return plan;
 }
 
+const char * memory_regime_name(MemoryRegime regime) noexcept {
+    switch (regime) {
+        case MemoryRegime::Q1FullRes:     return "q1_full_res";
+        case MemoryRegime::Q2TypeCUpload: return "q2_typec_upload";
+        case MemoryRegime::Q3TypeCDisk:   return "q3_typec_disk";
+        case MemoryRegime::Q4aUmaMid:     return "q4a_uma_mid";
+        case MemoryRegime::Q4bUmaLow:     return "q4b_uma_low";
+    }
+    return "q3_typec_disk";
+}
+
+PagedFloorDecision compute_effective_paged_floor_bps(const PagedFloorInput & input) noexcept {
+    PagedFloorDecision out{};
+    const std::uint32_t eff_ub =
+        (input.effective_ubatch > 0u)
+            ? input.effective_ubatch
+            : (input.is_adreno_vulkan ? 8u : 512u);
+    out.effective_ubatch = eff_ub;
+
+    // Skew-calibrated active expert working-set estimator (alpha_skew = 0.048).
+    double w_raw = 0.0;
+    bool has_geometry = (input.experts_per_layer > 0u && input.top_k > 0u);
+    if (has_geometry) {
+        if (input.top_k >= input.experts_per_layer) {
+            w_raw = 1.0;
+        } else {
+            const double p_miss = 1.0 - (static_cast<double>(input.top_k) /
+                                         static_cast<double>(input.experts_per_layer));
+            const double eff_samples = std::max(1.0, std::ceil(0.048 * static_cast<double>(eff_ub)));
+            w_raw = 1.0 - std::pow(p_miss, eff_samples);
+            w_raw = std::clamp(w_raw, 0.0, 1.0);
+        }
+    }
+    out.active_working_set_est = w_raw;
+
+    const double clamped_rho = std::isfinite(input.gross_residency_ratio)
+        ? std::max(0.0, input.gross_residency_ratio)
+        : 0.0;
+    const bool is_discrete = (input.topology == DeviceTopologyClass::discrete_gpu);
+    const bool is_strong_uma = (input.topology == DeviceTopologyClass::strong_uma_gpu);
+
+    if (input.fits_all_resident || clamped_rho >= 1.0) {
+        out.regime = MemoryRegime::Q1FullRes;
+    } else if (is_discrete) {
+        out.regime = input.is_upload_bound_typec
+            ? MemoryRegime::Q2TypeCUpload
+            : MemoryRegime::Q3TypeCDisk;
+    } else {
+        out.regime = (clamped_rho >= 0.20)
+            ? MemoryRegime::Q4aUmaMid
+            : MemoryRegime::Q4bUmaLow;
+    }
+
+    if (input.explicit_paged_floor_pct >= 20u && input.explicit_paged_floor_pct <= 95u) {
+        out.floor_pct = input.explicit_paged_floor_pct;
+        out.floor_bps = out.floor_pct * 100u;
+        out.explicit_override = true;
+        out.reason = "explicit_paged_floor_pct";
+        return out;
+    }
+
+    auto compute_dynamic_clamped_pct = [&](std::uint32_t lo_pct, std::uint32_t hi_pct) noexcept -> std::uint32_t {
+        if (!has_geometry) {
+            return std::clamp<std::uint32_t>(60u, lo_pct, hi_pct);
+        }
+        const double target_pct = (w_raw + 0.05) * 100.0;
+        const double steps = std::ceil(std::max(0.0, target_pct - 1e-9) / 5.0);
+        const std::uint32_t rounded = static_cast<std::uint32_t>(steps) * 5u;
+        return std::clamp<std::uint32_t>(rounded, lo_pct, hi_pct);
+    };
+
+    switch (out.regime) {
+        case MemoryRegime::Q1FullRes:
+            out.floor_pct = 0u;
+            out.floor_bps = 0u;
+            out.reason = "q1_full_resident";
+            break;
+        case MemoryRegime::Q2TypeCUpload:
+            if (input.is_adreno_vulkan) {
+                out.floor_pct = 25u;
+                out.floor_bps = 2500u;
+                out.reason = "adreno_conservative_floor";
+            } else {
+                out.floor_pct = compute_dynamic_clamped_pct(55u, 65u);
+                out.floor_bps = out.floor_pct * 100u;
+                out.reason = "q2_typec_upload_dynamic";
+            }
+            break;
+        case MemoryRegime::Q3TypeCDisk:
+            if (input.is_adreno_vulkan) {
+                out.floor_pct = 25u;
+                out.floor_bps = 2500u;
+                out.reason = "adreno_conservative_floor";
+            } else {
+                out.floor_pct = compute_dynamic_clamped_pct(55u, 65u);
+                out.floor_bps = out.floor_pct * 100u;
+                out.reason = "q3_typec_disk_dynamic";
+            }
+            break;
+        case MemoryRegime::Q4aUmaMid:
+            if (!input.is_adreno_vulkan && is_strong_uma) {
+                out.floor_pct = compute_dynamic_clamped_pct(55u, 65u);
+                out.floor_bps = out.floor_pct * 100u;
+                out.reason = "q4a_uma_mid_dynamic";
+            } else {
+                out.floor_pct = 25u;
+                out.floor_bps = 2500u;
+                out.reason = input.is_adreno_vulkan
+                    ? "q4a_adreno_conservative"
+                    : "q4a_weak_igpu_conservative";
+            }
+            break;
+        case MemoryRegime::Q4bUmaLow:
+            out.floor_pct = 25u;
+            out.floor_bps = 2500u;
+            out.reason = "q4b_uma_low_conservative";
+            break;
+    }
+    return out;
+}
+
 HeteroResidentPlanResult select_hetero_resident_layers(const HeteroResidentPlanInput & input) {
     HeteroResidentPlanResult out{};
     std::uint64_t rem_paged_bytes = 0;
@@ -609,6 +741,7 @@ HeteroResidentPlanResult select_hetero_resident_layers(const HeteroResidentPlanI
     std::vector<std::size_t> cands;
     cands.reserve(input.layers.size());
     std::vector<std::size_t> class_total(input.num_classes, 0);
+    bool all_can_be_resident = true;
     for (std::size_t i = 0; i < input.layers.size(); ++i) {
         const auto & l = input.layers[i];
         rem_paged_bytes = capacity_add(rem_paged_bytes, l.resident_bytes);
@@ -618,11 +751,50 @@ HeteroResidentPlanResult select_hetero_resident_layers(const HeteroResidentPlanI
             if (l.class_id < input.num_classes) {
                 ++class_total[l.class_id];
             }
+        } else {
+            all_can_be_resident = false;
         }
     }
 
+    const std::uint64_t total_owned_bytes = rem_paged_bytes;
+    const double gross_rho = (total_owned_bytes > 0ULL)
+        ? (static_cast<double>(input.dev_hard_budget) / static_cast<double>(total_owned_bytes))
+        : 1.0;
     const bool is_discrete = (input.topology == DeviceTopologyClass::discrete_gpu);
-    const bool is_strong_uma = (input.topology == DeviceTopologyClass::strong_uma_gpu);
+    const bool initial_fits_all = all_can_be_resident && (total_owned_bytes <= input.dev_hard_budget);
+
+    auto eval_floor = [&](std::uint64_t cur_rem_paged_bytes, bool fits_all) noexcept -> PagedFloorDecision {
+        PagedFloorInput pin{};
+        pin.topology = input.topology;
+        pin.is_adreno_vulkan = input.is_adreno_vulkan;
+        pin.is_upload_bound_typec =
+            is_discrete &&
+            input.host_usable_for_hs > 0ULL &&
+            cur_rem_paged_bytes <= input.host_usable_for_hs;
+        pin.gross_residency_ratio = gross_rho;
+        pin.fits_all_resident = fits_all;
+        pin.experts_per_layer = input.experts_per_layer;
+        pin.top_k = input.top_k;
+        pin.effective_ubatch = input.effective_ubatch;
+        pin.explicit_paged_floor_pct = input.explicit_paged_floor_pct;
+        return compute_effective_paged_floor_bps(pin);
+    };
+
+    auto ceil_bps_bytes = [](std::uint64_t bytes, std::uint32_t bps) noexcept -> std::uint64_t {
+        if (bytes == 0ULL || bps == 0u) {
+            return 0ULL;
+        }
+        const std::uint64_t bps64 = static_cast<std::uint64_t>(bps);
+        if (bytes <= (std::numeric_limits<std::uint64_t>::max() - 9999ULL) / bps64) {
+            return (bytes * bps64 + 9999ULL) / 10000ULL;
+        }
+        const long double val = std::ceil(
+            (static_cast<long double>(bytes) * static_cast<long double>(bps64)) / 10000.0L);
+        if (val >= static_cast<long double>(std::numeric_limits<std::uint64_t>::max())) {
+            return std::numeric_limits<std::uint64_t>::max();
+        }
+        return static_cast<std::uint64_t>(val);
+    };
 
     std::vector<std::size_t> class_picked(input.num_classes, 0);
     std::vector<bool> tried(cands.size(), false);
@@ -697,18 +869,8 @@ HeteroResidentPlanResult select_hetero_resident_layers(const HeteroResidentPlanI
             break;
         }
 
-        // Use 60% paged floor on:
-        //   1) non-Adreno discrete GPUs with sufficient Host HS RAM, and
-        //   2) non-Adreno strong UMA GPUs (e.g. Apple Silicon Metal / Strix Halo).
-        const bool use_high_paged_floor =
-            !input.is_adreno_vulkan &&
-            ((is_discrete &&
-              input.host_usable_for_hs > 0ULL &&
-              rem_paged_bytes <= input.host_usable_for_hs) ||
-             is_strong_uma);
-        const std::uint64_t raw_floor = use_high_paged_floor
-            ? ((after_paged_bytes * 3ULL + 4ULL) / 5ULL)
-            : ((after_paged_bytes + 3ULL) / 4ULL);
+        const PagedFloorDecision step_dec = eval_floor(rem_paged_bytes, initial_fits_all);
+        const std::uint64_t raw_floor = ceil_bps_bytes(after_paged_bytes, step_dec.floor_bps);
         std::uint64_t required_paged_budget = std::max(input.min_paged_floor, raw_floor);
         if (after_max_alloc_paged > 0ULL && required_paged_budget > after_max_alloc_paged) {
             required_paged_budget = after_max_alloc_paged;
@@ -729,6 +891,23 @@ HeteroResidentPlanResult select_hetero_resident_layers(const HeteroResidentPlanI
     out.resident_bytes = res_used;
     out.rem_paged_bytes = rem_paged_bytes;
     out.rem_paged_count = rem_paged_count;
+
+    const bool final_all_res = (rem_paged_count == 0u || rem_paged_bytes == 0ULL);
+    const PagedFloorDecision final_dec = eval_floor(rem_paged_bytes, final_all_res);
+    out.memory_regime = final_all_res ? MemoryRegime::Q1FullRes : final_dec.regime;
+    out.effective_paged_floor_bps = final_all_res ? 0u : final_dec.floor_bps;
+    out.effective_paged_floor_pct = final_all_res ? 0u : final_dec.floor_pct;
+    out.explicit_paged_floor_override = !final_all_res && final_dec.explicit_override;
+    out.floor_reason = final_all_res ? "q1_full_resident" : final_dec.reason;
+    if (final_all_res) {
+        out.paged_residency_ratio = 1.0;
+    } else {
+        const std::uint64_t rem_budget =
+            input.dev_hard_budget > res_used ? (input.dev_hard_budget - res_used) : 0ULL;
+        out.paged_residency_ratio = std::clamp(
+            static_cast<double>(rem_budget) / static_cast<double>(rem_paged_bytes),
+            0.0, 1.0);
+    }
     return out;
 }
 
@@ -1365,6 +1544,322 @@ std::uint64_t DeviceSlotPool::stage_expert_async(const ExpertSource & source,
 DeviceSlotPoolStats DeviceSlotPool::stats() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return stats_;
+}
+
+std::uint32_t freq2q_hysteresis_raw_margin(std::uint16_t promo_hysteresis,
+                                           bool explicit_enabled) noexcept {
+    if (!explicit_enabled) {
+        return 1U;
+    }
+    if (promo_hysteresis <= 1U) {
+        return static_cast<std::uint32_t>(promo_hysteresis);
+    }
+    // expert_freq_ accumulates 4 units per token hit (Q14.2 fixed point so >>= 1 decays
+    // preserve fractional credit). h=1 preserves strict my_freq > weakest_freq; h>=2
+    // requires an h-hit frequency lead over the weakest Protected slot.
+    return static_cast<std::uint32_t>(promo_hysteresis - 1U) * 4U + 1U;
+}
+
+bool resolve_auto_prefill_protect_decode_hot(MemoryRegime regime,
+                                             std::size_t paged_layers,
+                                             bool policy_is_freq_2q,
+                                             bool has_explicit_override,
+                                             bool explicit_value) noexcept {
+    if (has_explicit_override) {
+        return explicit_value;
+    }
+    if (paged_layers == 0 || !policy_is_freq_2q) {
+        return false;
+    }
+    return regime == MemoryRegime::Q3TypeCDisk ||
+           regime == MemoryRegime::Q4aUmaMid ||
+           regime == MemoryRegime::Q4bUmaLow;
+}
+
+bool freq2q_promote_to_protected(Freq2qBankState & cls,
+                                 std::size_t slot,
+                                 std::size_t il,
+                                 std::size_t expert,
+                                 const std::vector<std::vector<std::uint16_t>> & expert_freq,
+                                 std::vector<std::vector<std::uint64_t>> * cooldown_until_step,
+                                 std::uint64_t decode_steps,
+                                 const Freq2qPolicyParams & params,
+                                 bool is_decode_step,
+                                 std::size_t & prot_promos_this_layer,
+                                 Freq2qPromoteCounters & counters) {
+    if (cls.protected_cap == 0 || slot >= cls.slots) {
+        return false;
+    }
+    auto & ent = cls.entries[slot];
+    if (ent.protected_hot) {
+        return false;
+    }
+    if (params.prefill_protect_decode_hot && !is_decode_step) {
+        return false;
+    }
+    const std::uint16_t my_freq = expert_freq[il][expert];
+    if (my_freq < 8) {
+        return false;
+    }
+    if (params.evict_cooldown_explicit && params.evict_cooldown_steps > 0 &&
+        cooldown_until_step != nullptr &&
+        il < cooldown_until_step->size() &&
+        expert < (*cooldown_until_step)[il].size() &&
+        (*cooldown_until_step)[il][expert] > decode_steps) {
+        ++counters.promo_blocked_cooldown;
+        return false;
+    }
+    const bool respect_prot_grace = (params.promo_grace_explicit && params.promo_grace_steps > 0);
+    if (cls.protected_count < cls.protected_cap) {
+        cls.remove_prob_slot(slot);
+        ent.protected_hot = true;
+        if (respect_prot_grace && is_decode_step) {
+            ent.grace_until_step = decode_steps + params.promo_grace_steps;
+        }
+        ++cls.protected_count;
+        cls.invalidate_weakest_prot();
+        return true;
+    }
+    if (params.max_promo_per_layer_explicit && prot_promos_this_layer >= params.max_promo_per_layer) {
+        return false;
+    }
+
+    const std::uint32_t raw_margin =
+        freq2q_hysteresis_raw_margin(params.promo_hysteresis, params.promo_hysteresis_explicit);
+    const bool any_anti_thrash =
+        params.promo_hysteresis_explicit || params.evict_cooldown_explicit ||
+        params.promo_grace_explicit || params.max_promo_per_layer_explicit;
+
+    auto apply_demote_and_promote = [&](std::size_t weakest, bool overrode_grace) {
+        auto & went = cls.entries[weakest];
+        went.protected_hot = false;
+        cls.add_prob_slot(weakest);
+        if (is_decode_step && params.evict_cooldown_explicit && params.evict_cooldown_steps > 0 &&
+            cooldown_until_step != nullptr &&
+            went.layer < cooldown_until_step->size() &&
+            went.expert < (*cooldown_until_step)[went.layer].size()) {
+            (*cooldown_until_step)[went.layer][went.expert] =
+                decode_steps + params.evict_cooldown_steps;
+        }
+        cls.remove_prob_slot(slot);
+        ent.protected_hot = true;
+        if (respect_prot_grace && is_decode_step) {
+            ent.grace_until_step = decode_steps + params.promo_grace_steps;
+        }
+        cls.invalidate_weakest_prot();
+        ++prot_promos_this_layer;
+        if (overrode_grace) {
+            ++counters.grace_overrides;
+        }
+        if (any_anti_thrash) {
+            ++counters.vram_promotions;
+        }
+    };
+
+    if (cls.weakest_prot_valid && cls.weakest_prot_slot < cls.slots &&
+        (!respect_prot_grace || cls.weakest_prot_step == decode_steps)) {
+        const auto & wc = cls.entries[cls.weakest_prot_slot];
+        if (wc.occupied && wc.protected_hot && cls.weakest_prot_slot != slot &&
+            (!respect_prot_grace || wc.grace_until_step <= decode_steps)) {
+            const std::uint16_t live_wf = expert_freq[wc.layer][wc.expert];
+            if (static_cast<std::uint32_t>(my_freq) <
+                static_cast<std::uint32_t>(cls.weakest_prot_freq) + raw_margin) {
+                if (params.promo_hysteresis_explicit && raw_margin > 1U && my_freq > cls.weakest_prot_freq) {
+                    ++counters.promo_blocked_hysteresis;
+                }
+                return false;
+            }
+            if (live_wf == cls.weakest_prot_freq) {
+                apply_demote_and_promote(cls.weakest_prot_slot, /*overrode_grace=*/false);
+                return true;
+            }
+        }
+        cls.invalidate_weakest_prot();
+    }
+
+    std::size_t weakest = SIZE_MAX;
+    std::uint16_t weakest_freq = UINT16_MAX;
+    std::uint64_t weakest_use = UINT64_MAX;
+    std::size_t grace_weakest = SIZE_MAX;
+    std::uint16_t grace_weakest_freq = UINT16_MAX;
+    std::uint64_t grace_weakest_use = UINT64_MAX;
+    for (std::size_t s = 0; s < cls.slots; ++s) {
+        const auto & cand = cls.entries[s];
+        if (!cand.occupied || !cand.protected_hot || s == slot) {
+            continue;
+        }
+        const std::uint16_t cf = expert_freq[cand.layer][cand.expert];
+        if (respect_prot_grace && cand.grace_until_step > decode_steps) {
+            if (cf < grace_weakest_freq || (cf == grace_weakest_freq && cand.last_use < grace_weakest_use)) {
+                grace_weakest = s;
+                grace_weakest_freq = cf;
+                grace_weakest_use = cand.last_use;
+            }
+            continue;
+        }
+        if (cf < weakest_freq || (cf == weakest_freq && cand.last_use < weakest_use)) {
+            weakest = s;
+            weakest_freq = cf;
+            weakest_use = cand.last_use;
+        }
+    }
+    if (weakest != SIZE_MAX) {
+        if (static_cast<std::uint32_t>(my_freq) >=
+            static_cast<std::uint32_t>(weakest_freq) + raw_margin) {
+            apply_demote_and_promote(weakest, /*overrode_grace=*/false);
+            return true;
+        }
+        if (params.promo_hysteresis_explicit && raw_margin > 1U && my_freq > weakest_freq) {
+            ++counters.promo_blocked_hysteresis;
+        }
+        cls.weakest_prot_slot = weakest;
+        cls.weakest_prot_freq = weakest_freq;
+        cls.weakest_prot_step = decode_steps;
+        cls.weakest_prot_valid = true;
+        return false;
+    }
+    if (grace_weakest != SIZE_MAX) {
+        if (static_cast<std::uint32_t>(my_freq) >=
+            static_cast<std::uint32_t>(grace_weakest_freq) + raw_margin) {
+            apply_demote_and_promote(grace_weakest, /*overrode_grace=*/true);
+            return true;
+        }
+        if (params.promo_hysteresis_explicit && raw_margin > 1U && my_freq > grace_weakest_freq) {
+            ++counters.promo_blocked_hysteresis;
+        }
+    }
+    return false;
+}
+
+std::size_t freq2q_select_victim(Freq2qBankState & cls,
+                                 std::size_t il,
+                                 const std::vector<std::uint32_t> & seen_gen,
+                                 std::uint32_t current_gen,
+                                 const std::vector<std::vector<std::uint16_t>> & expert_freq,
+                                 std::uint64_t decode_steps,
+                                 bool l1l2_antipingpong_enabled,
+                                 bool allow_grace_override,
+                                 bool * out_overrode_grace,
+                                 bool * out_cold_recycled) {
+    if (out_overrode_grace) {
+        *out_overrode_grace = false;
+    }
+    if (out_cold_recycled) {
+        *out_cold_recycled = false;
+    }
+
+    std::size_t grace_victim = SIZE_MAX;
+    std::uint16_t grace_min_freq = UINT16_MAX;
+    std::uint64_t grace_oldest = UINT64_MAX;
+    auto consider_grace = [&](std::size_t s, const Freq2qSlotEntry & ent) {
+        const std::uint16_t cf = expert_freq[ent.layer][ent.expert];
+        if (cf < grace_min_freq || (cf == grace_min_freq && ent.last_use < grace_oldest)) {
+            grace_min_freq = cf;
+            grace_oldest = ent.last_use;
+            grace_victim = s;
+        }
+    };
+
+    if (cls.occupied_count < cls.slots && cls.slots > 0) {
+        std::size_t cur = cls.free_scan_cursor % cls.slots;
+        for (std::size_t step = 0; step < cls.slots; ++step) {
+            const std::size_t s = (cur + step) % cls.slots;
+            if (!cls.entries[s].occupied) {
+                cls.free_scan_cursor = (s + 1) % cls.slots;
+                return s;
+            }
+        }
+    }
+
+    std::size_t cold_prob_victim = SIZE_MAX;
+    std::uint16_t cold_prob_min_freq = UINT16_MAX;
+    std::uint64_t cold_prob_oldest = UINT64_MAX;
+    std::size_t prob_victim = SIZE_MAX;
+    std::uint16_t prob_min_freq = UINT16_MAX;
+    std::uint64_t prob_oldest = UINT64_MAX;
+
+    for (const std::uint32_t s_u32 : cls.prob_slots) {
+        const std::size_t s = static_cast<std::size_t>(s_u32);
+        const auto & ent = cls.entries[s];
+        if (!ent.occupied) {
+            return s;
+        }
+        if (ent.protected_hot) {
+            continue;
+        }
+        if (ent.layer == il && seen_gen[ent.expert] == current_gen) {
+            continue;
+        }
+        if (ent.grace_until_step > decode_steps) {
+            consider_grace(s, ent);
+            continue;
+        }
+        const std::uint16_t cf = expert_freq[ent.layer][ent.expert];
+        if (l1l2_antipingpong_enabled) {
+            if (ent.reside_hits <= 1U && cf <= 4U) {
+                if (cf < cold_prob_min_freq || (cf == cold_prob_min_freq && ent.last_use < cold_prob_oldest)) {
+                    cold_prob_min_freq = cf;
+                    cold_prob_oldest = ent.last_use;
+                    cold_prob_victim = s;
+                }
+            }
+            if (cf < prob_min_freq || (cf == prob_min_freq && ent.last_use < prob_oldest)) {
+                prob_min_freq = cf;
+                prob_oldest = ent.last_use;
+                prob_victim = s;
+            }
+        } else {
+            if (ent.last_use < prob_oldest) {
+                prob_oldest = ent.last_use;
+                prob_victim = s;
+            }
+        }
+    }
+    if (l1l2_antipingpong_enabled && cold_prob_victim != SIZE_MAX) {
+        if (out_cold_recycled) {
+            *out_cold_recycled = true;
+        }
+        return cold_prob_victim;
+    }
+    if (prob_victim != SIZE_MAX) {
+        return prob_victim;
+    }
+
+    std::size_t prot_victim = SIZE_MAX;
+    std::uint16_t prot_min_freq = UINT16_MAX;
+    std::uint64_t prot_oldest = UINT64_MAX;
+    for (std::size_t s = 0; s < cls.slots; ++s) {
+        const auto & ent = cls.entries[s];
+        if (!ent.occupied) {
+            return s;
+        }
+        if (!ent.protected_hot) {
+            continue;
+        }
+        if (ent.layer == il && seen_gen[ent.expert] == current_gen) {
+            continue;
+        }
+        if (ent.grace_until_step > decode_steps) {
+            consider_grace(s, ent);
+            continue;
+        }
+        const std::uint16_t cf = expert_freq[ent.layer][ent.expert];
+        if (cf < prot_min_freq || (cf == prot_min_freq && ent.last_use < prot_oldest)) {
+            prot_min_freq = cf;
+            prot_oldest = ent.last_use;
+            prot_victim = s;
+        }
+    }
+    if (prot_victim != SIZE_MAX) {
+        return prot_victim;
+    }
+    if (allow_grace_override && grace_victim != SIZE_MAX) {
+        if (out_overrode_grace) {
+            *out_overrode_grace = true;
+        }
+        return grace_victim;
+    }
+    return SIZE_MAX;
 }
 
 } // namespace ppr

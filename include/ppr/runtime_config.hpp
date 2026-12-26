@@ -9,14 +9,21 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
+#include <memory>
 #include <optional>
 #include <ostream>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace ppr {
+
+struct RequestedConfig;
+struct MatchSnapshot;
+struct ParseDiagnostic;
 
 inline constexpr std::size_t kMaxConfigFileBytes = 16 * 1024;
 inline constexpr std::size_t kMaxConfigDirFiles = 64;
@@ -90,8 +97,8 @@ enum class KvB3ColdDtype : std::uint8_t {
     off = 0,    // Unified single-precision paged pool (default, exact M2 behavior)
     q4_0 = 1,   // M3-1: Hot F16/Q8_0 (Sink+Recent+Tail) + Cold GPU Q4_0 rotated sealed middle pages (4.50 bpe, 3.56x)
     q3_ppr = 2, // M3-2: Hot F16/Q8_0 + Cold Host Hadamard 3-bit K / 3-bit V codec (3.50 bpe, 4.57x, 0 GPU cold VRAM)
-    q2_ppr = 3, // M3-2: Hot F16/Q8_0 + Cold Host Hadamard 2-bit K / 2-bit V codec (2.50 bpe, 6.40x, 0 GPU cold VRAM)
-    q3_k = 4,   // Route 3: Hot F16/Q8_0 + Cold native GPU Q3_K (3.4375 bpe, 4.65x, zero splits; requires n_embd % 256 == 0)
+    q2_ppr = 3, // Hot F16/Q8_0 + Cold Host Hadamard 2-bit K / 2-bit V codec (2.50 bpe, 6.40x, 0 GPU cold VRAM)
+    q3_k = 4,   // Hot F16/Q8_0 + Cold native GPU Q3_K (3.4375 bpe, 4.65x, zero splits; requires n_embd % 256 == 0)
 };
 
 enum class KvB3SummaryDtype : std::uint8_t {
@@ -101,9 +108,9 @@ enum class KvB3SummaryDtype : std::uint8_t {
 
 enum class KvB3WarmDtype : std::uint8_t {
     auto_select = 0, // quant_ext if GPU op supported, else f16
-    f16         = 1, // Stage 2B baseline F16 warm cache (0 ggml/ diff)
-    q8_0        = 2, // Stage 3A Q8_0 warm cache (0 ggml/ diff, -47% VRAM)
-    quant_ext   = 3, // Stage 3B packed 2/3-bit warm cache (optional ggml-ext, -78%..-81% VRAM, 0 CPU decode)
+    f16         = 1, // Baseline F16 warm cache (0 ggml/ diff)
+    q8_0        = 2, // Compact Q8_0 warm cache (0 ggml/ diff, -47% VRAM)
+    quant_ext   = 3, // Packed 2/3-bit warm cache (optional ggml-ext, -78%..-81% VRAM, 0 CPU decode)
 };
 
 // Empirically calibrated 3-tier management page granularity ladder for native block-sparse
@@ -124,9 +131,9 @@ enum class AsyncOverlapMode : std::uint8_t {
 };
 
 enum class PprPresetMode : std::uint8_t {
-    none = 0,       // Unset (standard v0.6.x defaults)
+    none = 0,       // Unset (standard built-in defaults)
     exact = 1,      // Bit-exact / lossless safety (no approximate KV, Cold-CPU off, elastic off)
-    balanced = 2,   // Recommended production default (controlled Step 3 auto gates, adaptive D)
+    balanced = 2,   // Recommended production default (controlled auto gates, adaptive D)
     throughput = 3, // Max throughput (balanced + aggressive async overlap, slot sched on, pinned sync)
 };
 
@@ -134,9 +141,10 @@ enum class ConfigSource : std::uint8_t {
     default_value = 0,
     auto_preset = 1,
     env = 2,
-    config_dir = 3,
-    file = 4,
-    cli = 5,
+    rule_load = 3,
+    config_dir = 4,
+    file = 5,
+    cli = 6,
 };
 
 const char * config_source_name(ConfigSource source) noexcept;
@@ -242,6 +250,7 @@ struct ProfileMatchSpec {
     std::optional<EnvClass> env_class;
     std::optional<BackendPreference> backend;
     std::optional<DeviceTopologyClass> topology;
+    std::optional<std::string> os;
 
     bool empty() const noexcept;
 };
@@ -254,6 +263,7 @@ struct ProfileValidationContext {
     std::optional<EnvClass> env_class;
     std::optional<BackendPreference> backend;
     std::optional<DeviceTopologyClass> topology;
+    std::optional<std::string> os;
 };
 
 // Parses a profile-match-* key (with leading "--") into spec.
@@ -266,8 +276,9 @@ bool parse_profile_match_option(ProfileMatchSpec & spec, std::string_view key, s
 void validate_profile_matches(const std::vector<ProfileMatchSpec> & matches,
                               const ProfileValidationContext & ctx);
 
-// Lists top-level *.cfg regular files (excluding dotfiles) in strict ASCII lexicographical order.
-// Fails closed if dir_path is missing/non-directory/unreadable or exceeds kMaxConfigDirFiles.
+// Lists top-level *.toml and *.cfg regular files (excluding dotfiles) in strict ASCII lexicographical order.
+// Fails closed if dir_path is missing/non-directory/unreadable, contains symlink loops or broken symlinks,
+// or exceeds kMaxConfigDirFiles.
 std::vector<std::filesystem::path> list_config_dir_files(const std::filesystem::path & dir_path);
 
 // Loads and parses one CFG01-compliant key=value config file (<= kMaxConfigFileBytes).
@@ -284,6 +295,7 @@ struct RuntimeOptions {
     std::optional<BackendPreference> backend;
     std::optional<std::vector<int>> devices;       // empty = auto, else unique indices 0..63 (e.g. 0 or 0,1)
     std::optional<std::vector<float>> tensor_split; // Type 3 explicit multi-GPU layer split weights
+    std::optional<std::int32_t> n_gpu_layers;      // Optional GPU layer offload override (-1 = auto, 0 = CPU-only)
     std::optional<FlashAttnMode> flash_attn;
 
     // I/O engine & hugepage pretouch (Stage A + unbound O_DIRECT)
@@ -324,11 +336,15 @@ struct RuntimeOptions {
 
     // Type C heterogeneous desktop VRAM avoidance (Type 2b safety guard: auto/on/off)
     std::optional<DesktopVramGuardMode> desktop_vram_guard;
+    std::optional<std::string> desktop_vram_headroom_tier; // auto|low|medium|high
     std::optional<double> desktop_vram_max_pct; // 0 = unset/default, else [50.0, 99.5]
 
-    // AoS sidecar cache controls (v0.6.8)
-    std::optional<std::string> aos_cache;  // "auto" | "off" | <path>
-    std::optional<std::string> aos_verify; // "auto" | "full"
+    // AoS sidecar cache controls
+    std::optional<std::string> aos_cache;                 // "auto" | "auto_pack" | "off" | <path>
+    std::optional<std::string> aos_verify;                // "auto" | "full"
+    std::optional<std::string> aos_cache_dir;             // Cache directory for auto_pack and read-only lookup
+    std::optional<std::string> aos_pack_scope;            // "all_moe" | "paged_only"
+    std::optional<std::uint64_t> aos_pack_min_free_bytes; // Minimum free space margin for auto_pack (default 2 GiB)
 
     // Type C heterogeneous runtime knobs (consolidated from PPR_HETERO_* env vars)
     std::optional<std::size_t> hetero_io_threads;          // 0 = auto, 1..16
@@ -341,8 +357,10 @@ struct RuntimeOptions {
     std::optional<std::uint16_t> hetero_promo_hysteresis;  // 0..1024 (default 2)
     std::optional<std::uint64_t> hetero_promo_grace;       // 0..100000 (default 2)
     std::optional<std::uint64_t> hetero_evict_cooldown;    // 0..100000 (default 4)
+    std::optional<bool> hetero_prefill_protect_decode_hot; // Protect decode Protected slots during Prefill (default false)
     std::optional<bool> hetero_uma_host_hs;                // Type 3 override (default 0)
     std::optional<bool> hetero_resident_mode;              // Direct resident layer mode: auto(true)|off(false), default true
+    std::optional<std::uint32_t> hetero_paged_floor_pct;   // Explicit paged floor percentage: 0 = auto, [20..95] = override
     std::optional<bool> hetero_resident_routes;            // Route capture on resident layers: on(true)|off(false), default true
     std::optional<bool> hetero_adaptive_ubatch;            // Adaptive safe microbatch clamp: 1|0 (on|off), default true
     std::optional<std::uint64_t> hetero_driver_reserve;    // Per-GPU driver/misc VRAM reserve: 0 = auto, else explicit bytes
@@ -372,14 +390,14 @@ struct RuntimeOptions {
     std::optional<bool> kv_b3_warm_lag1;
     std::optional<KvB3WarmDtype> kv_b3_warm_dtype;
 
-    // Native block-sparse Streaming KV (v0.6.9..v0.6.12 opt-in)
+    // Native block-sparse Streaming KV (opt-in)
     std::optional<bool> kv_streaming;
     std::optional<KvStreamingGranularity> kv_streaming_granularity;
     std::optional<std::uint32_t> kv_streaming_cs_tokens;
     std::optional<double> kv_streaming_cs_ratio;
     std::optional<bool> stream_kv_profile;
 
-    // v0.6.0 Elastic KV Tail-Borrowing (Phase 1 Opt-In: percentage config -> startup integer row boundary table)
+    // Elastic KV Tail-Borrowing (opt-in: percentage config -> startup integer row boundary table)
     std::optional<ElasticKvBorrowMode> kv_elastic_borrow;
     std::optional<std::uint32_t> kv_elastic_floor_pct;
     std::optional<std::uint32_t> kv_elastic_step_pct;
@@ -389,15 +407,89 @@ struct RuntimeOptions {
 
     std::optional<AsyncOverlapMode> async_overlap;
     std::optional<AsyncOverlapMode> async_h2d;
-    // v0.6.2 Step 6: High-level one-shot presets (CLI > --config > --config-dir > env > preset > default)
+    // High-level one-shot presets (CLI > --config > --config-dir > env > preset > default)
     std::optional<PprPresetMode> ppr_preset;
+    std::optional<std::string> plan_base_token; // "" | "auto" | "none" | "exact" | "balanced" | "throughput"
+    std::optional<std::string> entry_mode;      // "auto" | "manual"
+    std::optional<std::string> entry_pass;      // "entry.auto" | "entry.manual" | custom
     std::optional<bool> l1l2_antipingpong;
     std::optional<std::string> spec_adaptive_d;         // "auto" | "on" | "off"
-    std::optional<std::string> spec_auto;               // v0.6.6: "off" | "auto" | "on" (startup auto speculative selection/chaining)
-    std::optional<std::string> spec_concurrency_gate;   // v0.6.16: "auto" | "on" | "off" (multi-slot MoE speculative gating)
-    std::optional<std::string> mixed_batch_prefill_cap; // v0.6.16: "auto" | "off" | "<positive_int>" (decode-priority mixed-batch prefill cap)
+    std::optional<std::string> spec_auto;               // "off" | "auto" | "on" (startup auto speculative selection/chaining)
+    std::optional<std::string> spec_strategy;           // "auto" | "chained_mtp" | "draft-mtp" | "ngram-mod" | "external"
+    std::optional<std::string> spec_concurrency_gate;   // "auto" | "on" | "off" (multi-slot MoE speculative gating)
+    std::optional<std::string> mixed_batch_prefill_cap; // "auto" | "off" | "<positive_int>" (decode-priority mixed-batch prefill cap)
+    std::optional<bool> mixed_prefill_cap_tighten_only; // Optional tighten-only clamp: explicit cap never relaxes beyond auto ubatch bound
     std::optional<std::string> slot_sched_expert_aware; // "auto" | "on" | "off"
     std::optional<bool> pinned_sync;                    // HIP / verified CUDA ABI 3 pinned epoch sync
+    std::optional<bool> strict_exact;                   // Declarative strict numerical exactness mode
+
+    // Explicit-"auto" guards so higher-tier "auto" blocks lower-layer env values without forcing 0.
+    bool kv_b1_cpu_layers_auto = false;
+    bool kv_b3_warm_pages_auto = false;
+    bool kv_b3_hot_pages_auto = false;
+    bool kv_streaming_cs_tokens_auto = false;
+    bool kv_spill_direct_io_auto = false;
+    bool kv_streaming_auto = false;
+    bool slot_pool_auto = false;
+    bool hetero_uma_host_hs_auto = false;
+    bool prefetch_direct_auto = false;
+
+    // Per-instance overrides for engine/core tuning parameters that otherwise fall back to process env.
+    enum class TriOverrideState : std::uint8_t {
+        Unset = 0,
+        ExplicitAuto = 1,
+        ExplicitValue = 2,
+    };
+
+    template <typename T>
+    struct TriOverride {
+        TriOverrideState state = TriOverrideState::Unset;
+        T                value{};
+
+        bool is_unset() const noexcept { return state == TriOverrideState::Unset; }
+        bool is_auto() const noexcept { return state == TriOverrideState::ExplicitAuto; }
+        bool is_value() const noexcept { return state == TriOverrideState::ExplicitValue; }
+        bool is_explicit_auto() const noexcept { return state == TriOverrideState::ExplicitAuto; }
+        bool is_explicit_value() const noexcept { return state == TriOverrideState::ExplicitValue; }
+        void set_auto() noexcept { state = TriOverrideState::ExplicitAuto; }
+        void set_value(T v) {
+            state = TriOverrideState::ExplicitValue;
+            value = std::move(v);
+        }
+    };
+
+    struct ScatteredConfigOverrides {
+        TriOverride<std::uint32_t>    adreno_max_ubatch;
+        TriOverride<AsyncOverlapMode> async_dual_branch;
+        TriOverride<std::string>      cold_hs_cost_route;
+        TriOverride<std::string>      cold_nvme_async_path;
+        TriOverride<std::uint64_t>    cs_budget;
+        TriOverride<std::uint64_t>    hs_budget;
+        TriOverride<bool>             multi_seq_place;
+        TriOverride<bool>             slot_rebalance;
+        TriOverride<bool>             hetero_stage_trace;
+        TriOverride<std::string>      hetero_trace_out;
+        TriOverride<bool>             hetero_trace_roctx;
+        TriOverride<bool>             hotspot_prefill_vram;
+        TriOverride<std::string>      hotspot_profile;
+        TriOverride<std::string>      hs_warmer;
+        TriOverride<bool>             l2_device_timing;
+        TriOverride<bool>             metal_direct_shared;
+        TriOverride<std::uint64_t>    pinned_hs_cap_mib;
+        TriOverride<bool>             route_block_trace;
+        TriOverride<std::uint32_t>    slot_sched_cluster_quantum;
+        TriOverride<std::uint32_t>    slot_sched_max_decode_batch;
+        TriOverride<std::uint32_t>    slot_sched_max_prefill_wait;
+        TriOverride<std::uint32_t>    slot_sched_max_wait;
+        TriOverride<std::uint32_t>    spec_adaptive_cap_d;
+        TriOverride<std::string>      spec_adaptive_policy;
+        TriOverride<bool>             spec_cold_cpu;
+        TriOverride<std::string>      spec_sleep_mode;
+        TriOverride<std::uint64_t>    vk_async_h2d_min_bytes;
+        TriOverride<bool>             ppr_experts;
+        TriOverride<bool>             internal_auto_draft;
+        TriOverride<bool>             kv_pinned_scratch;
+    } scattered;
 
     // Parses one runtime option key (with leading "--", e.g. "--io-engine").
     // Returns true if key was recognized, false otherwise. Throws ppr::Error on invalid values.
@@ -414,11 +506,38 @@ struct LayeredRuntimeOptions {
 
 struct RuntimeConfigLayers {
     RuntimeOptions cli;
-    LayeredRuntimeOptions files;      // Layer 5: explicit --config files (later overrides earlier)
-    LayeredRuntimeOptions config_dir; // Layer 4: --config-dir files (ASCII lexicographical order)
+    LayeredRuntimeOptions files;      // Explicit --config files (later overrides earlier)
+    LayeredRuntimeOptions config_dir; // --config-dir files (ASCII lexicographical order)
+    LayeredRuntimeOptions rule_load;  // Load-stage [[rule]] mutations (ConfigDir > RuleLoad > Env)
     std::string config_dir_path;
     std::vector<std::string> loaded_files;
     std::vector<ProfileMatchSpec> profile_matches;
+
+    // Unified pass-pipeline configuration state bridged across DSO boundaries:
+    std::vector<std::string> explicit_config_paths;
+    std::vector<std::string> policy_file_paths;          // Unprivileged CLI --ppr-policy-file (always UntrustedUser)
+    std::vector<std::string> trusted_host_policy_files;  // Controlled host API only (TrustedHost; never set from CLI)
+    std::optional<std::string> system_policy_path_override; // Optional host/test override for default_system_policy_path()
+    std::optional<std::string> cli_passes_expr;
+    std::optional<std::string> cli_entry_mode;
+    std::optional<std::string> cli_entry_pass;
+    std::vector<std::pair<std::string, std::string>> cli_legacy_options;
+    bool has_toml_or_pass_syntax = false;
+    bool has_deferred_config_dir_matches = false;
+    bool dry_run = false;
+    bool dump_recipe_requested = false;
+    std::string dump_recipe_path;
+    bool dump_plan_json_requested = false;
+    std::string dump_plan_json_path;
+    bool hot_switch_api_cli_explicit = false;
+    bool hot_switch_api_cli = false;
+    bool hot_switch_api_startup_decided = false;
+    bool hot_switch_api_routes_mounted = false;
+    std::uint64_t internal_model_load_epoch = 0;
+    std::string entrypoint_hint;
+    std::vector<std::string> config_dir_skipped_files;
+    std::vector<std::string> config_warnings;
+    std::shared_ptr<RequestedConfig> requested_config;
 };
 
 struct EnvClassificationInput {
@@ -475,6 +594,7 @@ struct ResolvedRuntimeConfig {
     BackendPreference backend = BackendPreference::auto_select;
     std::vector<int> devices;       // empty = auto
     std::vector<float> tensor_split; // empty = auto joint VRAM+bandwidth split
+    std::optional<std::int32_t> n_gpu_layers; // unset = caller/CLI default
     FlashAttnMode flash_attn = FlashAttnMode::auto_select;
 
     IoEngine io_engine_requested = IoEngine::pread;
@@ -511,9 +631,13 @@ struct ResolvedRuntimeConfig {
     bool prefetch_direct = false;
 
     DesktopVramGuardMode desktop_vram_guard = DesktopVramGuardMode::auto_detect;
+    std::string desktop_vram_headroom_tier = "auto"; // auto|low|medium|high
     double desktop_vram_max_pct = 0.0; // 0.0 = unset, else [50.0, 99.5]
     std::string aos_cache = "auto";
     std::string aos_verify = "auto";
+    std::string aos_cache_dir;
+    std::string aos_pack_scope = "all_moe";
+    std::uint64_t aos_pack_min_free_bytes = (2ULL << 30);
 
     std::size_t hetero_io_threads = 0; // 0 = auto
     HeteroVramPolicy hetero_vram_policy = HeteroVramPolicy::lru;
@@ -525,8 +649,10 @@ struct ResolvedRuntimeConfig {
     std::uint16_t hetero_promo_hysteresis = 2;
     std::uint64_t hetero_promo_grace = 2;
     std::uint64_t hetero_evict_cooldown = 4;
+    bool hetero_prefill_protect_decode_hot = false;
     bool hetero_uma_host_hs = false;
     bool hetero_resident_mode = true;
+    std::uint32_t hetero_paged_floor_pct = 0;
     bool hetero_resident_routes = true;
     bool hetero_adaptive_ubatch = true;
     std::uint64_t hetero_driver_reserve = 0;
@@ -536,7 +662,7 @@ struct ResolvedRuntimeConfig {
     std::optional<std::uint64_t> kv_ram_budget;
     std::string kv_disk_dir;
     std::uint64_t kv_disk_budget = 4ULL << 30;
-    bool kv_disk_share_with_prompt_cache = false; // P2-3: set by llama-server when prompt_cache also uses disk arena
+    bool kv_disk_share_with_prompt_cache = false; // Set by llama-server when prompt_cache also uses disk arena
     std::size_t kv_disk_coalesce_mib = 64;
     std::size_t kv_disk_min_tokens = 256;
     bool kv_disk_flush_on_exit = false;
@@ -552,18 +678,18 @@ struct ResolvedRuntimeConfig {
     KvB3ColdDtype kv_b3_cold_dtype = KvB3ColdDtype::off; // Opt-in M3 mixed-precision cold pool
     std::uint32_t kv_b3_hot_pages = 0;   // 0 = auto (sink + recent + ceil(n_batch/page_tokens) + 4)
     KvB3SummaryDtype kv_b3_summary_dtype = KvB3SummaryDtype::f16; // f16 | q8_0 compact GPU summaries
-    std::uint32_t kv_b3_warm_pages = 0;  // Route 2 (Opt-in, 0 = off): per-layer M3-2 Warm LRU capacity (recommended 32)
-    bool kv_b3_warm_lag1 = false;        // Route 2 Stage 2B (Opt-in, default off): Step-0 sync + Step-1+ zero-split GPU Lag-1 Warm Cache
+    std::uint32_t kv_b3_warm_pages = 0;  // Opt-in (0 = off): per-layer host Warm LRU capacity (recommended 32)
+    bool kv_b3_warm_lag1 = false;        // Opt-in (default off): Step-0 sync + Step-1+ zero-split GPU Lag-1 Warm Cache
     KvB3WarmDtype kv_b3_warm_dtype = KvB3WarmDtype::auto_select;
 
-    // Native block-sparse Streaming KV (v0.6.9..v0.6.12 opt-in)
+    // Native block-sparse Streaming KV (opt-in)
     bool kv_streaming = false;
     KvStreamingGranularity kv_streaming_granularity = KvStreamingGranularity::low;
     std::uint32_t kv_streaming_cs_tokens = 32768;
     double kv_streaming_cs_ratio = 0.0;
     bool stream_kv_profile = false;
 
-    // v0.6.0 Elastic KV Tail-Borrowing (Phase 1 Opt-In, default off)
+    // Elastic KV Tail-Borrowing (opt-in, default off)
     ElasticKvBorrowMode kv_elastic_borrow = ElasticKvBorrowMode::off;
     std::uint32_t kv_elastic_floor_pct = 20;
     std::uint32_t kv_elastic_step_pct = 5;
@@ -571,16 +697,23 @@ struct ResolvedRuntimeConfig {
     std::uint32_t kv_elastic_reclaim_hyst_pct = 15;
     std::uint32_t kv_elastic_reclaim_hold_ms = 30000;
 
-    AsyncOverlapMode async_overlap = AsyncOverlapMode::auto_select; // Master switch for v0.5.0 async overlap (off forces sync)
-    AsyncOverlapMode async_h2d = AsyncOverlapMode::auto_select;     // Level-B deterministic async H2D (requires compile-time ggml-ext)
+    AsyncOverlapMode async_overlap = AsyncOverlapMode::auto_select; // Master switch for async overlap (off forces sync)
+    AsyncOverlapMode async_h2d = AsyncOverlapMode::auto_select;     // Deterministic async H2D (requires compile-time ggml-ext)
     PprPresetMode ppr_preset = PprPresetMode::none;                 // One-shot preset: none | exact | balanced | throughput
-    bool l1l2_antipingpong = true;                                  // Step 1: L1<->L2 S3-FIFO anti-pingpong
-    std::string spec_adaptive_d = "auto";                           // Step 4: auto | on | off
-    std::string spec_auto = "off";                                  // v0.6.6: off | auto | on (balanced/throughput -> auto; exact -> off)
-    std::string spec_concurrency_gate = "auto";                     // v0.6.16: auto | on | off (sparse MoE multi-slot spec gating)
-    std::string mixed_batch_prefill_cap = "auto";                   // v0.6.16: auto | off | <N> (decode-priority mixed-batch prefill cap)
-    std::string slot_sched_expert_aware = "off";                    // Step 5c: off | auto | on (default off)
+    std::string plan_base_token;                                    // "" | "auto" | "none" | "exact" | "balanced" | "throughput"
+    std::string entry_mode = "auto";                                // "auto" | "manual"
+    std::string entry_pass = "entry.auto";                          // "entry.auto" | "entry.manual" | custom
+    bool l1l2_antipingpong = true;                                  // L1<->L2 S3-FIFO anti-pingpong
+    std::string spec_adaptive_d = "auto";                           // Adaptive draft depth: auto | on | off
+    std::string spec_auto = "off";                                  // Startup auto speculative selection: off | auto | on (balanced/throughput -> auto; exact -> off)
+    std::string spec_strategy = "auto";                             // auto | chained_mtp | draft-mtp | ngram-mod | external
+    std::string spec_concurrency_gate = "auto";                     // Sparse MoE multi-slot speculative gating: auto | on | off
+    std::string mixed_batch_prefill_cap = "auto";                   // Decode-priority mixed-batch prefill cap: auto | off | <N>
+    bool mixed_prefill_cap_tighten_only = false;                    // Opt-in tighten-only clamp for explicit mixed_prefill_cap
+    std::string slot_sched_expert_aware = "off";                    // off | auto | on (default off)
     bool pinned_sync = false;                                       // HIP / CUDA ABI 3 pinned epoch sync
+    bool strict_exact = false;                                      // Enforced strict numerical exactness mode
+    RuntimeOptions::ScatteredConfigOverrides scattered;             // Per-instance overrides (CLI > file > config_dir > env fallback)
 
     // Provenance source per logical key (for O09 effective_config audit output).
     struct Sources {
@@ -588,6 +721,7 @@ struct ResolvedRuntimeConfig {
         ConfigSource backend = ConfigSource::default_value;
         ConfigSource device = ConfigSource::default_value;
         ConfigSource tensor_split = ConfigSource::default_value;
+        ConfigSource n_gpu_layers = ConfigSource::default_value;
         ConfigSource flash_attn = ConfigSource::default_value;
         ConfigSource io_engine = ConfigSource::default_value;
         ConfigSource io_uring_qd = ConfigSource::default_value;
@@ -616,9 +750,13 @@ struct ResolvedRuntimeConfig {
         ConfigSource slot_pool_stats_out = ConfigSource::default_value;
         ConfigSource prefetch_direct = ConfigSource::default_value;
         ConfigSource desktop_vram_guard = ConfigSource::default_value;
+        ConfigSource desktop_vram_headroom_tier = ConfigSource::default_value;
         ConfigSource desktop_vram_max_pct = ConfigSource::default_value;
         ConfigSource aos_cache = ConfigSource::default_value;
         ConfigSource aos_verify = ConfigSource::default_value;
+        ConfigSource aos_cache_dir = ConfigSource::default_value;
+        ConfigSource aos_pack_scope = ConfigSource::default_value;
+        ConfigSource aos_pack_min_free_bytes = ConfigSource::default_value;
         ConfigSource hetero_io_threads = ConfigSource::default_value;
         ConfigSource hetero_vram_policy = ConfigSource::default_value;
         ConfigSource hetero_cold_cpu = ConfigSource::default_value;
@@ -629,8 +767,10 @@ struct ResolvedRuntimeConfig {
         ConfigSource hetero_promo_hysteresis = ConfigSource::default_value;
         ConfigSource hetero_promo_grace = ConfigSource::default_value;
         ConfigSource hetero_evict_cooldown = ConfigSource::default_value;
+        ConfigSource hetero_prefill_protect_decode_hot = ConfigSource::default_value;
         ConfigSource hetero_uma_host_hs = ConfigSource::default_value;
         ConfigSource hetero_resident_mode = ConfigSource::default_value;
+        ConfigSource hetero_paged_floor_pct = ConfigSource::default_value;
         ConfigSource hetero_resident_routes = ConfigSource::default_value;
         ConfigSource hetero_adaptive_ubatch = ConfigSource::default_value;
         ConfigSource hetero_driver_reserve = ConfigSource::default_value;
@@ -676,9 +816,37 @@ struct ResolvedRuntimeConfig {
         ConfigSource spec_auto = ConfigSource::default_value;
         ConfigSource spec_concurrency_gate = ConfigSource::default_value;
         ConfigSource mixed_batch_prefill_cap = ConfigSource::default_value;
+        ConfigSource mixed_prefill_cap_tighten_only = ConfigSource::default_value;
         ConfigSource slot_sched_expert_aware = ConfigSource::default_value;
         ConfigSource pinned_sync = ConfigSource::default_value;
     } sources;
+
+    // Policy-authorized per-device desktop guard & single-source pool cap D projected from CandidatePlan.
+    struct AuthorizedDeviceGuard {
+        std::string   stable_device_id;
+        std::int32_t  device_idx = -1;
+        std::uint32_t mem_pool_id = 0;
+        bool          gui_delta_active = true;
+        bool          guard_forced_on = false;
+        std::uint64_t gui_delta_bytes = 0;
+        std::uint64_t authorized_pool_cap_d_bytes = 0;
+        std::uint64_t authorized_device_cap_d_bytes = 0;
+        std::uint64_t pool_committed_bytes = 0;
+        std::uint64_t pool_remaining_bytes = 0;
+        std::uint64_t uma_reserved_floor_bytes = 0;
+        std::optional<std::uint64_t> cgroup_reserved_floor_bytes;
+        std::uint64_t sample_epoch = 0;
+        std::optional<double> explicit_max_pct;
+        bool          has_authorized_pool_cap_d = false;
+        bool          is_unified_memory = false;
+        bool          model_weights_already_in_baseline = false;
+    };
+    bool has_authorized_desktop_policy = false;
+    std::vector<AuthorizedDeviceGuard> authorized_device_guards;
+
+    // Per-instance frozen backend kernel tuning bitmask projected from CandidatePlan.
+    std::uint32_t kernel_tuning_flags = 0u;
+    bool kernel_tuning_flags_set = false;
 
     // Optional per-key winning file path (populated when source is config_dir or file).
     std::unordered_map<std::string, std::string> source_files;
@@ -695,10 +863,64 @@ struct ResolvedRuntimeConfig {
     void write_json(std::ostream & out) const;
 };
 
-// Unified minimum KV disk spill budget across CLI, env, config files, and KvSpillArena factory (P2-6).
+struct AuthorizedDeviceBudgetSnapshot {
+    bool          matched = false;
+    std::uint32_t mem_pool_id = 0;
+    bool          is_unified_memory = false;
+    bool          has_authorized_pool_cap_d = false;
+    std::uint64_t authorized_pool_cap_d_bytes = 0;
+    std::uint64_t authorized_device_cap_d_bytes = 0;
+    std::uint64_t pool_committed_bytes = 0;
+    std::uint64_t pool_remaining_bytes = 0;
+    std::uint64_t uma_reserved_floor_bytes = 0;
+    std::optional<std::uint64_t> cgroup_reserved_floor_bytes;
+    std::uint64_t sample_epoch = 0;
+    std::optional<double> explicit_max_pct;
+    bool          model_weights_already_in_baseline = false;
+};
+
+// Policy-aware per-device desktop guard resolver for live engine & HeteroExperts paths.
+// When rt_cfg.has_authorized_desktop_policy is true, enforces the policy-authorized gui_delta
+// decision and outputs single-source pool/device cap D (zero double deduction; strict stable_device_id match).
+ResolvedDesktopVramGuard resolve_authorized_device_desktop_guard(
+    const ResolvedRuntimeConfig & rt_cfg,
+    const DeviceInfo & dev_info,
+    const DeviceDisplayProbe & dev_probe,
+    std::int32_t logical_device_idx = -1,
+    std::uint64_t custom_headroom_bytes = 0,
+    std::optional<std::uint64_t> * out_authorized_uma_cap_d = nullptr,
+    std::optional<std::uint64_t> * out_uma_reserved_floor = nullptr,
+    AuthorizedDeviceBudgetSnapshot * out_budget_snapshot = nullptr);
+
+// Unified policy-file loader shared across all 3 entrypoints (llama-cli, llama-server, Direct C API).
+// Strictly separates 3 trust origins:
+//   1. Default system policy (default_system_policy_path()): TrustedSystem ONLY if OS trust checks pass.
+//   2. Unprivileged CLI --ppr-policy-file: ALWAYS forced to PolicySourceTrust::UntrustedUser (tighten-only).
+//   3. Controlled host-passed trusted_host_policy_files: PolicySourceTrust::TrustedHost (never settable via CLI).
+struct PolicyLoadOptions {
+    std::vector<std::string> cli_policy_files;
+    std::vector<std::string> trusted_host_policy_files;
+    std::optional<std::string> system_policy_path_override;
+};
+
+struct ConfigMergeInput;
+struct ParseDiagnostic;
+
+bool load_policy_files_into_merge_input(const PolicyLoadOptions & opts,
+                                        ConfigMergeInput & mi,
+                                        std::vector<ParseDiagnostic> & diags);
+
+// Controlled host process API for registering trusted-host policy files or test system policy path
+// (strictly unreachable from unprivileged CLI flags or environment variables).
+void set_process_trusted_host_policy_files(std::vector<std::string> paths);
+std::vector<std::string> get_process_trusted_host_policy_files();
+void set_process_system_policy_path_override(std::optional<std::string> path_override);
+std::optional<std::string> get_process_system_policy_path_override();
+
+// Unified minimum KV disk spill budget across CLI, env, config files, and KvSpillArena factory.
 inline constexpr std::uint64_t kMinKvDiskBudgetBytes = 16ULL << 20; // 16 MiB
 
-// P2-2: Shared predicate for both plan_kv_auto and M3-2 KvB3ColdPageStore constructor
+// Shared predicate for both plan_kv_auto and KvB3ColdPageStore constructor
 // so planner never assumes a disk backing that runtime will not create.
 inline bool is_kv_b3_cold_disk_spill_active(const ResolvedRuntimeConfig & rt,
                                             std::uint64_t cold_ram_cap_bytes) noexcept {
@@ -707,12 +929,19 @@ inline bool is_kv_b3_cold_disk_spill_active(const ResolvedRuntimeConfig & rt,
            rt.kv_disk_budget >= kMinKvDiskBudgetBytes;
 }
 
-// Resolves runtime options with strict 6-layer precedence:
-//   CLI > file (--config) > config_dir (--config-dir) > env > auto_preset (--auto-opt) > default
+// Resolves runtime options with strict 7-layer precedence:
+//   CLI > file (--config) > config_dir (--config-dir) > rule_load > env > auto_preset (--auto-opt) > default
 // Validates all cross-field invariants fail-closed, and resolves io_engine=auto.
 ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
                                              const AutoPresetContext & auto_ctx,
                                              bool resolve_io_backend = true);
+
+// Same as above, but reads PPR_* environment variables strictly from `env_override` instead of
+// process-global getenv() when non-null (used for deterministic single-sample shadow planning).
+ResolvedRuntimeConfig resolve_runtime_config(const RuntimeConfigLayers & layers,
+                                             const AutoPresetContext & auto_ctx,
+                                             bool resolve_io_backend,
+                                             const std::map<std::string, std::string> * env_override);
 
 // Backward-compatible 2-layer resolver (CLI > file > env > default, auto_ctx disabled).
 ResolvedRuntimeConfig resolve_runtime_config(const RuntimeOptions & cli_opts,
@@ -723,11 +952,28 @@ ResolvedRuntimeConfig resolve_runtime_config(const RuntimeOptions & cli_opts,
 ResolvedRuntimeConfig resolve_runtime_config(const RuntimeOptions & explicit_opts,
                                              bool resolve_io_backend = true);
 
-// P2-3 (Option A): Process-level runtime config layers populated by llama-server / llama-cli
-// CLI pre-parser so server-context.cpp and libllama resolve the exact same 6-layer precedence:
-//   CLI > --config > --config-dir > env > --ppr-preset > default.
+// Process-level runtime config layers populated by llama-server / llama-cli
+// CLI pre-parser so server-context.cpp and libllama resolve the exact same 7-layer precedence:
+//   CLI > --config > --config-dir > rule_load > env > --ppr-preset > default.
 void set_server_runtime_layers(const RuntimeConfigLayers & layers);
 void clear_server_runtime_layers();
+std::optional<RuntimeConfigLayers> get_server_runtime_layers();
+std::map<std::string, std::string> collect_runtime_ppr_env_map();
+bool materialize_runtime_layers_for_snapshot(RuntimeConfigLayers & layers,
+                                             const MatchSnapshot & snapshot,
+                                             std::vector<ParseDiagnostic> * out_diags = nullptr);
+// Projects load-stage [[rule]] mutations (ValueSource::RuleLoad) into the dedicated
+// RuntimeConfigLayers::rule_load layer (preserving ConfigDir > RuleLoad > Env precedence).
+bool project_load_rules_to_runtime_layers(const RequestedConfig & effective_req,
+                                          RuntimeConfigLayers & layers);
+bool is_hot_switch_api_enabled(const RuntimeConfigLayers & layers) noexcept;
+bool check_export_path_collision(const std::string & out_path,
+                                 const std::vector<std::string> & protected_paths,
+                                 std::string & out_error);
+bool write_text_to_path_or_stdout(const std::string & path,
+                                  const std::string & content,
+                                  std::string & out_error,
+                                  const std::vector<std::string> & protected_paths = {});
 ResolvedRuntimeConfig resolve_server_runtime_config(bool resolve_io_backend = false);
 ResolvedRuntimeConfig resolve_server_runtime_config(const AutoPresetContext & auto_ctx,
                                                     bool resolve_io_backend = true);
@@ -746,13 +992,21 @@ struct PprCliPreprocessResult {
     ResolvedRuntimeConfig boot_config;
     bool help_requested = false;
     bool has_ppr_cli_or_config = false;
+    bool dry_run = false;
+    bool dump_recipe_requested = false;
+    std::string dump_recipe_path;
+    bool dump_plan_json_requested = false;
+    std::string dump_plan_json_path;
+    std::optional<std::string> cli_passes_expr;
+    bool has_toml_config = false;
+    std::vector<std::string> warnings;
 };
 
 PprCliPreprocessResult preprocess_ppr_cli_args(int argc, char ** argv, bool apply_server_layers = true);
 const char * ppr_cli_usage_text() noexcept;
 std::string format_ppr_boot_summary(const ResolvedRuntimeConfig & rt);
 
-// P2-4 (Option A): Canonicalize PPR_HIP_PINNED_SYNC / PPR_CUDA_PINNED_SYNC to "1" / "0"
+// Canonicalize PPR_HIP_PINNED_SYNC / PPR_CUDA_PINNED_SYNC to "1" / "0"
 // from a resolved config before backend initialization so optional ggml-ext HIP/CUDA
 // patches (which latch a process-wide boolean on first call) observe the exact resolved value
 // regardless of case/spelling (e.g. TRUE/yes/on) or CLI/config/preset override.
@@ -790,5 +1044,11 @@ struct ProcessIoCounters {
 };
 
 std::optional<ProcessIoCounters> read_process_io(const char * path = "/proc/self/io") noexcept;
+
+// Centralized read-only queries for GGML_VK_DISABLE_* env flags so engine
+// adapters avoid scattered std::getenv calls outside runtime_config.cpp.
+bool is_vk_integer_dot_product_disabled_by_env() noexcept;
+bool is_vk_f16_disabled_by_env() noexcept;
+bool is_vk_inkling2_fusion_disabled_by_env() noexcept;
 
 } // namespace ppr

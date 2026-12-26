@@ -406,6 +406,13 @@ private:
     bool ensure_ram_headroom_for_store_locked(std::uint64_t additional_bytes,
                                               std::int32_t protect_il,
                                               std::uint32_t protect_slot) const;
+    bool commit_spill_through_locked(LayerStore & ls,
+                                     std::int32_t il,
+                                     std::uint32_t cold_slot,
+                                     const std::uint8_t * new_k_ptr,
+                                     std::size_t new_k_len,
+                                     const std::uint8_t * new_v_ptr,
+                                     std::size_t new_v_len);
     void enqueue_fifo_if_spilling_locked(LayerStore & ls, std::uint32_t slot) const;
     void reap_committed_async_locked() const;
     std::uint64_t effective_staging_cap_locked() const noexcept;

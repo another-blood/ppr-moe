@@ -1550,7 +1550,7 @@ std::uint64_t KvSpillArena::submit(KvSegmentedRecord && record) {
     // 2. Same-session in-place overwrite absorption: if an existing staged ephemeral_cache entry
     // with identical (namespace, lora, compat) is a strict prefix of this new record, replace it
     // in-place so the superseded shorter prefix is never written to disk!
-    // Project Review P2-3: Enforce max_staged_bytes on the net byte delta BEFORE overwriting;
+    // Enforce max_staged_bytes on the net byte delta BEFORE overwriting;
     // if still over budget after evicting other staged ephemeral entries, keep original intact.
     if (!is_pinned) {
         std::uint64_t absorb_id = 0;
@@ -2115,6 +2115,19 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> KvSpillArena::debug_entry_b
     return out;
 }
 
+void KvSpillArena::set_test_write_fault(int err_no, bool simulate_short_write, std::uint32_t remaining_faults) noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (err_no == 0 || remaining_faults == 0u) {
+        test_write_fault_errno_ = 0;
+        test_write_fault_short_write_ = false;
+        test_write_fault_remaining_ = 0u;
+    } else {
+        test_write_fault_errno_ = err_no;
+        test_write_fault_short_write_ = simulate_short_write;
+        test_write_fault_remaining_ = remaining_faults;
+    }
+}
+
 void KvSpillArena::writer_loop() {
     set_thread_idle_ioprio();
 
@@ -2411,7 +2424,34 @@ void KvSpillArena::writer_loop() {
         int batch_err_no = 0;
         std::size_t batch_syscalls = 0;
         std::uint64_t batch_bytes_written = 0;
+        int injected_fault_errno = 0;
+        bool injected_short_write = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (test_write_fault_remaining_ > 0u && test_write_fault_errno_ != 0) {
+                injected_fault_errno = test_write_fault_errno_;
+                injected_short_write = test_write_fault_short_write_;
+                --test_write_fault_remaining_;
+                if (test_write_fault_remaining_ == 0u) {
+                    test_write_fault_errno_ = 0;
+                    test_write_fault_short_write_ = false;
+                }
+            }
+        }
         for (const auto & mr : merged_runs) {
+            if (injected_fault_errno != 0) {
+                if (injected_short_write && !direct_io_active_ && !mr.spans.empty() && mr.spans[0].size > 0) {
+                    const std::size_t partial_len = std::min<std::size_t>(
+                        mr.spans[0].size, std::max<std::size_t>(1u, static_cast<std::size_t>(mr.length / 2u)));
+                    std::vector<WriteSpan> partial_spans{ WriteSpan{ mr.spans[0].data, partial_len } };
+                    int ignored_err = 0;
+                    (void) pwritev_all_contiguous(fd_, mr.offset, partial_spans, kMaxArenaPwritevBytes,
+                                                  batch_syscalls, batch_bytes_written, &ignored_err);
+                }
+                batch_ok = false;
+                batch_err_no = injected_fault_errno;
+                break;
+            }
             int err_no = 0;
             if (direct_io_active_) {
                 if (!pwritev_all_direct(fd_, mr.offset, mr.spans, direct_io_align_bytes_,

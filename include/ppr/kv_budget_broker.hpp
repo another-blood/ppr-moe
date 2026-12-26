@@ -40,6 +40,9 @@ struct HostBudgetPlanInput {
     std::uint64_t expert_hs_floor_bytes = 0;     // 0 = auto floor when expert_hs_enabled
     std::optional<std::uint64_t> expert_hs_explicit_bytes; // Explicit --hs-budget / PPR_HS_BUDGET
     std::optional<std::uint64_t> settled_expert_hs_bytes;  // Actual settled HS bytes after finalize_allocation
+    // Co-admitted lookup-table working set & per-sequence conv/ngram history sharing the same host pool as Host HS.
+    std::uint64_t ple_table_working_set_bytes = 0;
+    std::uint64_t ple_seq_history_bytes       = 0;
 };
 
 struct HostBudgetPlan {
@@ -57,6 +60,8 @@ struct HostBudgetPlan {
     std::uint64_t kv_pool_total_bytes = 0;       // kv_active_req_bytes + kv_cold_pool_bytes
     std::uint64_t kv_staging_cap_bytes = 0;      // Internal sub-cap of kv_cold_pool_bytes (never added on top)
     std::int32_t effective_cache_ram_mib = 0;
+    std::uint64_t ple_host_reserved_bytes = 0;   // Co-admitted PLE table + sequence conv/ngram history on host
+    bool          ple_preempted_hs = false;      // True when PLE working set reduced or preempted Host HS quota
 
     bool clamped_by_ppr = false;
     bool overridden_by_env = false;
@@ -104,6 +109,14 @@ public:
     HostBudgetPlan reserve_active_kv(std::uint64_t active_kv_bytes);
     void release_active_kv(std::uint64_t active_kv_bytes) noexcept;
 
+    // Co-admits PLE/lookup-table working set and sequence conv/ngram history on the same host RAM pool
+    // as Host HS expert cache (preempting/shrinking remaining HS headroom deterministically).
+    HostBudgetPlan reserve_ple_working_set(std::uint64_t table_bytes, std::uint64_t seq_history_bytes);
+    void release_ple_working_set(std::uint64_t table_bytes, std::uint64_t seq_history_bytes) noexcept;
+    std::uint64_t reserved_ple_bytes() const noexcept;
+    std::uint64_t reserved_ple_table_bytes() const noexcept;
+    std::uint64_t reserved_ple_history_bytes() const noexcept;
+
     // Called by HeteroExperts::finalize_allocation() BEFORE allocating SlotPool.
     // Returns authoritative 16 MiB-aligned Host HS byte ceiling.
     std::uint64_t reserve_expert_hs(const ExpertHsLeaseRequest & req);
@@ -145,6 +158,8 @@ private:
     std::uint64_t settled_uma_shared_bytes_ = 0;
     std::uint64_t kv_cold_pool_bytes_ = 0;
     std::uint64_t borrowed_kv_to_hs_bytes_ = 0;
+    std::uint64_t ple_table_bytes_ = 0;
+    std::uint64_t ple_seq_history_bytes_ = 0;
 };
 
 // Thread-local RAII binder so llama-server can pass its PprHostBudgetBroker through
@@ -161,6 +176,7 @@ private:
 };
 
 std::shared_ptr<PprHostBudgetBroker> active_host_budget_broker() noexcept;
+void set_active_host_budget_broker_tls(std::shared_ptr<PprHostBudgetBroker> broker) noexcept;
 
 // Thread-local RAII binder passing Milestone 1 B1 per-layer CPU KV placement mask
 // into model.create_memory() -> llama_kv_cache without altering upstream memory signatures.
@@ -305,7 +321,8 @@ struct GpuDeviceKvBudget {
     int device_index = 0;
     EnvClass env_class = EnvClass::type_c;
     std::uint64_t live_free_pre_kv_bytes = 0;
-    std::uint64_t safety_headroom_bytes = 0; // Primary display GPU only; 0 on non-display secondary GPUs
+    std::optional<std::uint64_t> authorized_pool_cap_d_bytes; // Single-source D cap from planner (no double UMA deduction)
+    std::uint64_t safety_headroom_bytes = 0; // Per-GPU display headroom (probed per device; 0 on confirmed headless)
     std::uint64_t driver_misc_reserve_bytes = 0;
     std::uint64_t estimated_compute_workspace_bytes = 0;
     std::uint64_t recurrent_ssm_est_bytes = 0; // Recurrent + SWA pinned on this GPU
@@ -336,6 +353,7 @@ struct PerGpuKvPlan {
 struct KvAutoPlanInput {
     EnvClass env_class = EnvClass::type_c;
     std::uint64_t live_free_pre_kv_bytes = 0;
+    std::optional<std::uint64_t> authorized_pool_cap_d_bytes; // Single-source D cap from planner (no double UMA deduction)
     std::uint64_t safety_headroom_bytes = 0;
     std::uint64_t driver_misc_reserve_bytes = 0;
     std::uint64_t estimated_compute_workspace_bytes = 0;
@@ -356,6 +374,7 @@ struct KvAutoPlanInput {
     std::vector<KvLayerGeometry> layer_kv_geoms; // Exact per-layer K/V widths across full-attention layers (optional)
 
     bool b2_eligible = true;                     // FA on, non-MLA, whitelisted KV dtype
+    bool model_kv_malformed = false;             // Fail closed immediately; never fall through to L0
     bool q3_k_eligible = false;                  // True when b2_eligible && n_embd_k_gqa % 256 == 0 && n_embd_v_gqa % 256 == 0
     bool b1_eligible = true;                     // Discrete GPU, non-MLA, CPU backend present
     bool kv_auto_exact = false;                  // Forbid sparse/low-bit approx & auto q8_0; allow F16 L0 -> B1 only

@@ -2,9 +2,11 @@
 #include "ppr/cuda_device_backend.hpp"
 #include "ppr/device_backend.hpp"
 #include "ppr/device_slot_pool.hpp"
+#include "ppr/execution_facts.hpp"
 #include "ppr/expert_buffer.hpp"
 #include "ppr/expert_source.hpp"
 #include "ppr/hip_device_backend.hpp"
+#include "ppr/pass_joint_solver.hpp"
 #include "ppr/pinned_ring.hpp"
 #include "ppr/slot_pool.hpp"
 #include "ppr/vulkan_device_backend.hpp"
@@ -161,16 +163,50 @@ int main(int argc, char ** argv) {
         }
 
         const auto dev_info = backend->query_device_info();
+        const auto dev_display_probe = ppr::probe_device_display_for_device_info(dev_info, device_index);
         ppr::DeviceVramBudgetOptions vopt;
         vopt.desktop_guard = desktop_guard;
         vopt.safety_headroom_bytes = headroom_mib * 1024ULL * 1024ULL;
         vopt.cs_budget_cap_bytes = vram_cap_mib * 1024ULL * 1024ULL;
-        vopt.is_primary_display_device = (device_index <= 0);
+        vopt.device_display_probe = dev_display_probe;
+        vopt.is_primary_display_device = dev_display_probe.requires_default_protection();
         const auto vbudget = ppr::plan_device_vram_budget(dev_info, *source, vopt);
         if (!vbudget.fits) {
             std::cerr << "{\"ok\":false,\"budget\":" << vbudget.json() << "}\n";
             return 1;
         }
+
+        // Sample Pre-Load ExecutionFacts strictly BEFORE allocating DeviceSlotPool, PinnedRing, or Host HS!
+        ppr::DeviceFactsProbeOptions df_opts{};
+        df_opts.display_probe = dev_display_probe;
+        const auto dev_facts = ppr::sample_device_facts_from_info(dev_info, 0, 0u, df_opts);
+        ppr::SharedPreLoadProbeInput probe_in{};
+        probe_in.model_path = model_path;
+        probe_in.entrypoint = ppr::EntrypointKind::ProbeTool;
+        probe_in.devices = {dev_facts};
+        probe_in.primary_device_idx = 0;
+        probe_in.ppr_experts_enabled = true;
+        probe_in.n_gpu_layers = 999;
+        probe_in.guard_active_override = vbudget.desktop_guard.guard_active;
+        ppr::ExecutionFacts preload_facts{};
+        std::vector<std::string> probe_shards;
+        std::string probe_err;
+        const bool preload_ok = ppr::build_shared_preload_execution_facts(
+            probe_in, preload_facts, probe_shards, probe_err);
+        ppr::ModelTraits model_traits{};
+        std::string arch_tag;
+        ppr::sample_model_traits_from_expert_source(*source, model_traits, &arch_tag);
+        const auto host_facts = preload_ok
+            ? preload_facts.host
+            : [&]() {
+                  ppr::HostEnvProbeOptions ho{};
+                  ho.guard_active_override = vbudget.desktop_guard.guard_active;
+                  ho.model_path = model_path;
+                  return ppr::sample_host_env_facts(ho);
+              }();
+        const auto ext_caps = preload_ok
+            ? preload_facts.topology.ext_caps
+            : ppr::sample_compile_time_ext_caps();
 
         ppr::DeviceSlotPoolConfig dcfg;
         dcfg.vram_cs_budget_bytes = vbudget.available_for_cs_bytes;
@@ -294,6 +330,26 @@ int main(int argc, char ** argv) {
             }
             std::cout << "]";
         }
+        std::cout << ",\"execution_facts\":{\"backend\":";
+        ppr::json_string(std::cout, ppr::backend_kind_name(dev_facts.resolved_backend.value_or(ppr::BackendKind::Cpu)));
+        std::cout << ",\"topology\":";
+        ppr::json_string(std::cout, ppr::physical_topology_name(ppr::from_device_topology_class(dev_info.topology)));
+        std::cout << ",\"gpu_arch\":";
+        ppr::json_string(std::cout, dev_facts.gpu_arch);
+        std::cout << ",\"is_primary_display\":" << (dev_facts.is_primary_display ? "true" : "false")
+                  << ",\"has_pinned_dma\":" << (dev_facts.has_pinned_dma ? "true" : "false")
+                  << ",\"vram_total_bytes\":" << dev_facts.vram_total_bytes
+                  << ",\"vram_free_bytes\":" << dev_facts.vram_free_bytes
+                  << ",\"model_arch_tag\":";
+        ppr::json_string(std::cout, arch_tag);
+        std::cout << ",\"is_moe\":" << (model_traits.is_moe ? "true" : "false")
+                  << ",\"sparsity_class\":";
+        ppr::json_string(std::cout, ppr::sparsity_class_name(model_traits.sparsity_class));
+        std::cout << ",\"host_ram_total_bytes\":" << host_facts.host_ram_total_bytes
+                  << ",\"host_ram_avail_bytes\":" << host_facts.host_ram_avail_bytes
+                  << ",\"desktop_reserve_active\":" << (host_facts.desktop_reserve_active ? "true" : "false")
+                  << ",\"ggml_ext_any_enabled\":" << (ext_caps.any_enabled() ? "true" : "false")
+                  << "}";
         std::cout << "}\n";
         return all_exact ? 0 : 1;
     } catch (const ppr::Error & err) {

@@ -1227,30 +1227,46 @@ CodecDispatch dispatch_for_tier(KvB3SimdTier tier) noexcept {
     }
 }
 
-bool serialize_slot_blob_impl(const KvB3ColdPageStore::LayerStore & ls,
-                              std::uint8_t k_bits,
-                              std::uint8_t v_bits,
-                              std::uint32_t page_tokens,
-                              std::uint32_t cold_slot,
-                              std::vector<std::uint8_t> & blob_out) {
+bool serialize_raw_blob_impl(const KvB3ColdPageStore::LayerStore & ls,
+                             std::uint8_t k_bits,
+                             std::uint8_t v_bits,
+                             std::uint32_t page_tokens,
+                             const std::uint8_t * k_ptr,
+                             std::size_t k_len,
+                             const std::uint8_t * v_ptr,
+                             std::size_t v_len,
+                             std::vector<std::uint8_t> & blob_out) {
     B3BlobHeader hdr;
     hdr.k_bits = k_bits;
     hdr.v_bits = v_bits;
     hdr.page_tokens = page_tokens;
     hdr.n_embd_k = ls.n_embd_k_gqa;
     hdr.n_embd_v = ls.n_embd_v_gqa;
-    hdr.k_bytes = static_cast<std::uint32_t>(ls.k_pages[cold_slot].size());
-    hdr.v_bytes = static_cast<std::uint32_t>(ls.v_pages[cold_slot].size());
+    hdr.k_bytes = static_cast<std::uint32_t>(k_len);
+    hdr.v_bytes = static_cast<std::uint32_t>(v_len);
 
     blob_out.resize(sizeof(hdr) + hdr.k_bytes + hdr.v_bytes);
     std::memcpy(blob_out.data(), &hdr, sizeof(hdr));
-    if (hdr.k_bytes > 0) {
-        std::memcpy(blob_out.data() + sizeof(hdr), ls.k_pages[cold_slot].data(), hdr.k_bytes);
+    if (hdr.k_bytes > 0 && k_ptr != nullptr) {
+        std::memcpy(blob_out.data() + sizeof(hdr), k_ptr, hdr.k_bytes);
     }
-    if (hdr.v_bytes > 0) {
-        std::memcpy(blob_out.data() + sizeof(hdr) + hdr.k_bytes, ls.v_pages[cold_slot].data(), hdr.v_bytes);
+    if (hdr.v_bytes > 0 && v_ptr != nullptr) {
+        std::memcpy(blob_out.data() + sizeof(hdr) + hdr.k_bytes, v_ptr, hdr.v_bytes);
     }
     return true;
+}
+
+bool serialize_slot_blob_impl(const KvB3ColdPageStore::LayerStore & ls,
+                              std::uint8_t k_bits,
+                              std::uint8_t v_bits,
+                              std::uint32_t page_tokens,
+                              std::uint32_t cold_slot,
+                              std::vector<std::uint8_t> & blob_out) {
+    return serialize_raw_blob_impl(
+        ls, k_bits, v_bits, page_tokens,
+        ls.k_pages[cold_slot].data(), ls.k_pages[cold_slot].size(),
+        ls.v_pages[cold_slot].data(), ls.v_pages[cold_slot].size(),
+        blob_out);
 }
 
 bool parse_slot_blob_view_impl(const KvB3ColdPageStore::LayerStore & ls,
@@ -2843,6 +2859,97 @@ bool KvB3ColdPageStore::ensure_ram_headroom_for_store_locked(std::uint64_t addit
     return resident_ram_bytes_ <= target_cap;
 }
 
+bool KvB3ColdPageStore::commit_spill_through_locked(LayerStore & ls,
+                                                    std::int32_t il,
+                                                    std::uint32_t cold_slot,
+                                                    const std::uint8_t * new_k_ptr,
+                                                    std::size_t new_k_len,
+                                                    const std::uint8_t * new_v_ptr,
+                                                    std::size_t new_v_len) {
+    if (!spill_arena_ || !spill_arena_->enabled() || ram_cap_bytes_ == 0ULL) {
+        return false;
+    }
+    const std::uint64_t prev_ram = ls.in_ram[cold_slot]
+        ? (ls.k_pages[cold_slot].size() + ls.v_pages[cold_slot].size())
+        : 0ULL;
+    if (resident_ram_bytes_ > prev_ram) {
+        evict_to_disk_down_to_locked(prev_ram, il, cold_slot);
+    }
+    if (resident_ram_bytes_ > prev_ram) {
+        return false;
+    }
+
+    std::vector<std::uint8_t> blob;
+    if (!serialize_raw_blob_impl(ls, k_bits_, v_bits_, page_tokens_,
+                                 new_k_ptr, new_k_len, new_v_ptr, new_v_len, blob)) {
+        return false;
+    }
+    const std::uint64_t blob_bytes = blob.size();
+    const std::uint64_t next_gen = ls.slot_gen[cold_slot] + 1ULL;
+    std::string compat_key = "g" + std::to_string(next_gen);
+    const std::uint64_t rec_ram_bytes =
+        blob_bytes + 2ULL * sizeof(std::int32_t) + compat_key.size();
+
+    const std::uint64_t sync_staging_cap = effective_staging_cap_locked();
+    const auto ast_now = spill_arena_->stats();
+    const std::uint64_t arena_live = ast_now.live_staged_bytes + ast_now.live_in_flight_bytes;
+    if (arena_live > 0ULL && arena_live + rec_ram_bytes > sync_staging_cap) {
+        const auto t_pre = std::chrono::steady_clock::now();
+        spill_arena_->flush_sync();
+        evict_sync_wait_ms_ += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_pre).count();
+        sync_evict_flushes_.fetch_add(1u, std::memory_order_relaxed);
+        reap_committed_async_locked();
+    }
+
+    KvSegmentedRecord rec;
+    rec.token_ids = { static_cast<std::int32_t>(il), static_cast<std::int32_t>(cold_slot) };
+    rec.compat_key = std::move(compat_key);
+    rec.kv_namespace = KvNamespace::approx_b2;
+    rec.eviction_class = EvictionClass::pinned_live;
+    rec.main_data = std::move(blob);
+
+    // Transactional commit-before-swap: keep any existing valid disk_handle / RAM copy
+    // completely intact until the replacement generation commits to disk.
+    const std::uint64_t new_handle = spill_arena_->submit(std::move(rec));
+    if (new_handle == 0) {
+        return false;
+    }
+    const auto t_flush = std::chrono::steady_clock::now();
+    spill_arena_->flush_sync();
+    evict_sync_wait_ms_ += std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t_flush).count();
+    sync_evict_flushes_.fetch_add(1u, std::memory_order_relaxed);
+
+    if (!spill_arena_->is_committed(new_handle)) {
+        spill_arena_->unpin_and_erase(new_handle);
+        reap_committed_async_locked();
+        return false;
+    }
+
+    const std::uint64_t old_handle = ls.disk_handle[cold_slot];
+    if (ls.in_ram[cold_slot]) {
+        const std::uint64_t sz = ls.k_pages[cold_slot].size() + ls.v_pages[cold_slot].size();
+        resident_ram_bytes_ = (resident_ram_bytes_ > sz) ? (resident_ram_bytes_ - sz) : 0ULL;
+        std::vector<std::uint8_t>().swap(ls.k_pages[cold_slot]);
+        std::vector<std::uint8_t>().swap(ls.v_pages[cold_slot]);
+        ls.in_ram[cold_slot] = 0u;
+    }
+    ls.disk_handle[cold_slot] = new_handle;
+    ls.disk_committed_once[cold_slot] = 1u;
+    ls.valid[cold_slot] = 1u;
+    ls.slot_gen[cold_slot] = next_gen;
+    invalidate_host_warm_slot_locked(ls, cold_slot);
+    reap_committed_async_locked();
+    serialized_bytes_total_.fetch_add(blob_bytes, std::memory_order_relaxed);
+    disk_spilled_pages_.fetch_add(1u, std::memory_order_relaxed);
+
+    if (old_handle != 0 && old_handle != new_handle) {
+        spill_arena_->unpin_and_erase(old_handle);
+    }
+    return true;
+}
+
 bool KvB3ColdPageStore::ensure_slot_in_ram_locked(LayerStore & ls,
                                                   std::uint32_t slot,
                                                   bool * was_reloaded_out) const {
@@ -2983,21 +3090,19 @@ bool KvB3ColdPageStore::commit_preencoded_page(std::int32_t il,
         : 0ULL;
     const bool spill_active = (spill_arena_ && spill_arena_->enabled() && ram_cap_bytes_ > 0ULL);
     const bool spill_through = spill_active && (new_bytes > ram_cap_bytes_);
-    // P1-1: Enforce bounded cold-page RAM budget BEFORE admitting a new page. If both RAM cap
+    // Enforce bounded cold-page RAM budget BEFORE admitting a new page. If both RAM cap
     // and disk arena are full, reject admission while leaving all previously accepted pages intact.
     if (spill_through) {
-        // Sub-page RAM cap: evict all other resident pages first; fail before touching this slot if disk is full.
-        if (resident_ram_bytes_ > prev_ram) {
-            evict_to_disk_down_to_locked(prev_ram, il, cold_slot);
-        }
-        if (resident_ram_bytes_ > prev_ram) {
-            return false;
-        }
-    } else {
-        const std::uint64_t additional = (new_bytes > prev_ram) ? (new_bytes - prev_ram) : 0ULL;
-        if (!ensure_ram_headroom_for_store_locked(additional, il, cold_slot)) {
-            return false;
-        }
+        const std::uint8_t * new_v_ptr = (encoded.has_v && ls.v_page_bytes > 0) ? encoded.v_bytes.data() : nullptr;
+        const std::size_t new_v_len = (encoded.has_v && ls.v_page_bytes > 0) ? encoded.v_bytes.size() : 0u;
+        return commit_spill_through_locked(
+            ls, il, cold_slot,
+            encoded.k_bytes.data(), encoded.k_bytes.size(),
+            new_v_ptr, new_v_len);
+    }
+    const std::uint64_t additional = (new_bytes > prev_ram) ? (new_bytes - prev_ram) : 0ULL;
+    if (!ensure_ram_headroom_for_store_locked(additional, il, cold_slot)) {
+        return false;
     }
     if (ls.in_ram[cold_slot]) {
         const std::uint64_t prev = ls.k_pages[cold_slot].size() + ls.v_pages[cold_slot].size();
@@ -3023,29 +3128,6 @@ bool KvB3ColdPageStore::commit_preencoded_page(std::int32_t il,
     const std::uint64_t stored_sz = ls.k_pages[cold_slot].size() + ls.v_pages[cold_slot].size();
     resident_ram_bytes_ += stored_sz;
     enqueue_fifo_if_spilling_locked(ls, cold_slot);
-    if (spill_arena_ && spill_arena_->enabled() && ram_cap_bytes_ > 0 && stored_sz > ram_cap_bytes_) {
-        // Zero-resident spill-through mode (e.g. ram_cap_bytes < 1 page): flush this page directly
-        // to disk; if disk is full, roll back admission so resident_ram_bytes_ stays <= ram_cap_bytes_.
-        evict_to_disk_down_to_locked(ram_cap_bytes_, -1, std::numeric_limits<std::uint32_t>::max());
-        if (resident_ram_bytes_ > ram_cap_bytes_) {
-            if (ls.in_ram[cold_slot]) {
-                const std::uint64_t sz = ls.k_pages[cold_slot].size() + ls.v_pages[cold_slot].size();
-                resident_ram_bytes_ = (resident_ram_bytes_ > sz) ? (resident_ram_bytes_ - sz) : 0ULL;
-                std::vector<std::uint8_t>().swap(ls.k_pages[cold_slot]);
-                std::vector<std::uint8_t>().swap(ls.v_pages[cold_slot]);
-                ls.in_ram[cold_slot] = 0u;
-            }
-            if (ls.disk_handle[cold_slot] != 0) {
-                spill_arena_->unpin_and_erase(ls.disk_handle[cold_slot]);
-                ls.disk_handle[cold_slot] = 0;
-            }
-            ls.valid[cold_slot] = 0u;
-            ls.disk_committed_once[cold_slot] = 0u;
-            ls.slot_gen[cold_slot] += 1ULL;
-            return false;
-        }
-        return true;
-    }
     evict_to_disk_if_needed_locked(il, cold_slot);
     return true;
 }
@@ -3083,18 +3165,14 @@ bool KvB3ColdPageStore::store_page_k(std::int32_t il,
     const bool spill_active = (spill_arena_ && spill_arena_->enabled() && ram_cap_bytes_ > 0ULL);
     const bool spill_through_k = spill_active && (new_k > ram_cap_bytes_);
     if (spill_through_k) {
-        // Sub-K-page RAM cap: evict all other resident pages first; fail before touching this slot if disk is full.
-        if (resident_ram_bytes_ > prev_ram) {
-            evict_to_disk_down_to_locked(prev_ram, il, cold_slot);
-        }
-        if (resident_ram_bytes_ > prev_ram) {
-            return false;
-        }
-    } else {
-        const std::uint64_t additional = (new_k > prev_ram) ? (new_k - prev_ram) : 0ULL;
-        if (!ensure_ram_headroom_for_store_locked(additional, il, cold_slot)) {
-            return false;
-        }
+        std::vector<std::uint8_t> new_k_buf(ls.k_page_bytes);
+        kv_b3_encode_rows(k_f32, page_tokens_, ls.n_embd_k_gqa, ls.k_spec, new_k_buf.data());
+        return commit_spill_through_locked(
+            ls, il, cold_slot, new_k_buf.data(), new_k_buf.size(), nullptr, 0u);
+    }
+    const std::uint64_t additional = (new_k > prev_ram) ? (new_k - prev_ram) : 0ULL;
+    if (!ensure_ram_headroom_for_store_locked(additional, il, cold_slot)) {
+        return false;
     }
     if (ls.in_ram[cold_slot]) {
         const std::uint64_t prev = ls.k_pages[cold_slot].size() + ls.v_pages[cold_slot].size();
@@ -3115,29 +3193,6 @@ bool KvB3ColdPageStore::store_page_k(std::int32_t il,
     invalidate_host_warm_slot_locked(ls, cold_slot);
     resident_ram_bytes_ += ls.k_pages[cold_slot].size();
     enqueue_fifo_if_spilling_locked(ls, cold_slot);
-    if (spill_through_k) {
-        // Zero-resident spill-through for K-only staging: flush K blob directly to disk so
-        // resident_ram_bytes_ stays <= ram_cap_bytes_ even across multi-layer state_read K loops.
-        evict_to_disk_down_to_locked(ram_cap_bytes_, -1, std::numeric_limits<std::uint32_t>::max());
-        if (resident_ram_bytes_ > ram_cap_bytes_) {
-            if (ls.in_ram[cold_slot]) {
-                const std::uint64_t sz = ls.k_pages[cold_slot].size() + ls.v_pages[cold_slot].size();
-                resident_ram_bytes_ = (resident_ram_bytes_ > sz) ? (resident_ram_bytes_ - sz) : 0ULL;
-                std::vector<std::uint8_t>().swap(ls.k_pages[cold_slot]);
-                std::vector<std::uint8_t>().swap(ls.v_pages[cold_slot]);
-                ls.in_ram[cold_slot] = 0u;
-            }
-            if (ls.disk_handle[cold_slot] != 0) {
-                spill_arena_->unpin_and_erase(ls.disk_handle[cold_slot]);
-                ls.disk_handle[cold_slot] = 0;
-            }
-            ls.valid[cold_slot] = 0u;
-            ls.disk_committed_once[cold_slot] = 0u;
-            ls.slot_gen[cold_slot] += 1ULL;
-            return false;
-        }
-        return true;
-    }
     evict_to_disk_if_needed_locked(il, cold_slot);
     return true;
 }
@@ -3168,40 +3223,25 @@ bool KvB3ColdPageStore::store_page_v(std::int32_t il,
     const std::uint64_t total_page_bytes = cur_k + new_v;
     const bool spill_active = (spill_arena_ && spill_arena_->enabled() && ram_cap_bytes_ > 0ULL);
     const bool spill_through_kv = spill_active && (total_page_bytes > ram_cap_bytes_);
-    auto rollback_slot_locked = [&]() {
-        if (ls.in_ram[cold_slot]) {
-            const std::uint64_t sz = ls.k_pages[cold_slot].size() + ls.v_pages[cold_slot].size();
-            resident_ram_bytes_ = (resident_ram_bytes_ > sz) ? (resident_ram_bytes_ - sz) : 0ULL;
-            std::vector<std::uint8_t>().swap(ls.k_pages[cold_slot]);
-            std::vector<std::uint8_t>().swap(ls.v_pages[cold_slot]);
-            ls.in_ram[cold_slot] = 0u;
-        }
-        if (ls.disk_handle[cold_slot] != 0 && spill_arena_) {
-            spill_arena_->unpin_and_erase(ls.disk_handle[cold_slot]);
-            ls.disk_handle[cold_slot] = 0;
-        }
-        ls.valid[cold_slot] = 0u;
-        ls.disk_committed_once[cold_slot] = 0u;
-        ls.slot_gen[cold_slot] += 1ULL;
-    };
     if (spill_through_kv) {
-        // Sub-page RAM cap (ram_cap_bytes_ < K+V): evict all other resident pages first, then
-        // encode V and spill the completed K+V blob directly to disk (rolling back if disk is full).
-        const std::uint64_t self_ram = cur_k + prev_v;
-        if (resident_ram_bytes_ > self_ram) {
-            evict_to_disk_down_to_locked(self_ram, il, cold_slot);
+        std::vector<std::uint8_t> new_v_buf;
+        if (v_f32 && ls.v_page_bytes > 0) {
+            new_v_buf.resize(ls.v_page_bytes);
+            kv_b3_encode_rows(v_f32, page_tokens_, ls.n_embd_v_gqa, ls.v_spec, new_v_buf.data());
         }
-        if (resident_ram_bytes_ > self_ram) {
-            // If K had to be reloaded past ram_cap_bytes_, keep RAM cap invariant intact.
+        const bool ok = commit_spill_through_locked(
+            ls, il, cold_slot,
+            ls.k_pages[cold_slot].data(), ls.k_pages[cold_slot].size(),
+            new_v_buf.empty() ? nullptr : new_v_buf.data(), new_v_buf.size());
+        if (!ok) {
             release_over_cap_reload_locked(ls, cold_slot, k_was_reloaded);
-            return false;
         }
-    } else {
-        const std::uint64_t additional = (new_v > prev_v) ? (new_v - prev_v) : 0ULL;
-        if (!ensure_ram_headroom_for_store_locked(additional, il, cold_slot)) {
-            release_over_cap_reload_locked(ls, cold_slot, k_was_reloaded);
-            return false;
-        }
+        return ok;
+    }
+    const std::uint64_t additional = (new_v > prev_v) ? (new_v - prev_v) : 0ULL;
+    if (!ensure_ram_headroom_for_store_locked(additional, il, cold_slot)) {
+        release_over_cap_reload_locked(ls, cold_slot, k_was_reloaded);
+        return false;
     }
     resident_ram_bytes_ = (resident_ram_bytes_ > prev_v) ? (resident_ram_bytes_ - prev_v) : 0ULL;
     if (ls.disk_handle[cold_slot] != 0 && spill_arena_) {
@@ -3220,14 +3260,6 @@ bool KvB3ColdPageStore::store_page_v(std::int32_t il,
     invalidate_host_warm_slot_locked(ls, cold_slot);
     resident_ram_bytes_ += ls.v_pages[cold_slot].size();
     enqueue_fifo_if_spilling_locked(ls, cold_slot);
-    if (spill_through_kv) {
-        evict_to_disk_down_to_locked(ram_cap_bytes_, -1, std::numeric_limits<std::uint32_t>::max());
-        if (resident_ram_bytes_ > ram_cap_bytes_) {
-            rollback_slot_locked();
-            return false;
-        }
-        return true;
-    }
     evict_to_disk_if_needed_locked(il, cold_slot);
     return true;
 }
@@ -3685,7 +3717,21 @@ bool KvB3ColdPageStore::load_page_blob(std::int32_t il,
         return false;
     }
     auto & ls = *it->second;
-    const std::uint64_t needed_bytes = ls.k_page_bytes + ls.v_page_bytes;
+    const std::uint8_t * parsed_k_ptr = nullptr;
+    std::size_t parsed_k_len = 0u;
+    const std::uint8_t * parsed_v_ptr = nullptr;
+    std::size_t parsed_v_len = 0u;
+    if (!parse_slot_blob_view_impl(ls, k_bits_, v_bits_, page_tokens_, blob, blob_size,
+                                   parsed_k_ptr, parsed_k_len, parsed_v_ptr, parsed_v_len)) {
+        return false;
+    }
+    const std::uint64_t needed_bytes = static_cast<std::uint64_t>(parsed_k_len) +
+                                       static_cast<std::uint64_t>(parsed_v_len);
+    const bool spill_active = (spill_arena_ && spill_arena_->enabled() && ram_cap_bytes_ > 0ULL);
+    if (spill_active && needed_bytes > ram_cap_bytes_) {
+        return commit_spill_through_locked(
+            ls, il, cold_slot, parsed_k_ptr, parsed_k_len, parsed_v_ptr, parsed_v_len);
+    }
     const std::uint64_t prev_ram = ls.in_ram[cold_slot]
         ? (ls.k_pages[cold_slot].size() + ls.v_pages[cold_slot].size())
         : 0ULL;
@@ -3705,11 +3751,11 @@ bool KvB3ColdPageStore::load_page_blob(std::int32_t il,
     ls.disk_committed_once[cold_slot] = 0u;
     ls.slot_gen[cold_slot] += 1ULL;
     reap_committed_async_locked();
-    if (!parse_slot_blob_impl(ls, k_bits_, v_bits_, page_tokens_, cold_slot, blob, blob_size)) {
-        ls.valid[cold_slot] = 0u;
-        std::vector<std::uint8_t>().swap(ls.k_pages[cold_slot]);
+    ls.k_pages[cold_slot].assign(parsed_k_ptr, parsed_k_ptr + parsed_k_len);
+    if (parsed_v_len > 0u && parsed_v_ptr != nullptr) {
+        ls.v_pages[cold_slot].assign(parsed_v_ptr, parsed_v_ptr + parsed_v_len);
+    } else {
         std::vector<std::uint8_t>().swap(ls.v_pages[cold_slot]);
-        return false;
     }
     ls.valid[cold_slot] = 1u;
     ls.in_ram[cold_slot] = 1u;
@@ -3717,29 +3763,6 @@ bool KvB3ColdPageStore::load_page_blob(std::int32_t il,
     const std::uint64_t stored_sz = ls.k_pages[cold_slot].size() + ls.v_pages[cold_slot].size();
     resident_ram_bytes_ += stored_sz;
     enqueue_fifo_if_spilling_locked(ls, cold_slot);
-    if (spill_arena_ && spill_arena_->enabled() && ram_cap_bytes_ > 0 && stored_sz > ram_cap_bytes_) {
-        // Zero-resident spill-through mode (e.g. ram_cap_bytes < 1 page): flush this page directly
-        // to disk; if disk is full, roll back admission so resident_ram_bytes_ stays <= ram_cap_bytes_.
-        evict_to_disk_down_to_locked(ram_cap_bytes_, -1, std::numeric_limits<std::uint32_t>::max());
-        if (resident_ram_bytes_ > ram_cap_bytes_) {
-            if (ls.in_ram[cold_slot]) {
-                const std::uint64_t sz = ls.k_pages[cold_slot].size() + ls.v_pages[cold_slot].size();
-                resident_ram_bytes_ = (resident_ram_bytes_ > sz) ? (resident_ram_bytes_ - sz) : 0ULL;
-                std::vector<std::uint8_t>().swap(ls.k_pages[cold_slot]);
-                std::vector<std::uint8_t>().swap(ls.v_pages[cold_slot]);
-                ls.in_ram[cold_slot] = 0u;
-            }
-            if (ls.disk_handle[cold_slot] != 0) {
-                spill_arena_->unpin_and_erase(ls.disk_handle[cold_slot]);
-                ls.disk_handle[cold_slot] = 0;
-            }
-            ls.valid[cold_slot] = 0u;
-            ls.disk_committed_once[cold_slot] = 0u;
-            ls.slot_gen[cold_slot] += 1ULL;
-            return false;
-        }
-        return true;
-    }
     evict_to_disk_if_needed_locked(il, cold_slot);
     return true;
 }

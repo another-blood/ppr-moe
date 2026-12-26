@@ -90,7 +90,7 @@ struct KvSegmentedRecord {
     std::size_t ram_footprint_bytes() const noexcept;
 };
 
-// Lifecycle-decoupled P0 MoE I/O activity probe (fixes P0-02 dangling ctx_tgt UAF).
+// Lifecycle-decoupled P0 MoE I/O activity probe.
 // Caller invokes detach() BEFORE releasing llama_context; detach() synchronizes with any
 // concurrent is_busy() call so the callback can never execute after detach() returns.
 class P0IoProbe {
@@ -146,18 +146,18 @@ struct KvSpillArenaConfig {
     // Safe lifecycle-decoupled P0 MoE I/O probe (optional).
     std::shared_ptr<P0IoProbe> p0_io_probe;
 
-    // Opt 4b: Bounded single background write batch & per-physical-device shared in-flight cap.
+    // Bounded single background write batch & per-physical-device shared in-flight cap.
     // p0_device_ref_path (optional model file path): if non-empty, resolves physical disk identity
     // to distinguish same-disk (shared queue + yield to P0) vs split-disk (independent full quota).
     std::string p0_device_ref_path;
     std::uint64_t max_batch_bytes = 16ULL << 20;           // 16 MiB cap per background pwritev batch (0 = unlimited)
     std::uint64_t max_device_inflight_bytes = 32ULL << 20; // 32 MiB shared in-flight cap per physical disk (0 = unlimited)
     bool share_device_budget = true;
-    // P1-02: Time-bounded recovery probe interval after write_fault_halted_ (default 2s; 0 = disable).
+    // Time-bounded recovery probe interval after write_fault_halted_ (default 2s; 0 = disable).
     // Prevents permanent lockout if the very first spill fails with ENOSPC (0 committed pages on disk)
     // while keeping worst-case retry rate strictly bounded to <= 1 probe per interval.
     std::uint64_t fault_recovery_probe_ms = 2000;
-    // v0.6.8 Stage 2: Optional 4 KiB-aligned O_DIRECT mode for cold KV arena I/O.
+    // Optional 4 KiB-aligned O_DIRECT mode for cold KV arena I/O.
     // Prevents OS page-cache pollution during sustained cold KV spilling/reloading.
     // Automatically falls back to buffered I/O + POSIX_FADV_DONTNEED if the target FS lacks O_DIRECT.
     bool direct_io = false;
@@ -172,7 +172,7 @@ bool parse_kv_spill_direct_io_env(bool default_val = false) noexcept;
 
 // Builds optional KvSpillArenaConfig from single-source ResolvedRuntimeConfig.
 // Returns std::nullopt when kv_disk_dir is empty (default RAM-only, 0 disk I/O).
-// Optional budget_override_bytes lets callers partition the total disk budget across multiple arenas (P2-3).
+// Optional budget_override_bytes lets callers partition the total disk budget across multiple arenas.
 std::optional<KvSpillArenaConfig> build_kv_spill_arena_config(const ResolvedRuntimeConfig & rt,
                                                               std::string model_fingerprint,
                                                               std::uint64_t budget_override_bytes = 0);
@@ -195,24 +195,24 @@ struct KvSpillArenaStats {
     std::uint64_t bytes_read = 0;
     std::uint64_t p0_yields = 0;
     std::uint64_t read_priority_yields = 0;
-    std::uint64_t read_wakeups = 0;             // Opt 4a: writer woken immediately upon read completion
-    std::uint64_t starvation_guard_grants = 0;  // Opt 4a: urgent RAM-release writeback granted under sustained reads
-    double        max_staged_wait_ms = 0.0;     // Opt 4a: max observed wait time of oldest staged entry before write
-    std::string   physical_device_id;           // Opt 4b: resolved physical block device id
-    bool          same_disk_as_p0 = true;       // Opt 4b: true if arena shares physical disk with P0 model (or unknown)
-    std::uint64_t batch_cap_splits = 0;         // Opt 4b: times staged_queue was split to honor max_batch_bytes
-    std::uint64_t device_budget_waits = 0;      // Opt 4b: times writer waited on shared per-device in-flight cap
+    std::uint64_t read_wakeups = 0;             // Writer woken immediately upon read completion
+    std::uint64_t starvation_guard_grants = 0;  // Urgent RAM-release writeback granted under sustained reads
+    double        max_staged_wait_ms = 0.0;     // Max observed wait time of oldest staged entry before write
+    std::string   physical_device_id;           // Resolved physical block device id
+    bool          same_disk_as_p0 = true;       // True if arena shares physical disk with P0 model (or unknown)
+    std::uint64_t batch_cap_splits = 0;         // Times staged_queue was split to honor max_batch_bytes
+    std::uint64_t device_budget_waits = 0;      // Times writer waited on shared per-device in-flight cap
     std::uint64_t entries_evicted = 0;
     std::uint64_t pinned_evict_refusals = 0;
     std::uint64_t corrupt_entries_pruned = 0;
     std::uint64_t checksum_errors = 0;
     std::uint64_t io_errors = 0;
-    int           last_write_errno = 0;         // A3: last errno observed from pwritev writeback failure
-    std::uint64_t write_retry_backoffs = 0;     // A3: transient write failures backed off before retry
-    bool          write_fault_halted = false;   // A3: persistent write fault halted background retry loop
-    bool          direct_io_active = false;     // v0.6.8 Stage 2: true when arena fd uses 4K-aligned O_DIRECT
-    std::size_t   direct_io_align_bytes = 4096; // v0.6.8 Stage 2: probed O_DIRECT alignment granularity
-    std::uint64_t live_direct_bounce_bytes = 0; // P2-3: reserved O_DIRECT write bounce cap counted against staging budget
+    int           last_write_errno = 0;         // Last errno observed from pwritev writeback failure
+    std::uint64_t write_retry_backoffs = 0;     // Transient write failures backed off before retry
+    bool          write_fault_halted = false;   // Persistent write fault halted background retry loop
+    bool          direct_io_active = false;     // True when arena fd uses 4K-aligned O_DIRECT
+    std::size_t   direct_io_align_bytes = 4096; // Probed O_DIRECT alignment granularity
+    std::uint64_t live_direct_bounce_bytes = 0; // Reserved O_DIRECT write bounce cap counted against staging budget
 
     // Live full-scope RAM accounting (staged + in_flight + readback + index)
     std::uint64_t live_staged_bytes = 0;
@@ -293,13 +293,17 @@ public:
     bool is_committed(std::uint64_t entry_id) const noexcept;
 
     // Idempotent deterministic teardown: detaches P0IoProbe, stops & joins writer thread,
-    // and unlinks arena file. MUST be called BEFORE freeing llama_context (fixes P0-02).
+    // and unlinks arena file. MUST be called BEFORE freeing llama_context.
     void stop_and_join() noexcept;
 
     KvSpillArenaStats stats() const;
 
     // Test / fault-injection helper: returns byte offsets of committed extents for an entry.
     std::vector<std::pair<std::uint64_t, std::uint64_t>> debug_entry_byte_ranges(std::uint64_t entry_id) const;
+
+    // Test / fault-injection helper: forces the next `remaining_faults` background writeback runs
+    // to fail with `err_no` (optionally performing a partial/short write first). Pass err_no == 0 to clear.
+    void set_test_write_fault(int err_no, bool simulate_short_write = false, std::uint32_t remaining_faults = 1u) noexcept;
 
 private:
     using HashKey = std::array<std::uint8_t, 32>;
@@ -380,6 +384,9 @@ private:
     std::list<std::uint64_t> lru_order_; // front = MRU, back = LRU (committed entries)
 
     KvSpillArenaStats stats_{};
+    int test_write_fault_errno_ = 0;
+    bool test_write_fault_short_write_ = false;
+    std::uint32_t test_write_fault_remaining_ = 0;
     std::thread writer_thread_;
 };
 
@@ -399,7 +406,7 @@ bool atomic_write_file_coalesced(const std::string & filepath,
                                  std::string * error_out = nullptr,
                                  bool fsync_durable = false);
 
-// Single-open immutable snapshot file reader (fixes P1-05 cross-version restore tearing
+// Single-open immutable snapshot file reader (prevents cross-version restore tearing
 // when a concurrent atomic rename replaces filepath between multiple opens).
 bool read_file_snapshot_single_open(const std::string & filepath,
                                     std::vector<std::uint8_t> & out_bytes,

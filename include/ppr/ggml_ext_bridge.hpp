@@ -2,6 +2,7 @@
 
 #include "ggml-backend.h"
 #include "ggml.h"
+#include "ppr/instance_dispatch.hpp"
 
 #include <array>
 #include <cstddef>
@@ -56,6 +57,153 @@
 #define PPR_GGML_EXT_METAL_TOP_K_ROWS 0
 #endif
 
+// Conditionally include backend headers when corresponding compile-time extensions are enabled
+// so ABI macros are verified directly against real headers (zero hardcoded fallback versions).
+#if PPR_GGML_EXT_HIP_ASYNC_H2D || PPR_GGML_EXT_CUDA_ASYNC_H2D || \
+    PPR_GGML_EXT_HIP_KV_QUANT_WARM || PPR_GGML_EXT_CUDA_KV_QUANT_WARM || \
+    PPR_GGML_EXT_HIP_FATTN_KV_ROWS || PPR_GGML_EXT_HIP_FATTN_BIAS_SCAN_MASK || \
+    PPR_GGML_EXT_HIP_RDNA3_MMVQ
+#include "ggml-cuda.h"
+#endif
+#if PPR_GGML_EXT_VULKAN_ASYNC_H2D || PPR_GGML_EXT_VULKAN_ADRENO_Q4K || \
+    PPR_GGML_EXT_VULKAN_INKLING2_FUSION || PPR_GGML_EXT_VULKAN_KV_QUANT_WARM || \
+    PPR_GGML_EXT_VULKAN_MMID_SMALL_BATCH
+#include "ggml-vulkan.h"
+#endif
+#if PPR_GGML_EXT_VULKAN_MMID_SMALL_BATCH
+#include "ggml-vulkan-ppr-mmid.h"
+#endif
+#if PPR_GGML_EXT_METAL_TOP_K_ROWS
+#include "ggml-metal.h"
+#endif
+
+// Compile-time fail-fast ABI contract checks (and lossless uint8_t bounds check).
+#if PPR_GGML_EXT_COMMON_SCHED
+#if !defined(GGML_PPR_EXT_COMMON_SCHED_ABI) || (GGML_PPR_EXT_COMMON_SCHED_ABI < 1) || (GGML_PPR_EXT_COMMON_SCHED_ABI > 255)
+#error "PPR_GGML_EXT_COMMON_SCHED=ON requires ABI in [1, 255] from ggml-ext/common/sched-hooks.patch"
+#endif
+#define PPR_GGML_EXT_COMMON_SCHED_ABI_VAL GGML_PPR_EXT_COMMON_SCHED_ABI
+#else
+#define PPR_GGML_EXT_COMMON_SCHED_ABI_VAL 0
+#endif
+
+#if PPR_GGML_EXT_HIP_ASYNC_H2D
+#if !defined(GGML_PPR_EXT_HIP_ASYNC_H2D_ABI) || (GGML_PPR_EXT_HIP_ASYNC_H2D_ABI < 2) || (GGML_PPR_EXT_HIP_ASYNC_H2D_ABI > 255)
+#error "PPR_GGML_EXT_HIP_ASYNC_H2D=ON requires ABI in [2, 255] from ggml-ext/backends/hip/sched-async-h2d.patch"
+#endif
+#define PPR_GGML_EXT_HIP_ASYNC_H2D_ABI_VAL GGML_PPR_EXT_HIP_ASYNC_H2D_ABI
+#else
+#define PPR_GGML_EXT_HIP_ASYNC_H2D_ABI_VAL 0
+#endif
+
+#if PPR_GGML_EXT_CUDA_ASYNC_H2D
+#if !defined(GGML_PPR_EXT_CUDA_ASYNC_H2D_ABI) || (GGML_PPR_EXT_CUDA_ASYNC_H2D_ABI < 2) || (GGML_PPR_EXT_CUDA_ASYNC_H2D_ABI > 255)
+#error "PPR_GGML_EXT_CUDA_ASYNC_H2D=ON requires ABI in [2, 255] from ggml-ext/backends/cuda/sched-async-h2d.patch"
+#endif
+#define PPR_GGML_EXT_CUDA_ASYNC_H2D_ABI_VAL GGML_PPR_EXT_CUDA_ASYNC_H2D_ABI
+#else
+#define PPR_GGML_EXT_CUDA_ASYNC_H2D_ABI_VAL 0
+#endif
+
+#if PPR_GGML_EXT_VULKAN_ASYNC_H2D
+#if !defined(GGML_PPR_EXT_VULKAN_ASYNC_H2D_ABI) || (GGML_PPR_EXT_VULKAN_ASYNC_H2D_ABI < 2) || (GGML_PPR_EXT_VULKAN_ASYNC_H2D_ABI > 255)
+#error "PPR_GGML_EXT_VULKAN_ASYNC_H2D=ON requires ABI in [2, 255] from ggml-ext/backends/vulkan/sched-async-h2d.patch"
+#endif
+#define PPR_GGML_EXT_VULKAN_ASYNC_H2D_ABI_VAL GGML_PPR_EXT_VULKAN_ASYNC_H2D_ABI
+#else
+#define PPR_GGML_EXT_VULKAN_ASYNC_H2D_ABI_VAL 0
+#endif
+
+#if PPR_GGML_EXT_VULKAN_ADRENO_Q4K
+#if !defined(GGML_PPR_EXT_VULKAN_ADRENO_Q4K_ABI) || (GGML_PPR_EXT_VULKAN_ADRENO_Q4K_ABI < 2) || (GGML_PPR_EXT_VULKAN_ADRENO_Q4K_ABI > 255)
+#error "PPR_GGML_EXT_VULKAN_ADRENO_Q4K=ON requires ABI in [2, 255] from ggml-ext/backends/vulkan/adreno-q4k.patch"
+#endif
+#define PPR_GGML_EXT_VULKAN_ADRENO_Q4K_ABI_VAL GGML_PPR_EXT_VULKAN_ADRENO_Q4K_ABI
+#else
+#define PPR_GGML_EXT_VULKAN_ADRENO_Q4K_ABI_VAL 0
+#endif
+
+#if PPR_GGML_EXT_VULKAN_INKLING2_FUSION
+#if !defined(GGML_PPR_EXT_VULKAN_INKLING2_FUSION_ABI) || (GGML_PPR_EXT_VULKAN_INKLING2_FUSION_ABI < 2) || (GGML_PPR_EXT_VULKAN_INKLING2_FUSION_ABI > 255)
+#error "PPR_GGML_EXT_VULKAN_INKLING2_FUSION=ON requires ABI in [2, 255] from ggml-ext/backends/vulkan/inkling2-fusion.patch"
+#endif
+#define PPR_GGML_EXT_VULKAN_INKLING2_FUSION_ABI_VAL GGML_PPR_EXT_VULKAN_INKLING2_FUSION_ABI
+#else
+#define PPR_GGML_EXT_VULKAN_INKLING2_FUSION_ABI_VAL 0
+#endif
+
+#if PPR_GGML_EXT_VULKAN_KV_QUANT_WARM
+#if !defined(GGML_PPR_EXT_VULKAN_KV_QUANT_WARM_ABI) || (GGML_PPR_EXT_VULKAN_KV_QUANT_WARM_ABI < 1) || (GGML_PPR_EXT_VULKAN_KV_QUANT_WARM_ABI > 255)
+#error "PPR_GGML_EXT_VULKAN_KV_QUANT_WARM=ON requires ABI in [1, 255] from ggml-ext/backends/vulkan/kv-quant-warm.patch"
+#endif
+#define PPR_GGML_EXT_VULKAN_KV_QUANT_WARM_ABI_VAL GGML_PPR_EXT_VULKAN_KV_QUANT_WARM_ABI
+#else
+#define PPR_GGML_EXT_VULKAN_KV_QUANT_WARM_ABI_VAL 0
+#endif
+
+#if PPR_GGML_EXT_VULKAN_MMID_SMALL_BATCH
+#if !defined(GGML_PPR_EXT_VULKAN_MMID_SMALL_BATCH_ABI) || (GGML_PPR_EXT_VULKAN_MMID_SMALL_BATCH_ABI < 2) || (GGML_PPR_EXT_VULKAN_MMID_SMALL_BATCH_ABI > 255)
+#error "PPR_GGML_EXT_VULKAN_MMID_SMALL_BATCH=ON requires ABI in [2, 255] from ggml-ext/backends/vulkan/mmid-small-batch.patch"
+#endif
+#define PPR_GGML_EXT_VULKAN_MMID_SMALL_BATCH_ABI_VAL GGML_PPR_EXT_VULKAN_MMID_SMALL_BATCH_ABI
+#else
+#define PPR_GGML_EXT_VULKAN_MMID_SMALL_BATCH_ABI_VAL 0
+#endif
+
+#if PPR_GGML_EXT_HIP_KV_QUANT_WARM
+#if !defined(GGML_PPR_EXT_HIP_KV_QUANT_WARM_ABI) || (GGML_PPR_EXT_HIP_KV_QUANT_WARM_ABI < 2) || (GGML_PPR_EXT_HIP_KV_QUANT_WARM_ABI > 255)
+#error "PPR_GGML_EXT_HIP_KV_QUANT_WARM=ON requires ABI in [2, 255] from ggml-ext/backends/hip/kv-quant-warm.patch"
+#endif
+#define PPR_GGML_EXT_HIP_KV_QUANT_WARM_ABI_VAL GGML_PPR_EXT_HIP_KV_QUANT_WARM_ABI
+#else
+#define PPR_GGML_EXT_HIP_KV_QUANT_WARM_ABI_VAL 0
+#endif
+
+#if PPR_GGML_EXT_CUDA_KV_QUANT_WARM
+#if !defined(GGML_PPR_EXT_CUDA_KV_QUANT_WARM_ABI) || (GGML_PPR_EXT_CUDA_KV_QUANT_WARM_ABI < 2) || (GGML_PPR_EXT_CUDA_KV_QUANT_WARM_ABI > 255)
+#error "PPR_GGML_EXT_CUDA_KV_QUANT_WARM=ON requires ABI in [2, 255] from ggml-ext/backends/cuda/kv-quant-warm.patch"
+#endif
+#define PPR_GGML_EXT_CUDA_KV_QUANT_WARM_ABI_VAL GGML_PPR_EXT_CUDA_KV_QUANT_WARM_ABI
+#else
+#define PPR_GGML_EXT_CUDA_KV_QUANT_WARM_ABI_VAL 0
+#endif
+
+#if PPR_GGML_EXT_HIP_FATTN_KV_ROWS
+#if !defined(GGML_PPR_EXT_HIP_FATTN_KV_ROWS_ABI) || (GGML_PPR_EXT_HIP_FATTN_KV_ROWS_ABI < 1) || (GGML_PPR_EXT_HIP_FATTN_KV_ROWS_ABI > 255)
+#error "PPR_GGML_EXT_HIP_FATTN_KV_ROWS=ON requires ABI in [1, 255] from ggml-ext/backends/hip/fattn-kv-rows.patch"
+#endif
+#define PPR_GGML_EXT_HIP_FATTN_KV_ROWS_ABI_VAL GGML_PPR_EXT_HIP_FATTN_KV_ROWS_ABI
+#else
+#define PPR_GGML_EXT_HIP_FATTN_KV_ROWS_ABI_VAL 0
+#endif
+
+#if PPR_GGML_EXT_HIP_FATTN_BIAS_SCAN_MASK
+#if !defined(GGML_PPR_EXT_HIP_FATTN_BIAS_SCAN_MASK_ABI) || (GGML_PPR_EXT_HIP_FATTN_BIAS_SCAN_MASK_ABI < 1) || (GGML_PPR_EXT_HIP_FATTN_BIAS_SCAN_MASK_ABI > 255)
+#error "PPR_GGML_EXT_HIP_FATTN_BIAS_SCAN_MASK=ON requires ABI in [1, 255] from ggml-ext/backends/hip/fattn-bias-scan-mask.patch"
+#endif
+#define PPR_GGML_EXT_HIP_FATTN_BIAS_SCAN_MASK_ABI_VAL GGML_PPR_EXT_HIP_FATTN_BIAS_SCAN_MASK_ABI
+#else
+#define PPR_GGML_EXT_HIP_FATTN_BIAS_SCAN_MASK_ABI_VAL 0
+#endif
+
+#if PPR_GGML_EXT_HIP_RDNA3_MMVQ
+#if !defined(GGML_PPR_EXT_HIP_RDNA3_MMVQ_ABI) || (GGML_PPR_EXT_HIP_RDNA3_MMVQ_ABI < 2) || (GGML_PPR_EXT_HIP_RDNA3_MMVQ_ABI > 255)
+#error "PPR_GGML_EXT_HIP_RDNA3_MMVQ=ON requires ABI in [2, 255] from ggml-ext/backends/hip/rdna3-mmvq.patch"
+#endif
+#define PPR_GGML_EXT_HIP_RDNA3_MMVQ_ABI_VAL GGML_PPR_EXT_HIP_RDNA3_MMVQ_ABI
+#else
+#define PPR_GGML_EXT_HIP_RDNA3_MMVQ_ABI_VAL 0
+#endif
+
+#if PPR_GGML_EXT_METAL_TOP_K_ROWS
+#if !defined(GGML_PPR_EXT_METAL_TOP_K_ROWS_ABI) || (GGML_PPR_EXT_METAL_TOP_K_ROWS_ABI < 1) || (GGML_PPR_EXT_METAL_TOP_K_ROWS_ABI > 255)
+#error "PPR_GGML_EXT_METAL_TOP_K_ROWS=ON requires ABI in [1, 255] from ggml-ext/backends/metal/top-k-rows.patch"
+#endif
+#define PPR_GGML_EXT_METAL_TOP_K_ROWS_ABI_VAL GGML_PPR_EXT_METAL_TOP_K_ROWS_ABI
+#else
+#define PPR_GGML_EXT_METAL_TOP_K_ROWS_ABI_VAL 0
+#endif
+
 namespace ppr::ggml_ext {
 
 struct CompileTimeCaps {
@@ -88,6 +236,23 @@ struct CompileTimeCaps {
     }
 };
 
+struct CompileTimeAbiVersions {
+    std::uint8_t common_sched;
+    std::uint8_t hip_async_h2d;
+    std::uint8_t cuda_async_h2d;
+    std::uint8_t vulkan_async_h2d;
+    std::uint8_t vulkan_adreno_q4k;
+    std::uint8_t vulkan_inkling2_fusion;
+    std::uint8_t vulkan_kv_quant_warm;
+    std::uint8_t vulkan_mmid_small_batch;
+    std::uint8_t hip_kv_quant_warm;
+    std::uint8_t cuda_kv_quant_warm;
+    std::uint8_t hip_fattn_kv_rows;
+    std::uint8_t hip_fattn_bias_scan_mask;
+    std::uint8_t hip_rdna3_mmvq;
+    std::uint8_t metal_top_k_rows;
+};
+
 inline constexpr CompileTimeCaps kCaps = {
     PPR_GGML_EXT_COMMON_SCHED != 0,
     PPR_GGML_EXT_HIP_ASYNC_H2D != 0,
@@ -104,6 +269,38 @@ inline constexpr CompileTimeCaps kCaps = {
     PPR_GGML_EXT_HIP_RDNA3_MMVQ != 0,
     PPR_GGML_EXT_METAL_TOP_K_ROWS != 0,
 };
+
+inline constexpr CompileTimeAbiVersions kAbiVersions = {
+    static_cast<std::uint8_t>(PPR_GGML_EXT_COMMON_SCHED_ABI_VAL),
+    static_cast<std::uint8_t>(PPR_GGML_EXT_HIP_ASYNC_H2D_ABI_VAL),
+    static_cast<std::uint8_t>(PPR_GGML_EXT_CUDA_ASYNC_H2D_ABI_VAL),
+    static_cast<std::uint8_t>(PPR_GGML_EXT_VULKAN_ASYNC_H2D_ABI_VAL),
+    static_cast<std::uint8_t>(PPR_GGML_EXT_VULKAN_ADRENO_Q4K_ABI_VAL),
+    static_cast<std::uint8_t>(PPR_GGML_EXT_VULKAN_INKLING2_FUSION_ABI_VAL),
+    static_cast<std::uint8_t>(PPR_GGML_EXT_VULKAN_KV_QUANT_WARM_ABI_VAL),
+    static_cast<std::uint8_t>(PPR_GGML_EXT_VULKAN_MMID_SMALL_BATCH_ABI_VAL),
+    static_cast<std::uint8_t>(PPR_GGML_EXT_HIP_KV_QUANT_WARM_ABI_VAL),
+    static_cast<std::uint8_t>(PPR_GGML_EXT_CUDA_KV_QUANT_WARM_ABI_VAL),
+    static_cast<std::uint8_t>(PPR_GGML_EXT_HIP_FATTN_KV_ROWS_ABI_VAL),
+    static_cast<std::uint8_t>(PPR_GGML_EXT_HIP_FATTN_BIAS_SCAN_MASK_ABI_VAL),
+    static_cast<std::uint8_t>(PPR_GGML_EXT_HIP_RDNA3_MMVQ_ABI_VAL),
+    static_cast<std::uint8_t>(PPR_GGML_EXT_METAL_TOP_K_ROWS_ABI_VAL),
+};
+
+#undef PPR_GGML_EXT_COMMON_SCHED_ABI_VAL
+#undef PPR_GGML_EXT_HIP_ASYNC_H2D_ABI_VAL
+#undef PPR_GGML_EXT_CUDA_ASYNC_H2D_ABI_VAL
+#undef PPR_GGML_EXT_VULKAN_ASYNC_H2D_ABI_VAL
+#undef PPR_GGML_EXT_VULKAN_ADRENO_Q4K_ABI_VAL
+#undef PPR_GGML_EXT_VULKAN_INKLING2_FUSION_ABI_VAL
+#undef PPR_GGML_EXT_VULKAN_KV_QUANT_WARM_ABI_VAL
+#undef PPR_GGML_EXT_VULKAN_MMID_SMALL_BATCH_ABI_VAL
+#undef PPR_GGML_EXT_HIP_KV_QUANT_WARM_ABI_VAL
+#undef PPR_GGML_EXT_CUDA_KV_QUANT_WARM_ABI_VAL
+#undef PPR_GGML_EXT_HIP_FATTN_KV_ROWS_ABI_VAL
+#undef PPR_GGML_EXT_HIP_FATTN_BIAS_SCAN_MASK_ABI_VAL
+#undef PPR_GGML_EXT_HIP_RDNA3_MMVQ_ABI_VAL
+#undef PPR_GGML_EXT_METAL_TOP_K_ROWS_ABI_VAL
 
 // Returns "core-0diff" when all compile-time ggml extensions are disabled, or a stable
 // comma-separated identifier of active compile-time extensions.
@@ -246,10 +443,20 @@ struct TransferBridge {
     static std::uint64_t device_event_timing_end_ns(ggml_backend_t backend) noexcept;
 };
 
-// Seam 3: Backend operator capability bridge (per-backend ops).
+// Seam 3: Backend operator capability and per-instance kernel tuning bridge (per-backend ops).
 struct OpBridge {
     static bool supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) noexcept;
     static bool supports_kv_quant_warm(ggml_backend_dev_t dev) noexcept;
+
+    // Returns the bitmask of ppr::KernelTuningFlag bits compiled into this binary for `backend`.
+    static std::uint32_t compiled_tuning_mask(ggml_backend_t backend) noexcept;
+
+    // Freezes per-instance kernel tuning flags onto `backend` (no-op for unpatched/unrelated backends).
+    // Hardware correctness fixes remain unconditionally active regardless of `tuning_flags`.
+    static void bind_backend_tuning(ggml_backend_t backend, std::uint32_t tuning_flags) noexcept;
+
+    // Reads back active per-instance kernel tuning flags directly from `backend`.
+    static std::uint32_t query_backend_tuning(ggml_backend_t backend) noexcept;
 };
 
 } // namespace ppr::ggml_ext

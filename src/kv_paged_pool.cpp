@@ -214,6 +214,44 @@ KvPagedPool::KvPagedPool(KvPagedPoolConfig cfg) : cfg_(cfg) {
         cold_slot_epochs_.assign(total_pages_, 1ULL);
         init_free_stack(cold_free_slots_, total_pages_);
     }
+
+    if (cfg_.b3_warm_pages == 0u) {
+        warm_gather_ops_ = make_builtin_kv_warm_gather_ops("warm_none");
+    } else if (!cfg_.b3_warm_lag1) {
+        warm_gather_ops_ = make_builtin_kv_warm_gather_ops("warm_host_s2a");
+    } else if (cfg_.b3_warm_dtype == KvB3WarmDtype::quant_ext) {
+        warm_gather_ops_ = make_builtin_kv_warm_gather_ops("warm_gpu_quant_ext_fused");
+    } else {
+        warm_gather_ops_ = make_builtin_kv_warm_gather_ops("warm_gpu_f16_q8_lag1");
+    }
+}
+
+bool KvPagedPool::bind_and_freeze_warm_gather_ops(bool quant_ext_active) noexcept {
+    if (warm_gather_ops_frozen_) {
+        return false;
+    }
+    if (cfg_.b3_warm_pages == 0u) {
+        warm_gather_ops_ = make_builtin_kv_warm_gather_ops("warm_none");
+    } else if (!cfg_.b3_warm_lag1) {
+        warm_gather_ops_ = make_builtin_kv_warm_gather_ops("warm_host_s2a");
+    } else if (quant_ext_active) {
+        warm_gather_ops_ = make_builtin_kv_warm_gather_ops("warm_gpu_quant_ext_fused");
+    } else {
+        warm_gather_ops_ = make_builtin_kv_warm_gather_ops("warm_gpu_f16_q8_lag1");
+    }
+    warm_gather_ops_frozen_ = true;
+    return true;
+}
+
+bool KvPagedPool::bind_test_warm_gather_ops(const KvWarmGatherOps & ops, bool freeze) noexcept {
+    if (warm_gather_ops_frozen_) {
+        return false;
+    }
+    warm_gather_ops_ = ops;
+    if (freeze) {
+        warm_gather_ops_frozen_ = true;
+    }
+    return true;
 }
 
 std::optional<std::uint32_t> KvPagedPool::alloc_phys_slot_locked() {
@@ -240,7 +278,7 @@ std::optional<std::uint32_t> KvPagedPool::alloc_cold_slot_locked() {
     const std::uint32_t slot = cold_free_slots_.back();
     cold_free_slots_.pop_back();
     cold_slot_epochs_[slot] += 1ULL;
-    // Project Review Round 2 P1-1: Cancel any stale deferred reclaim record for this physical
+    // Cancel any stale deferred reclaim record for this physical
     // cold slot before reassigning it to a new page, preventing later seq_rm/seq_keep drains
     // from wiping the newly committed cold slot.
     if (!reclaimed_cold_slots_.empty()) {

@@ -61,6 +61,157 @@ struct DesktopEnvironmentProbe {
 
 DesktopEnvironmentProbe probe_desktop_environment() noexcept;
 
+// Per-device 3-state display/render activity probe state.
+// Unknown is ALWAYS conservatively protected unless authorized by a trusted policy.
+enum class DisplayProbeState : std::uint8_t {
+    Active            = 0,
+    ConfirmedHeadless = 1,
+    Unknown           = 2,
+};
+
+const char * display_probe_state_name(DisplayProbeState state) noexcept;
+
+// Canonicalizes a stable physical device identifier (e.g. bare "0000:03:00.0" or "03:00.0" -> "pci:0000:03:00.0").
+std::string canonicalize_stable_device_id(std::string_view raw_id);
+bool stable_device_ids_match(std::string_view lhs, std::string_view rhs) noexcept;
+
+struct DeviceDisplayProbe {
+    std::string       stable_device_id;
+    std::int32_t      logical_device_idx = -1;
+    std::uint32_t     mem_pool_id = 0;
+    DisplayProbeState display_state = DisplayProbeState::Unknown;
+    bool              has_display_output_evidence = false;
+    bool              has_render_activity_evidence = false;
+    bool              is_wsl2_dxg = false;
+    bool              is_tcc_mode = false;
+    bool              is_session0_unavailable = false;
+    std::uint64_t     probe_timestamp_ns = 0;
+    std::string       probe_reason = "unprobed_unknown";
+    std::optional<std::uint64_t> os_api_avail_cap_bytes;
+    bool              drm_vram_telemetry_available = false;
+    std::uint64_t     drm_vram_used_bytes = 0;
+    std::uint64_t     drm_vram_total_bytes = 0;
+    std::uint64_t     lmkd_pressure_reserve_bytes = 0;
+
+    bool requires_default_protection() const noexcept {
+        return display_state != DisplayProbeState::ConfirmedHeadless;
+    }
+
+    std::string json() const;
+};
+
+enum class LinuxRenderActivityProof : std::uint8_t {
+    Unproven      = 0,
+    ConfirmedIdle = 1,
+    ActiveRender  = 2,
+};
+
+struct LinuxDrmProbeOptions {
+    std::string drm_root = "/sys/class/drm";
+    std::string dri_debug_root = "/sys/kernel/debug/dri";
+    std::string wsl2_dxg_path = "/dev/dxg";
+    std::optional<bool> env_gui_present;
+    std::optional<bool> compositor_socket_present;
+    std::optional<LinuxRenderActivityProof> render_activity_override;
+};
+
+// Linux per-device DRM display probe bound strictly via PCI_SLOT_NAME in cardN/device/uevent.
+// Never assumes card0 or logical device 0 is the primary display.
+DeviceDisplayProbe probe_linux_device_display_in_root(
+    const std::string & pci_bus_id,
+    const LinuxDrmProbeOptions & opts = {},
+    std::int32_t logical_device_idx = -1,
+    std::uint32_t mem_pool_id = 0) noexcept;
+
+struct MacosMetalProbeInput {
+    std::uint64_t registry_id = 0;
+    bool          display_attachment_known = true; // False when live probe could not prove display attachment -> Unknown
+    bool          is_headless = false; // MTLDevice.isHeadless (display attachment only; never waives UMA OS floor)
+    std::optional<bool> has_gui_session;
+    std::uint64_t recommended_max_working_set_bytes = 0;
+    std::uint64_t current_allocated_bytes = 0;
+    // Fixed Metal engine backend already computes sat_sub(recommendedMaxWorkingSetSize, currentAllocatedSize).
+    // Keep true when consuming engine-reported free bytes to guarantee single subtraction.
+    bool          engine_already_subtracted_allocated = true;
+    std::uint64_t engine_reported_free_bytes = 0;
+    std::uint64_t host_avail_bytes = 0;
+    bool          host_avail_known = false;
+};
+
+DeviceDisplayProbe evaluate_macos_device_display(
+    const MacosMetalProbeInput & in,
+    std::int32_t logical_device_idx = -1,
+    std::uint32_t mem_pool_id = 0) noexcept;
+
+struct WindowsDxgiProbeInput {
+    std::uint32_t luid_high = 0;
+    std::uint32_t luid_low = 0;
+    std::uint32_t adapter_index = 0;
+    std::uint32_t node_index = 0;
+    bool          non_local_segment = false;
+    bool          is_tcc_mode = false;
+    bool          session0_enum_outputs_unavailable = false;
+    bool          enum_outputs_succeeded = false;
+    bool          any_output_attached_to_desktop = false; // DXGI_OUTPUT_DESC::AttachedToDesktop
+    bool          has_render_activity_evidence = false;
+    bool          confirmed_no_render = false;
+    bool          dxgi_query_ok = false; // IDXGIAdapter3::QueryVideoMemoryInfo succeeded
+    std::uint64_t dxgi_budget_bytes = 0;
+    std::uint64_t dxgi_current_usage_bytes = 0;
+};
+
+DeviceDisplayProbe evaluate_windows_device_display(
+    const WindowsDxgiProbeInput & in,
+    std::int32_t logical_device_idx = -1,
+    std::uint32_t mem_pool_id = 0) noexcept;
+
+struct AndroidMobileProbeInput {
+    std::string   device_tag;
+    bool          adb_shell_restricted = true;
+    bool          surfaceflinger_known_active = true;
+    std::uint64_t lmkd_pressure_reserve_bytes = 0;
+};
+
+DeviceDisplayProbe evaluate_android_device_display(
+    const AndroidMobileProbeInput & in,
+    std::int32_t logical_device_idx = -1,
+    std::uint32_t mem_pool_id = 0) noexcept;
+
+// Computes additional conservative lmkd pressure reserve bytes from Android MemTotal/MemAvailable
+// and optional Linux PSI (/proc/pressure/memory) averages (0 when memory pressure is benign).
+std::uint64_t compute_android_lmkd_pressure_reserve(
+    std::uint64_t mem_total_bytes,
+    std::uint64_t mem_avail_bytes,
+    double psi_some_avg10 = 0.0,
+    double psi_full_avg10 = 0.0) noexcept;
+
+// Live OS probe for Android LMKD pressure reserve bytes (returns 0 on non-Android platforms).
+std::uint64_t probe_live_android_lmkd_pressure_reserve_bytes() noexcept;
+
+struct CgroupV2LevelBound {
+    std::uint64_t limit_bytes = 0;
+    std::uint64_t effective_used_bytes = 0;
+    std::uint64_t avail_bytes = 0;
+};
+
+struct CgroupV2MemoryReading {
+    bool                         observed = false;
+    bool                         missing_current_at_limited_level = false;
+    std::optional<std::uint64_t> limit_bytes;
+    std::optional<std::uint64_t> current_bytes;
+    std::optional<std::uint64_t> inactive_file_bytes;
+    std::optional<std::uint64_t> incremental_avail_bytes;
+    std::vector<CgroupV2LevelBound> limited_levels;
+};
+
+// Walks rel_group_path up to mount_root computing container incremental available RAM
+// from cgroup v2 memory.max, memory.current, and memory.stat (inactive_file).
+CgroupV2MemoryReading probe_cgroup_v2_memory_in_root(
+    const std::string & mount_root,
+    const std::string & rel_group_path) noexcept;
+
+CgroupV2MemoryReading probe_live_cgroup_v2_memory() noexcept;
+
 struct ResolvedDesktopVramGuard {
     DesktopVramGuardMode requested_mode = DesktopVramGuardMode::auto_detect;
     DesktopEnvironmentProbe probe;
@@ -75,6 +226,11 @@ struct ResolvedDesktopVramGuard {
 ResolvedDesktopVramGuard resolve_desktop_vram_guard(
     DesktopVramGuardMode mode,
     const DesktopEnvironmentProbe & probe,
+    std::uint64_t custom_headroom_bytes = 0);
+
+ResolvedDesktopVramGuard resolve_device_desktop_vram_guard(
+    DesktopVramGuardMode mode,
+    const DeviceDisplayProbe & dev_probe,
     std::uint64_t custom_headroom_bytes = 0);
 
 // Parses optional PPR_DESKTOP_VRAM_MAX_PCT (valid range [50.0, 99.5]; 0.0 if unset/off/auto/invalid).
@@ -231,10 +387,18 @@ struct DeviceInfo {
     std::uint64_t free_vram_bytes = 0;
     std::uint64_t max_chunk_bytes = kDefaultMaxDeviceChunkBytes;
     bool discrete_gpu = true;
+    bool is_tcc_mode = false;
     bool supports_timeline_fence = true;
     bool supports_host_cached_d2h = true;
     DeviceTopologyClass topology = DeviceTopologyClass::unknown;
 };
+
+// Platform-dispatched per-device 3-state display probe (Linux / macOS / Windows / Android).
+// Never assumes logical_device_idx == 0 is the primary display device.
+DeviceDisplayProbe probe_device_display_for_device_info(
+    const DeviceInfo & info,
+    std::int32_t logical_device_idx = -1,
+    std::uint32_t mem_pool_id = 0) noexcept;
 
 // Opaque chunk handle for <= max_chunk_bytes device-local storage.
 // On HIP/CUDA, base_ptr is a device pointer; on Vulkan it may be a mapped/opaque

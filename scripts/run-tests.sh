@@ -123,6 +123,19 @@ run_sanitizer_mode() {
         "$project/src/slot_pool.cpp"
         "$project/src/runtime_config.cpp"
         "$project/src/startup_capacity.cpp"
+        "$project/src/execution_facts.cpp"
+        "$project/src/execution_ledger.cpp"
+        "$project/src/instance_dispatch.cpp"
+        "$project/src/pass_registry.cpp"
+        "$project/src/toml_config.cpp"
+        "$project/src/rule_engine.cpp"
+        "$project/src/pass_planner.cpp"
+        "$project/src/pass_composition.cpp"
+        "$project/src/action_contracts.cpp"
+        "$project/src/pass_joint_solver.cpp"
+        "$project/src/hot_switch_controller.cpp"
+        "$project/src/runtime_coordinator.cpp"
+        "$project/src/desktop_budget.cpp"
         "$project/src/io_uring_ring.cpp"
         "$project/src/batch_io_uring.cpp"
         "$project/src/device_backend.cpp"
@@ -146,6 +159,36 @@ run_sanitizer_mode() {
     )
     local inc=(-I"$project/include" -I"$src_dir/ggml/include"
                -DPPR_SOURCE_DIR="\"$project\"")
+    local build_commit build_tree build_patch_sha
+    build_commit=$(awk -F= '/^PPR_ENGINE_COMMIT:/{print $2; exit}' "$build_dir/CMakeCache.txt")
+    build_tree=$(awk -F= '/^PPR_ENGINE_TREE:/{print $2; exit}' "$build_dir/CMakeCache.txt")
+    build_patch_sha=$(awk -F= '/^PPR_ADAPTER_PATCH_SHA256:/{print $2; exit}' "$build_dir/CMakeCache.txt")
+    inc+=("-DPPR_BUILD_ENGINE_COMMIT=\"$build_commit\""
+          "-DPPR_BUILD_ENGINE_TREE=\"$build_tree\""
+          "-DPPR_BUILD_ADAPTER_PATCH_SHA256=\"$build_patch_sha\"")
+    local ext_flag ext_val
+    for ext_flag in \
+        PPR_GGML_EXT_COMMON_SCHED \
+        PPR_GGML_EXT_HIP_ASYNC_H2D \
+        PPR_GGML_EXT_CUDA_ASYNC_H2D \
+        PPR_GGML_EXT_VULKAN_ASYNC_H2D \
+        PPR_GGML_EXT_VULKAN_ADRENO_Q4K \
+        PPR_GGML_EXT_VULKAN_INKLING2_FUSION \
+        PPR_GGML_EXT_VULKAN_KV_QUANT_WARM \
+        PPR_GGML_EXT_VULKAN_MMID_SMALL_BATCH \
+        PPR_GGML_EXT_HIP_KV_QUANT_WARM \
+        PPR_GGML_EXT_CUDA_KV_QUANT_WARM \
+        PPR_GGML_EXT_HIP_FATTN_KV_ROWS \
+        PPR_GGML_EXT_HIP_FATTN_BIAS_SCAN_MASK \
+        PPR_GGML_EXT_HIP_RDNA3_MMVQ \
+        PPR_GGML_EXT_METAL_TOP_K_ROWS; do
+        ext_val=$(awk -F= -v k="$ext_flag" '$1 ~ ("^" k ":") {print $2; exit}' "$build_dir/CMakeCache.txt")
+        if [[ "$ext_val" == "ON" || "$ext_val" == "1" || "$ext_val" == "TRUE" ]]; then
+            inc+=("-D${ext_flag}=1")
+        else
+            inc+=("-D${ext_flag}=0")
+        fi
+    done
     local objs=()
     local pids=()
     for s in "${srcs[@]}"; do

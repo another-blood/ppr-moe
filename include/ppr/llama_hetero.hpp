@@ -4,6 +4,7 @@
 #include "ppr/device_slot_pool.hpp"
 #include "ppr/elastic_kv_tail.hpp"
 #include "ppr/hotspot_profile.hpp"
+#include "ppr/instance_dispatch.hpp"
 #include "ppr/spec_adaptive_draft.hpp"
 #include "ppr/expert_buffer.hpp"
 #include "ppr/expert_source.hpp"
@@ -242,6 +243,16 @@ struct HeteroExpertConfig {
     // Decode-step cooldown after CS eviction preventing immediate ping-pong re-promotion
     // (applies only to optional P2 promotion; bypassed on mandatory GPU demand!).
     std::uint64_t vram_evict_cooldown_steps = 4;
+    // Explicit activation flags for non-Cold-CPU freq_2q anti-thrashing controls
+    // (false preserves baseline behavior when parameters remain at defaults).
+    bool freq2q_promo_hysteresis_explicit = false;
+    bool freq2q_evict_cooldown_explicit = false;
+    bool freq2q_promo_grace_explicit = false;
+    bool freq2q_max_promo_per_layer_explicit = false;
+    // When true, Prefill misses load into Probation for mandatory compute without promoting
+    // into or demoting existing Decode Protected slots.
+    bool prefill_protect_decode_hot = false;
+    bool prefill_protect_decode_hot_explicit = false;
     // Enable HS Cold/Warm 2Q tiering + exclusive-leaning CS demotion/promotion hints under Cold-CPU.
     bool hs_cold_warm_tiering = true;
     // Enable heuristic L+1 lookahead pre-staging (Type 3 opt-in, default false).
@@ -254,6 +265,10 @@ struct HeteroExpertConfig {
     bool defer_allocation = false;
     // Promote layers that fit net VRAM budget to native direct GPU tensors.
     bool enable_resident_layers = true;
+    // Explicit paged floor percentage override (0 = auto, [20..95] = manual floor).
+    std::uint32_t explicit_paged_floor_pct = 0;
+    // Effective microbatch size used for paged working-set estimation (0 = topology default).
+    std::uint32_t effective_ubatch = 512;
     // Read back lightweight route IDs on resident layers when route_observer is set.
     bool resident_route_observation = true;
     // Automatically clamp microbatch size in llama_context::decode() to safe paged slot cap.
@@ -294,9 +309,13 @@ struct HeteroExpertConfig {
     std::uint64_t extra_vram_reserve_bytes = 0;
     // Target device index for extra_vram_reserve_bytes (-1 = none/CPU-only draft, >= 0 = GPU device index).
     std::int32_t extra_vram_reserve_device = 0;
+    // Optional per-instance dual-branch async H2D override (nullopt = resolve from config / PPR_ASYNC_DUAL_BRANCH).
+    std::optional<AsyncOverlapMode> async_dual_branch;
     // v0.6.2 Step 5b: dGPU Vulkan dynamic async_h2d miss_bytes threshold (default 16 MiB).
     // 0 = always use transfer_queue; >0 = route small Host-RAM misses inline on compute_queue.
     std::uint64_t vk_async_h2d_min_bytes = 16ULL << 20;
+    // Optional frozen per-instance resolved runtime config (prevents cross-instance global reads).
+    std::optional<ResolvedRuntimeConfig> resolved_runtime_config;
 };
 
 // Pure per-layer routing policy for dynamic async_h2d (v0.6.2 Step 5b).
@@ -332,6 +351,14 @@ struct HeteroDeviceStats {
     std::size_t owned_layers = 0;
     std::size_t resident_layers = 0;
     std::size_t paged_layers = 0;
+    std::size_t owned_experts = 0;
+    std::size_t resident_slots = 0;
+    std::size_t paged_slots = 0;
+    std::vector<std::uint32_t> resident_layer_ids = {};
+    std::vector<std::uint32_t> paged_layer_ids = {};
+    HeteroVramPolicy requested_vram_policy = HeteroVramPolicy::lru;
+    std::uint64_t vram_residency_numerator = 0;
+    std::uint64_t vram_residency_denominator = 0;
     std::uint64_t model_non_expert_bytes = 0;
     std::uint64_t kv_and_ssm_bytes = 0;
     std::uint64_t compute_workspace_bytes = 0;
@@ -345,6 +372,9 @@ struct HeteroDeviceStats {
     std::size_t vram_slots = 0;
     double vram_residency_ratio = 0.0;
     double effective_vram_residency_ratio = 0.0;
+    MemoryRegime memory_regime = MemoryRegime::Q1FullRes;
+    std::uint32_t effective_paged_floor_pct = 0;
+    double paged_residency_ratio = 1.0;
     std::uint64_t requests = 0;
     std::uint64_t vram_hits = 0;
     std::uint64_t vram_evictions = 0;
@@ -717,6 +747,8 @@ struct AdrenoQuantRiskSummary {
 std::vector<std::string> format_adreno_quant_risk_warnings(const AdrenoQuantRiskSummary & summary,
                                                            bool has_adreno_q4k_ext,
                                                            bool has_full_unpack8_ext = false);
+std::optional<std::string> format_adreno_integer_dot_hint(const AdrenoQuantRiskSummary & summary,
+                                                          bool integer_dot_disabled);
 bool has_vulkan_adreno_q4k_ext() noexcept;
 bool has_vulkan_adreno_full_unpack8_ext() noexcept;
 
@@ -776,6 +808,27 @@ public:
     bool async_h2d_active() const noexcept;
     bool async_h2d_dual_branch_enabled() const noexcept;
     bool async_h2d_dual_branch_enabled_for_layer(std::size_t layer) const noexcept;
+    AsyncOverlapMode async_dual_branch_mode() const noexcept { return async_dual_branch_mode_; }
+    std::uint64_t context_instance_id() const noexcept { return context_instance_id_; }
+    bool dispatch_ops_frozen() const noexcept { return dispatch_ops_frozen_; }
+    const MoeTransferOps & transfer_ops() const noexcept { return transfer_ops_; }
+    BoundInstanceDispatchReceipt bound_dispatch_receipt() const;
+    bool bind_test_device_evict_ops(std::size_t dev_idx, const MoeEvictOps & ops) noexcept;
+    bool slot_rebalance_enabled() const noexcept { return slot_rebalance_enabled_; }
+    bool metal_direct_shared_enabled() const noexcept { return metal_direct_shared_enabled_; }
+    bool multi_seq_place_enabled() const noexcept { return multi_seq_place_enabled_; }
+    std::uint64_t vk_async_h2d_min_bytes_value() const noexcept { return vk_async_h2d_min_bytes_; }
+    const std::string & hotspot_profile_path_value() const noexcept { return hotspot_profile_path_; }
+    bool hotspot_prefill_vram_enabled() const noexcept { return hotspot_prefill_vram_enabled_; }
+    bool prefill_protect_decode_hot_enabled() const noexcept { return prefill_protect_decode_hot_enabled_; }
+    const std::string & trace_out_path_value() const noexcept { return trace_out_path_; }
+    bool stage_trace_enabled() const noexcept { return stage_trace_enabled_; }
+    bool l2_device_timing_enabled() const noexcept { return l2_device_timing_enabled_; }
+    bool route_block_trace_enabled() const noexcept { return route_block_trace_enabled_; }
+    bool roctx_enabled() const noexcept { return roctx_enabled_; }
+    bool cold_cpu_active() const noexcept { return cold_cpu_active_; }
+    static AsyncOverlapMode resolve_async_dual_branch_mode(
+        const std::optional<AsyncOverlapMode> & override_mode = std::nullopt) noexcept;
     ggml_tensor * merge_miss_branch(ggml_context * ctx,
                                     ggml_tensor * hot_experts,
                                     ggml_tensor * miss_experts) const;
@@ -970,6 +1023,9 @@ public:
     bool auto_direct_io_active() const noexcept { return auto_direct_io_active_; }
     bool cold_cpu_is_active() const noexcept { return cold_cpu_active_; }
     bool async_h2d_is_active() const noexcept { return stats_.async_h2d_active; }
+    std::uint64_t staging_allocated_bytes() const noexcept { return stats_.staging_bytes; }
+    bool direct_io_is_supported() const noexcept { return source_ != nullptr && source_->has_direct_io(); }
+    bool io_uring_is_active() const noexcept { return use_io_uring_; }
     PprPresetMode resolved_ppr_preset() const noexcept { return resolved_ppr_preset_; }
     ConfigSource resolved_cold_cpu_source() const noexcept { return resolved_cold_cpu_source_; }
     ConfigSource resolved_async_h2d_source() const noexcept { return resolved_async_h2d_source_; }
@@ -1071,63 +1127,19 @@ public:
 private:
     static constexpr std::size_t kMissing = SIZE_MAX;
 
-    struct SlotEntry {
-        std::size_t layer = kMissing;
-        std::size_t expert = 0;
-        std::uint64_t last_use = 0;
-        std::uint64_t grace_until_step = 0;
-        std::uint16_t reside_hits = 0;
-        bool occupied = false;
-        bool protected_hot = false;
-    };
+    using SlotEntry = Freq2qSlotEntry;
 
-    struct ClassStorage {
+    struct ClassStorage : public Freq2qBankState {
         std::array<ggml_backend_buffer_t, 3> buffers{nullptr, nullptr, nullptr};
         std::array<ggml_tensor *, 3> banks{nullptr, nullptr, nullptr};
         std::array<std::array<ggml_backend_buffer_t, 2>, 3> scale_buffers{};
         std::array<std::array<ggml_tensor *, 2>, 3> scale_banks{};
         std::array<std::array<std::size_t, 2>, 3> scale_rows{};
-        std::vector<SlotEntry> entries;
-        std::size_t slots = 0;
-        std::size_t occupied_count = 0;
         std::size_t guard_slot = 0;
-        std::size_t protected_cap = 0;
-        std::size_t protected_count = 0;
-        std::size_t weakest_prot_slot = SIZE_MAX;
-        std::uint16_t weakest_prot_freq = 0;
-        bool weakest_prot_valid = false;
-        mutable std::size_t free_scan_cursor = 0;
-        std::vector<std::uint32_t> prob_slots;
-        std::vector<std::int32_t> slot_prob_pos;
         std::array<std::size_t, 3> role_bytes{};
         std::size_t stride = 0;
         bool metal_direct_shared = false;
         std::array<unsigned char *, 3> metal_role_ptrs{nullptr, nullptr, nullptr};
-
-        void invalidate_weakest_prot() noexcept {
-            weakest_prot_valid = false;
-            weakest_prot_slot = SIZE_MAX;
-            weakest_prot_freq = 0;
-        }
-        void add_prob_slot(std::size_t s) {
-            if (s < slot_prob_pos.size() && slot_prob_pos[s] < 0) {
-                slot_prob_pos[s] = static_cast<std::int32_t>(prob_slots.size());
-                prob_slots.push_back(static_cast<std::uint32_t>(s));
-            }
-        }
-        void remove_prob_slot(std::size_t s) noexcept {
-            if (s < slot_prob_pos.size()) {
-                const std::int32_t pos = slot_prob_pos[s];
-                if (pos >= 0) {
-                    const std::size_t idx = static_cast<std::size_t>(pos);
-                    const std::uint32_t back = prob_slots.back();
-                    prob_slots[idx] = back;
-                    slot_prob_pos[back] = pos;
-                    prob_slots.pop_back();
-                    slot_prob_pos[s] = -1;
-                }
-            }
-        }
     };
 
     struct ResidentLayerStorage {
@@ -1157,9 +1169,16 @@ private:
         ggml_backend_buffer_type_t gpu_buft = nullptr;
         std::int32_t device_index = 0;
         DeviceInfo device_info{};
+        DeviceDisplayProbe display_probe{};
+        ResolvedDesktopVramGuard resolved_device_guard{};
+        AuthorizedDeviceBudgetSnapshot authorized_budget{};
+        std::uint32_t mem_pool_id = 0;
         DeviceVramBudgetPlan vram_budget{};
         DeviceSlotPoolPlan pool_plan{};
         HeteroVramPolicy effective_vram_policy = HeteroVramPolicy::lru;
+        bool effective_prefill_protect_decode_hot = false;
+        MoeEvictOps evict_ops{};
+        bool evict_ops_frozen = false;
         double vram_residency_ratio = 0.0;
         double effective_vram_residency_ratio = 0.0;
         std::size_t base_vram_slots = 0;
@@ -1275,10 +1294,25 @@ private:
     void compute_p0_io_percentiles(double & out_p50, double & out_p95) const noexcept;
     void maybe_promote_to_protected(const DeviceState & dev, ClassStorage & cls,
                                     std::size_t slot, std::size_t il, std::size_t expert);
+    void promote_to_protected_freq2q(const DeviceState & dev, ClassStorage & cls,
+                                     std::size_t slot, std::size_t il, std::size_t expert);
     std::size_t select_vram_victim(const DeviceState & dev, ClassStorage & cls, std::size_t il,
                                    bool allow_grace_override,
                                    bool * out_overrode_grace = nullptr,
                                    bool * out_cold_recycled = nullptr) const;
+    std::size_t select_vram_victim_cold_cpu(const DeviceState & dev, ClassStorage & cls, std::size_t il,
+                                            bool allow_grace_override,
+                                            bool * out_overrode_grace,
+                                            bool * out_cold_recycled) const;
+    std::size_t select_vram_victim_lru(const DeviceState & dev, ClassStorage & cls, std::size_t il,
+                                       bool allow_grace_override,
+                                       bool * out_overrode_grace,
+                                       bool * out_cold_recycled) const;
+    std::size_t select_vram_victim_freq2q(const DeviceState & dev, ClassStorage & cls, std::size_t il,
+                                          bool allow_grace_override,
+                                          bool * out_overrode_grace,
+                                          bool * out_cold_recycled) const;
+    void bind_and_freeze_instance_ops() noexcept;
     std::uint16_t coldest_vram_freq(const ClassStorage & cls, std::size_t il,
                                     bool respect_grace) const noexcept;
     void decay_frequencies() noexcept;
@@ -1569,6 +1603,14 @@ private:
     bool l1l2_antipingpong_enabled_ = true;
     std::string hotspot_profile_path_;
     bool hotspot_prefill_vram_enabled_ = true;
+    bool prefill_protect_decode_hot_enabled_ = false;
+    bool prefill_protect_decode_hot_explicit_ = false;
+    bool freq2q_promo_hysteresis_explicit_ = false;
+    bool freq2q_evict_cooldown_explicit_ = false;
+    bool freq2q_promo_grace_explicit_ = false;
+    bool freq2q_max_promo_per_layer_explicit_ = false;
+    bool current_step_is_decode_ = false;
+    std::size_t freq2q_prot_promos_this_layer_ = 0;
     bool hotspot_profile_loaded_ = false;
     bool hotspot_vram_prefilled_ = false;
     HotspotProfile hotspot_profile_{};
@@ -1653,10 +1695,15 @@ private:
     bool over_ram_disk_bound_ = false;
     bool multi_seq_place_enabled_ = false;
     double desktop_vram_max_pct_ = 0.0;
+    ResolvedRuntimeConfig desktop_policy_rt_{};
 
     // v0.5.0 3-level static gate & model fingerprint (used by PPRHOT01 hotspot profiles).
     AsyncOverlapMode async_overlap_mode_ = AsyncOverlapMode::auto_select;
     AsyncOverlapMode async_h2d_mode_ = AsyncOverlapMode::auto_select;
+    AsyncOverlapMode async_dual_branch_mode_ = AsyncOverlapMode::auto_select;
+    bool slot_rebalance_enabled_ = true;
+    bool metal_direct_shared_enabled_ = true;
+    RuntimeOptions::ScatteredConfigOverrides scattered_overrides_{};
     AsyncOverlapLevel async_overlap_level_ = AsyncOverlapLevel::level_0_bypass;
     std::uint64_t vk_async_h2d_min_bytes_ = 16ULL << 20;
     std::string spec_adaptive_d_mode_str_ = "auto";
@@ -1763,6 +1810,14 @@ private:
                                           std::size_t top_k,
                                           const std::int32_t * ids) noexcept;
     int last_lookup_node_idx_ = 0; // P1-3: wrap-around forward cursor for O(1) amortized GET_ROWS lookup
+    std::uint64_t context_instance_id_ = allocate_context_instance_id();
+    MoeTransferOps transfer_ops_{make_builtin_moe_transfer_ops("sync_ordinary")};
+    bool dispatch_ops_frozen_ = false;
+    std::string aos_cache_setting_ = "auto";
+    std::string aos_cache_dir_;
+    std::string aos_pack_scope_ = "all_moe";
+    std::uint64_t aos_pack_min_free_bytes_ = (2ULL << 30);
+    AosSidecarReceipt aos_sidecar_receipt_{};
     bool has_failure_ = false;
     Failure last_failure_ = Failure::compute;
     std::string last_error_;

@@ -14,6 +14,11 @@
 #include <string_view>
 
 namespace ppr {
+
+ColdCpuQuantParityReport verify_cold_cpu_quant_table_against_ggml_cpu() {
+    return verify_cold_cpu_quant_table(&cpu_supports_expert_type);
+}
+
 namespace {
 
 constexpr std::size_t graph_nodes = 32;

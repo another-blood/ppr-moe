@@ -1,21 +1,138 @@
 diff --git a/ggml/include/ggml-cuda.h b/ggml/include/ggml-cuda.h
-index 1cd81ee..baa99b3 100644
+index 1cd81ee..9a8f06a 100644
 --- a/ggml/include/ggml-cuda.h
 +++ b/ggml/include/ggml-cuda.h
-@@ -33,6 +33,9 @@ GGML_BACKEND_API bool ggml_backend_cuda_allreduce_tensor(ggml_backend_t * backen
+@@ -33,6 +33,14 @@ GGML_BACKEND_API bool ggml_backend_cuda_allreduce_tensor(ggml_backend_t * backen
  // pinned host buffer for use with the CPU backend for faster copies between CPU and GPU
  GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type(void);
  
 +// PPR optional HIP RDNA3/RDNA3.5 MMVQ tuning & Q4_K/Q5_K scales fix extension (ggml-ext/backends/hip/rdna3-mmvq.patch)
-+#define GGML_PPR_EXT_HIP_RDNA3_MMVQ_ABI 1
++#define GGML_PPR_EXT_HIP_RDNA3_MMVQ_ABI 2
++#define GGML_PPR_HIP_RDNA3_MMVQ_TUNE_MAX_BATCH    (1u << 0)
++#define GGML_PPR_HIP_RDNA3_MMVQ_TUNE_ROWS_PER_BLK (1u << 1)
++#define GGML_PPR_HIP_RDNA3_MMVQ_TUNE_DEFAULT      (GGML_PPR_HIP_RDNA3_MMVQ_TUNE_MAX_BATCH | GGML_PPR_HIP_RDNA3_MMVQ_TUNE_ROWS_PER_BLK)
++GGML_BACKEND_API void     ggml_backend_cuda_set_ppr_rdna3_mmvq_tuning(ggml_backend_t backend, uint32_t flags);
++GGML_BACKEND_API uint32_t ggml_backend_cuda_get_ppr_rdna3_mmvq_tuning(ggml_backend_t backend);
 +
  GGML_BACKEND_API int  ggml_backend_cuda_get_device_count(void);
  GGML_BACKEND_API void ggml_backend_cuda_get_device_description(int device, char * description, size_t description_size);
  GGML_BACKEND_API void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * total);
+diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
+index 5d581c0..1c0e3c7 100644
+--- a/ggml/src/ggml-cuda/common-context.cuh
++++ b/ggml/src/ggml-cuda/common-context.cuh
+@@ -236,6 +236,7 @@ struct ggml_backend_cuda_context {
+ 
+     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
+     std::unique_ptr<ggml_cuda_internal_async> internal_async;
++    uint32_t ppr_rdna3_mmvq_tuning_flags = GGML_PPR_HIP_RDNA3_MMVQ_TUNE_DEFAULT;
+ 
+     ~ggml_backend_cuda_context();
+ 
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 450c4f0..1933c29 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -153,7 +153,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
+     return use_mul_mat_vec_f;
+ }
+ 
+-bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
++bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, bool rdna3_tuned_max_batch) {
+     ggml_tensor *       src0 = tensor->src[0];
+     ggml_tensor *       src1 = tensor->src[1];
+     const ggml_tensor * dst  = tensor;
+@@ -176,7 +176,7 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
+         return false;
+     }
+ 
+-    if (tensor->op == GGML_OP_MUL_MAT_ID && dst->ne[2] > get_mmvq_mmid_max_batch(src0->type, cc)) {
++    if (tensor->op == GGML_OP_MUL_MAT_ID && dst->ne[2] > get_mmvq_mmid_max_batch(src0->type, cc, rdna3_tuned_max_batch)) {
+         return false;
+     }
+ 
+@@ -2037,9 +2037,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+     // a scaled matmul only takes part in the gate/up/GLU fusion, which passes its weight scale on
+     const bool scaled_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0);
+ 
++    const bool ppr_rdna3_tuned_max_batch = (cuda_ctx->ppr_rdna3_mmvq_tuning_flags & GGML_PPR_HIP_RDNA3_MMVQ_TUNE_MAX_BATCH) != 0u;
+     if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() &&
+             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
+-            ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 2]->src[1])) {
++            ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 2]->src[1], ppr_rdna3_tuned_max_batch)) {
+         const int outputs[] = { i + 2, i + 5 };
+         if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 6, outputs, 2)) {
+             ggml_tensor * routed = cgraph->nodes[i + 2];
+@@ -2352,7 +2353,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+                 break;
+             }
+ 
+-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n)) {
++            if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n, ppr_rdna3_tuned_max_batch)) {
+                 ggml_cuda_mm_fusion_args_host fusion_data{};
+                 fusion_data.gate       = gate_n->src[0];
+                 fusion_data.x_bias     = up_bias_tensor;
+@@ -2397,7 +2398,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+                 break;
+             }
+ 
+-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
++            if (ggml_cuda_should_fuse_mul_mat_vec_q(up, ppr_rdna3_tuned_max_batch)) {
+                 ggml_cuda_mm_fusion_args_host fusion_data{};
+                 fusion_data.gate       = gate->src[0];
+                 fusion_data.x_scale    = ggml_get_src_scale(up, 0);
+@@ -2495,7 +2496,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+             break;
+         }
+ 
+-        if (ggml_cuda_should_fuse_mul_mat_vec_q(mm_node)) {
++        if (ggml_cuda_should_fuse_mul_mat_vec_q(mm_node, ppr_rdna3_tuned_max_batch)) {
+             ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data);
+             fused_mul_mat_vec = true;
+             fused_node_count  = 2;
+diff --git a/ggml/src/ggml-cuda/fusion.cuh b/ggml/src/ggml-cuda/fusion.cuh
+index 5756178..230ff0f 100644
+--- a/ggml/src/ggml-cuda/fusion.cuh
++++ b/ggml/src/ggml-cuda/fusion.cuh
+@@ -24,7 +24,7 @@ bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
+                                           const bool          check_inputs = false);
+ 
+ // whether a mat-vec node can use the fused MMVQ path
+-bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor);
++bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, bool rdna3_tuned_max_batch = true);
+ 
+ // try and fuse nodes starting at node i and return the number of nodes to skip
+ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index ab73945..ee98474 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -588,9 +588,10 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+         static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
+         if (!use_mmq_few && ne2 <= MMVQ_MAX_BATCH_SIZE) {
+             if (ggml_is_quantized(src0->type)) {
+-                const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
++                const bool ppr_rdna3_tuned_max_batch = (ctx.ppr_rdna3_mmvq_tuning_flags & GGML_PPR_HIP_RDNA3_MMVQ_TUNE_MAX_BATCH) != 0u;
++                const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc, ppr_rdna3_tuned_max_batch);
+                 if (ne2 <= mmvq_mmid_max) {
+-                    const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
++                    const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst, ppr_rdna3_tuned_max_batch);
+                     ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr);
+                     return fold;
+                 }
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index e27db82..30b37bf 100644
+index e27db82..cf50892 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -266,7 +266,7 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_rdna1_rdna2(ggm
+     }
+ }
+ 
+-static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_rdna3(ggml_type type) {
++static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_rdna3(ggml_type type, bool tuned_max_batch = true) {
+     switch (type) {
+         case GGML_TYPE_IQ1_S:   return 6;
+         case GGML_TYPE_IQ1_M:   return 6;
 @@ -275,11 +275,11 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_rdna3(ggml_type
          case GGML_TYPE_IQ2_XXS: return 4;
          case GGML_TYPE_IQ3_S:   return 4;
@@ -25,26 +142,51 @@ index e27db82..30b37bf 100644
 -        case GGML_TYPE_Q4_K:    return 4;
 -        case GGML_TYPE_Q5_K:    return 4;
 -        case GGML_TYPE_Q6_K:    return 4;
-+        case GGML_TYPE_IQ4_NL:  return MMVQ_MAX_BATCH_SIZE;
-+        case GGML_TYPE_IQ4_XS:  return MMVQ_MAX_BATCH_SIZE;
-+        case GGML_TYPE_Q4_K:    return MMVQ_MAX_BATCH_SIZE;
-+        case GGML_TYPE_Q5_K:    return MMVQ_MAX_BATCH_SIZE;
-+        case GGML_TYPE_Q6_K:    return MMVQ_MAX_BATCH_SIZE;
++        case GGML_TYPE_IQ4_NL:  return tuned_max_batch ? MMVQ_MAX_BATCH_SIZE : 6;
++        case GGML_TYPE_IQ4_XS:  return tuned_max_batch ? MMVQ_MAX_BATCH_SIZE : 6;
++        case GGML_TYPE_Q4_K:    return tuned_max_batch ? MMVQ_MAX_BATCH_SIZE : 4;
++        case GGML_TYPE_Q5_K:    return tuned_max_batch ? MMVQ_MAX_BATCH_SIZE : 4;
++        case GGML_TYPE_Q6_K:    return tuned_max_batch ? MMVQ_MAX_BATCH_SIZE : 4;
          default:                return MMVQ_MAX_BATCH_SIZE;
      }
  }
-@@ -683,8 +683,8 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
+@@ -311,7 +311,7 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_rdna4(ggml_type
  }
  
- static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
+ // Host function: returns the max batch size for the current arch+type at runtime.
+-int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
++int get_mmvq_mmid_max_batch(ggml_type type, int cc, bool rdna3_tuned_max_batch) {
+     // NVIDIA: P100, Volta, Ada Lovelace, and Blackwell always use MMVQ for MUL_MAT_ID.
+     if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
+         cc = ggml_cuda_highest_compiled_arch(cc);
+@@ -330,7 +330,7 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
+             return get_mmvq_mmid_max_batch_rdna4(type);
+         }
+         if (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc)) {
+-            return get_mmvq_mmid_max_batch_rdna3(type);
++            return get_mmvq_mmid_max_batch_rdna3(type, rdna3_tuned_max_batch);
+         }
+         if (GGML_CUDA_CC_IS_RDNA1(cc) || GGML_CUDA_CC_IS_RDNA2(cc)) {
+             return get_mmvq_mmid_max_batch_rdna1_rdna2(type);
+@@ -682,9 +682,9 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
+     }
+ }
+ 
+-static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
 -    if (table_id == MMVQ_PARAMETERS_RDNA2) {
 -        switch (ncols_dst) { // tuned on Radeon RX 6600M (gfx1032)
-+    if (table_id == MMVQ_PARAMETERS_RDNA2 || table_id == MMVQ_PARAMETERS_RDNA3_0 || table_id == MMVQ_PARAMETERS_RDNA3_5) {
++static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1, bool rdna3_tuned_rows = true) {
++    if (table_id == MMVQ_PARAMETERS_RDNA2 || (rdna3_tuned_rows && (table_id == MMVQ_PARAMETERS_RDNA3_0 || table_id == MMVQ_PARAMETERS_RDNA3_5))) {
 +        switch (ncols_dst) { // tuned on RX 6600M (gfx1032), RX 7900 XT (gfx1100), Radeon 8060S (gfx1151)
              case 2:
              case 3:
              case 4:
-@@ -762,7 +762,7 @@ template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false,
+@@ -758,11 +758,11 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
+ }
+ 
+ // The type of dst is a runtime value: as a template parameter it would double the number of compiled kernels.
+-template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false>
++template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, bool rdna3_tuned_rows = true>
  __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
  static __global__ void mul_mat_vec_q(
          const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, void * dst_ptr,
@@ -53,6 +195,15 @@ index e27db82..30b37bf 100644
          uint32_t stride_col_dst, const uint3 channel_ratio, const uint32_t stride_channel_x,
          const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
          const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
+@@ -777,7 +777,7 @@ static __global__ void mul_mat_vec_q(
+     constexpr int vdr = get_vdr_mmvq(type);
+     constexpr mmvq_parameter_table_id table_id = get_device_table_id();
+     constexpr int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
+-    constexpr int rows_per_cuda_block = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
++    constexpr int rows_per_cuda_block = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps, rdna3_tuned_rows);
+     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+ 
+     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
 @@ -805,7 +805,7 @@ static __global__ void mul_mat_vec_q(
          const int32_t id = shared_expert ? 0 : ids[channel_dst];
          if (id < 0) {
@@ -142,7 +293,35 @@ index e27db82..30b37bf 100644
                  }
              }
          }
-@@ -1243,7 +1255,7 @@ static std::pair<dim3, dim3> calc_launch_params(
+@@ -1231,45 +1243,69 @@ static __global__ void mul_mat_vec_q_moe(
+ template<ggml_type type>
+ static std::pair<dim3, dim3> calc_launch_params(
+         const int ncols_dst, const int nrows_x, const int nchannels_dst, const int nsamples_or_ntokens,
+-        const int warp_size, const mmvq_parameter_table_id table_id, const bool small_k = false, const bool halve_iters = false) {
++        const int warp_size, const mmvq_parameter_table_id table_id, const bool small_k = false, const bool halve_iters = false, const bool rdna3_tuned_rows = true) {
+     const int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
+-    const int rpb = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
++    const int rpb = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps, rdna3_tuned_rows);
+     const int64_t nblocks = (nrows_x + rpb - 1) / rpb;
+     const dim3 block_nums(nblocks, nchannels_dst, nsamples_or_ntokens);
+     const dim3 block_dims(warp_size, nwarps, 1);
+     return {block_nums, block_dims};
+ }
+ 
++template<ggml_type type, int c_ncols_dst, bool small_k, bool halve_iters, bool rdna3_tuned_rows>
++static void mul_mat_vec_q_launch_variant(
++        const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, void * dst,
++        const ggml_type type_dst, const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x, const uint32_t stride_row_x, const uint32_t stride_col_y,
++        const uint32_t stride_col_dst, const uint3 channel_ratio, const uint32_t stride_channel_x,
++        const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
++        const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
++        const ggml_cuda_kernel_launch_params & launch_params, const uint32_t ids_stride) {
++    ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters, rdna3_tuned_rows>, launch_params,
++        vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y, nrows_x, stride_row_x, stride_col_y, stride_col_dst,
++        channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
++        sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
++}
++
  template<ggml_type type, int c_ncols_dst, bool small_k = false, bool halve_iters = false>
  static void mul_mat_vec_q_switch_fusion(
          const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, void * dst,
@@ -151,25 +330,58 @@ index e27db82..30b37bf 100644
          const uint32_t stride_col_dst, const uint3 channel_ratio, const uint32_t stride_channel_x,
          const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
          const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
-@@ -1256,7 +1268,7 @@ static void mul_mat_vec_q_switch_fusion(
+         const dim3 & block_nums, const dim3 & block_dims, const int nbytes_shared,
+-        const uint32_t ids_stride, cudaStream_t stream) {
++        const uint32_t ids_stride, cudaStream_t stream, bool rdna3_tuned_rows = true) {
+ 
+     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+     if constexpr (c_ncols_dst == 1) {
          if (has_fusion) {
              const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
-             ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters>, launch_params,
+-            ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters>, launch_params,
 -                 vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
++            ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters, true>, launch_params,
 +                 vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y, nrows_x, stride_row_x, stride_col_y, stride_col_dst,
                   channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
                   sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
              return;
-@@ -1267,7 +1279,7 @@ static void mul_mat_vec_q_switch_fusion(
+         }
++        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
++        ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters, true>, launch_params,
++            vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y, nrows_x, stride_row_x, stride_col_y, stride_col_dst,
++            channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
++            sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
++        return;
+     }
+ 
+     GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst=1");
  
      const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
-     ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters>, launch_params,
+-    ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters>, launch_params,
 -        vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
++    static constexpr decltype(&mul_mat_vec_q_launch_variant<type, c_ncols_dst, small_k, halve_iters, false>) kLaunchers[2] = {
++        &mul_mat_vec_q_launch_variant<type, c_ncols_dst, small_k, halve_iters, false>,
++        &mul_mat_vec_q_launch_variant<type, c_ncols_dst, small_k, halve_iters, true>,
++    };
++    kLaunchers[rdna3_tuned_rows ? 1u : 0u](
 +        vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y, nrows_x, stride_row_x, stride_col_y, stride_col_dst,
          channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
-         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
+-        sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
++        sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, launch_params, ids_stride);
  }
-@@ -1436,7 +1448,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
+ 
+ template <ggml_type type>
+@@ -1326,7 +1362,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
+         const int nchannels_x, const int nchannels_y, const int nchannels_dst,
+         const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
+         const int nsamples_x, const int nsamples_dst, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
+-        const int ids_stride, cudaStream_t stream) {
++        const int ids_stride, cudaStream_t stream, bool rdna3_tuned_rows = true) {
+ 
+     GGML_ASSERT(ncols_x % ggml_blck_size(type) == 0);
+     GGML_ASSERT(ncols_dst <= MMVQ_MAX_BATCH_SIZE);
+@@ -1436,7 +1472,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                  const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst + (fusion.shared_up != nullptr),
                                                                                nsamples_dst, warp_size, table_id, c_small_k, c_halve_iters);
                  mul_mat_vec_q_switch_fusion<type, c_ncols_dst, c_small_k, c_halve_iters>(
@@ -178,69 +390,321 @@ index e27db82..30b37bf 100644
                      channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
                      stride_sample_x, stride_sample_y, stride_sample_dst, dims.first, dims.second, 0, ids_stride,
                      stream);
-@@ -1453,7 +1465,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
+@@ -1452,59 +1488,59 @@ static void mul_mat_vec_q_switch_ncols_dst(
+         } break;
          case 2: {
              constexpr int c_ncols_dst = 2;
-             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
+-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
 -            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
++            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, false, false, rdna3_tuned_rows);
 +            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, nrows_x, stride_row_x, stride_col_y, stride_col_dst,
                   channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                   sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                  dims.first, dims.second, 0, ids_stride, stream);
-@@ -1461,7 +1473,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
+-                 dims.first, dims.second, 0, ids_stride, stream);
++                 dims.first, dims.second, 0, ids_stride, stream, rdna3_tuned_rows);
+         } break;
          case 3: {
              constexpr int c_ncols_dst = 3;
-             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
+-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
 -            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
++            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, false, false, rdna3_tuned_rows);
 +            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, nrows_x, stride_row_x, stride_col_y, stride_col_dst,
                   channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                   sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                  dims.first, dims.second, 0, ids_stride, stream);
-@@ -1469,7 +1481,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
+-                 dims.first, dims.second, 0, ids_stride, stream);
++                 dims.first, dims.second, 0, ids_stride, stream, rdna3_tuned_rows);
+         } break;
          case 4: {
              constexpr int c_ncols_dst = 4;
-             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
+-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
 -            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
++            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, false, false, rdna3_tuned_rows);
 +            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, nrows_x, stride_row_x, stride_col_y, stride_col_dst,
                   channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                   sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                  dims.first, dims.second, 0, ids_stride, stream);
-@@ -1477,7 +1489,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
+-                 dims.first, dims.second, 0, ids_stride, stream);
++                 dims.first, dims.second, 0, ids_stride, stream, rdna3_tuned_rows);
+         } break;
          case 5: {
              constexpr int c_ncols_dst = 5;
-             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
+-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
 -            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
++            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, false, false, rdna3_tuned_rows);
 +            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, nrows_x, stride_row_x, stride_col_y, stride_col_dst,
                   channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                   sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                  dims.first, dims.second, 0, ids_stride, stream);
-@@ -1485,7 +1497,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
+-                 dims.first, dims.second, 0, ids_stride, stream);
++                 dims.first, dims.second, 0, ids_stride, stream, rdna3_tuned_rows);
+         } break;
          case 6: {
              constexpr int c_ncols_dst = 6;
-             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
+-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
 -            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
++            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, false, false, rdna3_tuned_rows);
 +            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, nrows_x, stride_row_x, stride_col_y, stride_col_dst,
                   channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                   sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                  dims.first, dims.second, 0, ids_stride, stream);
-@@ -1493,7 +1505,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
+-                 dims.first, dims.second, 0, ids_stride, stream);
++                 dims.first, dims.second, 0, ids_stride, stream, rdna3_tuned_rows);
+         } break;
          case 7: {
              constexpr int c_ncols_dst = 7;
-             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
+-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
 -            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
++            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, false, false, rdna3_tuned_rows);
 +            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, nrows_x, stride_row_x, stride_col_y, stride_col_dst,
                   channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                   sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                  dims.first, dims.second, 0, ids_stride, stream);
-@@ -1501,7 +1513,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
+-                 dims.first, dims.second, 0, ids_stride, stream);
++                 dims.first, dims.second, 0, ids_stride, stream, rdna3_tuned_rows);
+         } break;
          case 8: {
              constexpr int c_ncols_dst = 8;
-             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
+-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
 -            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
++            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, false, false, rdna3_tuned_rows);
 +            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, nrows_x, stride_row_x, stride_col_y, stride_col_dst,
                   channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                   sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                  dims.first, dims.second, 0, ids_stride, stream);
+-                 dims.first, dims.second, 0, ids_stride, stream);
++                 dims.first, dims.second, 0, ids_stride, stream, rdna3_tuned_rows);
+         } break;
+         default:
+             GGML_ABORT("fatal error");
+@@ -1517,145 +1553,145 @@ static void mul_mat_vec_q_switch_type(
+         const int nchannels_x, const int nchannels_y, const int nchannels_dst,
+         const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
+         const int nsamples_x, const int nsamples_dst, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
+-        const int ids_stride, cudaStream_t stream) {
++        const int ids_stride, cudaStream_t stream, bool rdna3_tuned_rows = true) {
+     switch (type_x) {
+         case GGML_TYPE_Q1_0:
+             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q1_0>
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, rdna3_tuned_rows);
+             break;
+         case GGML_TYPE_Q2_0:
+             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q2_0>
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, rdna3_tuned_rows);
+             break;
+         case GGML_TYPE_Q4_0:
+             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q4_0>
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, rdna3_tuned_rows);
+             break;
+         case GGML_TYPE_Q4_1:
+             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q4_1>
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, rdna3_tuned_rows);
+             break;
+         case GGML_TYPE_Q5_0:
+             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q5_0>
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, rdna3_tuned_rows);
+             break;
+         case GGML_TYPE_Q5_1:
+             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q5_1>
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, rdna3_tuned_rows);
+             break;
+         case GGML_TYPE_Q8_0:
+             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q8_0>
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, rdna3_tuned_rows);
+             break;
+         case GGML_TYPE_MXFP4:
+             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_MXFP4>
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, rdna3_tuned_rows);
+             break;
+         case GGML_TYPE_NVFP4:
+             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_NVFP4>
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, rdna3_tuned_rows);
+             break;
+         case GGML_TYPE_Q2_K:
+             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q2_K>
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, rdna3_tuned_rows);
+             break;
+         case GGML_TYPE_Q3_K:
+             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q3_K>
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, rdna3_tuned_rows);
+             break;
+         case GGML_TYPE_Q4_K:
+             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q4_K>
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, rdna3_tuned_rows);
+             break;
+         case GGML_TYPE_Q5_K:
+             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q5_K>
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, rdna3_tuned_rows);
+             break;
+         case GGML_TYPE_Q6_K:
+             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q6_K>
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, rdna3_tuned_rows);
+             break;
+         case GGML_TYPE_IQ2_XXS:
+             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ2_XXS>
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, rdna3_tuned_rows);
+             break;
+         case GGML_TYPE_IQ2_XS:
+             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ2_XS>
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, rdna3_tuned_rows);
+             break;
+         case GGML_TYPE_IQ2_S:
+             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ2_S>
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, rdna3_tuned_rows);
+             break;
+         case GGML_TYPE_IQ3_XXS:
+             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ3_XXS>
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, rdna3_tuned_rows);
+             break;
+         case GGML_TYPE_IQ1_S:
+             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ1_S>
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, rdna3_tuned_rows);
+             break;
+         case GGML_TYPE_IQ1_M:
+             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ1_M>
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, rdna3_tuned_rows);
+             break;
+         case GGML_TYPE_IQ4_NL:
+             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ4_NL>
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, rdna3_tuned_rows);
+             break;
+         case GGML_TYPE_IQ4_XS:
+             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ4_XS>
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, rdna3_tuned_rows);
+             break;
+         case GGML_TYPE_IQ3_S:
+             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ3_S>
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, rdna3_tuned_rows);
+             break;
+         default:
+             GGML_ABORT("fatal error");
+@@ -1689,9 +1725,11 @@ void ggml_cuda_mul_mat_vec_q(
+ 
+     ggml_cuda_mm_fusion_args_device fusion_local{};
+ 
++    const bool ppr_rdna3_tuned_max_batch = (ctx.ppr_rdna3_mmvq_tuning_flags & GGML_PPR_HIP_RDNA3_MMVQ_TUNE_MAX_BATCH) != 0u;
++    const bool ppr_rdna3_tuned_rows      = (ctx.ppr_rdna3_mmvq_tuning_flags & GGML_PPR_HIP_RDNA3_MMVQ_TUNE_ROWS_PER_BLK) != 0u;
+     if (fusion) {
+         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+-        GGML_ASSERT( !ids || dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc));
++        GGML_ASSERT( !ids || dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc, ppr_rdna3_tuned_max_batch));
+         GGML_ASSERT(  ids || dst->ne[1] == 1);
+         // Scale fusion is only allowed for NVFP4 currently as the cost of checking this at run-time in the prologue is
+         // non-negligible for some models such as gpt-oss-20b
+@@ -1799,7 +1837,7 @@ void ggml_cuda_mul_mat_vec_q(
+         src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, dst->type, ne00,
+         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
+         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
+-        ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
++        ne03,              ne3,           s03, s13,              s3,               ids_stride, stream, ppr_rdna3_tuned_rows);
+ }
+ 
+ void ggml_cuda_op_mul_mat_vec_q(
+@@ -1825,10 +1863,27 @@ void ggml_cuda_op_mul_mat_vec_q(
+     const int stride_row_x = ne00 / ggml_blck_size(src0->type);
+     const int stride_col_y = src1_padded_row_size / QK8_1;
+ 
++    const bool ppr_rdna3_tuned_rows = (ctx.ppr_rdna3_mmvq_tuning_flags & GGML_PPR_HIP_RDNA3_MMVQ_TUNE_ROWS_PER_BLK) != 0u;
+     ggml_cuda_mm_fusion_args_device fusion_local{};
+     mul_mat_vec_q_switch_type(
+         src0_dd_i, src0->type, src1_ddq_i, nullptr, fusion_local, dst_dd_i, GGML_TYPE_F32, ne00, row_diff, src1_ncols, stride_row_x, stride_col_y, nrows_dst,
+-        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, stream);
++        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, stream, ppr_rdna3_tuned_rows);
+ 
+     GGML_UNUSED_VARS(src1, dst, src1_ddf_i, src1_ncols, src1_padded_row_size);
+ }
++
++extern "C" void ggml_backend_cuda_set_ppr_rdna3_mmvq_tuning(ggml_backend_t backend, uint32_t flags) {
++    if (!backend || !ggml_backend_is_cuda(backend) || !backend->context) {
++        return;
++    }
++    auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
++    ctx->ppr_rdna3_mmvq_tuning_flags = flags & GGML_PPR_HIP_RDNA3_MMVQ_TUNE_DEFAULT;
++}
++
++extern "C" uint32_t ggml_backend_cuda_get_ppr_rdna3_mmvq_tuning(ggml_backend_t backend) {
++    if (!backend || !ggml_backend_is_cuda(backend) || !backend->context) {
++        return 0u;
++    }
++    const auto * ctx = static_cast<const ggml_backend_cuda_context *>(backend->context);
++    return ctx->ppr_rdna3_mmvq_tuning_flags & GGML_PPR_HIP_RDNA3_MMVQ_TUNE_DEFAULT;
++}
+diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
+index 0fbe23d..5226aff 100644
+--- a/ggml/src/ggml-cuda/mmvq.cuh
++++ b/ggml/src/ggml-cuda/mmvq.cuh
+@@ -7,7 +7,7 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);
+ 
+ // Returns the maximum batch size for which MMVQ should be used for MUL_MAT_ID,
+ // based on the quantization type and GPU architecture (compute capability).
+-int get_mmvq_mmid_max_batch(ggml_type type, int cc);
++int get_mmvq_mmid_max_batch(ggml_type type, int cc, bool rdna3_tuned_max_batch = true);
+ 
+ void ggml_cuda_mul_mat_vec_q(ggml_backend_cuda_context & ctx,
+     const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
 diff --git a/ggml/src/ggml-cuda/vecdotq.cuh b/ggml/src/ggml-cuda/vecdotq.cuh
 index ea59486..67dd593 100644
 --- a/ggml/src/ggml-cuda/vecdotq.cuh

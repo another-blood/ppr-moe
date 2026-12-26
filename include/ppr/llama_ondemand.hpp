@@ -2,6 +2,7 @@
 
 #include "ppr/expert_prefetch.hpp"
 #include "ppr/expert_residency.hpp"
+#include "ppr/pass_joint_solver.hpp"
 #include "ppr/runtime_config.hpp"
 #include "ppr/slot_pool.hpp"
 #include "ppr/startup_capacity.hpp"
@@ -40,6 +41,9 @@ inline bool cpu_supports_expert_type(ggml_type type) noexcept {
     const auto * dot_traits = ggml_get_type_traits_cpu(traits->vec_dot_type);
     return dot_traits != nullptr && dot_traits->from_float != nullptr;
 }
+
+// Verifies the planner's static Cold-CPU quant table against live ggml_get_type_traits_cpu().
+ColdCpuQuantParityReport verify_cold_cpu_quant_table_against_ggml_cpu();
 
 using RouteObserver = ppr_route_observer_fn;
 

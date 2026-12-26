@@ -4,6 +4,28 @@
 namespace ppr {
 using namespace hetero_detail;
 
+AsyncOverlapMode HeteroExperts::resolve_async_dual_branch_mode(
+    const std::optional<AsyncOverlapMode> & override_mode) noexcept {
+    if (override_mode.has_value()) {
+        return *override_mode;
+    }
+    const char * v = std::getenv("PPR_ASYNC_DUAL_BRANCH");
+    if (v == nullptr || v[0] == '\0') {
+        return AsyncOverlapMode::auto_select;
+    }
+    if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 ||
+        std::strcmp(v, "false") == 0 || std::strcmp(v, "OFF") == 0 ||
+        std::strcmp(v, "FALSE") == 0) {
+        return AsyncOverlapMode::off;
+    }
+    if (std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0 ||
+        std::strcmp(v, "true") == 0 || std::strcmp(v, "ON") == 0 ||
+        std::strcmp(v, "TRUE") == 0) {
+        return AsyncOverlapMode::on;
+    }
+    return AsyncOverlapMode::auto_select;
+}
+
 void HeteroExperts::decay_frequencies() noexcept {
     for (auto & layer_f : expert_freq_) {
         for (auto & f : layer_f) {
@@ -49,74 +71,151 @@ void HeteroExperts::normalize_prefill_frequencies_for_decode() noexcept {
     }
 }
 
+namespace {
+
+void hetero_evict_promote_noop(void * /*owner*/,
+                               std::size_t /*dev_idx*/,
+                               std::size_t /*class_idx*/,
+                               std::size_t /*slot*/,
+                               std::size_t /*il*/,
+                               std::size_t /*expert*/) noexcept {}
+
+} // namespace
+
+void HeteroExperts::bind_and_freeze_instance_ops() noexcept {
+    if (dispatch_ops_frozen_) {
+        return;
+    }
+
+    auto promote_freq2q_trampoline = [](void * owner,
+                                        std::size_t dev_idx,
+                                        std::size_t class_idx,
+                                        std::size_t slot,
+                                        std::size_t il,
+                                        std::size_t expert) {
+        auto * self = static_cast<HeteroExperts *>(owner);
+        self->promote_to_protected_freq2q(
+            self->devices_[dev_idx], self->devices_[dev_idx].classes[class_idx], slot, il, expert);
+    };
+    auto victim_cold_cpu_trampoline = [](void * owner,
+                                         std::size_t dev_idx,
+                                         std::size_t class_idx,
+                                         std::size_t il,
+                                         bool allow_grace_override,
+                                         bool * out_overrode_grace,
+                                         bool * out_cold_recycled) -> std::size_t {
+        auto * self = static_cast<HeteroExperts *>(owner);
+        return self->select_vram_victim_cold_cpu(
+            self->devices_[dev_idx], self->devices_[dev_idx].classes[class_idx], il,
+            allow_grace_override, out_overrode_grace, out_cold_recycled);
+    };
+    auto victim_lru_trampoline = [](void * owner,
+                                    std::size_t dev_idx,
+                                    std::size_t class_idx,
+                                    std::size_t il,
+                                    bool allow_grace_override,
+                                    bool * out_overrode_grace,
+                                    bool * out_cold_recycled) -> std::size_t {
+        auto * self = static_cast<HeteroExperts *>(owner);
+        return self->select_vram_victim_lru(
+            self->devices_[dev_idx], self->devices_[dev_idx].classes[class_idx], il,
+            allow_grace_override, out_overrode_grace, out_cold_recycled);
+    };
+    auto victim_freq2q_trampoline = [](void * owner,
+                                       std::size_t dev_idx,
+                                       std::size_t class_idx,
+                                       std::size_t il,
+                                       bool allow_grace_override,
+                                       bool * out_overrode_grace,
+                                       bool * out_cold_recycled) -> std::size_t {
+        auto * self = static_cast<HeteroExperts *>(owner);
+        return self->select_vram_victim_freq2q(
+            self->devices_[dev_idx], self->devices_[dev_idx].classes[class_idx], il,
+            allow_grace_override, out_overrode_grace, out_cold_recycled);
+    };
+    auto prefill_decode_noop = [](void * /*owner*/) noexcept {};
+    auto prefill_decode_norm = [](void * owner) noexcept {
+        static_cast<HeteroExperts *>(owner)->normalize_prefill_frequencies_for_decode();
+    };
+
+    for (auto & ds : devices_) {
+        if (!ds.evict_ops_frozen && ds.evict_ops.on_hit_promote == nullptr &&
+            ds.evict_ops.select_victim == nullptr) {
+            MoeEvictOps ops{};
+            const bool has_paged_slots = (ds.dev_stats.paged_slots > 0u && !ds.dev_stats.paged_layer_ids.empty());
+            if (!has_paged_slots) {
+                ops.strategy_id          = "none";
+                ops.on_hit_promote       = &hetero_evict_promote_noop;
+                ops.select_victim        = victim_lru_trampoline;
+                ops.on_prefill_to_decode = prefill_decode_noop;
+            } else if (ds.effective_vram_policy == HeteroVramPolicy::freq_2q) {
+                ops.strategy_id          = "freq_2q";
+                ops.on_hit_promote       = promote_freq2q_trampoline;
+                ops.select_victim        = ds.cold_cpu_active ? victim_cold_cpu_trampoline : victim_freq2q_trampoline;
+                ops.on_prefill_to_decode = prefill_decode_norm;
+            } else {
+                ops.strategy_id          = "lru";
+                ops.on_hit_promote       = &hetero_evict_promote_noop;
+                ops.select_victim        = ds.cold_cpu_active ? victim_cold_cpu_trampoline : victim_lru_trampoline;
+                ops.on_prefill_to_decode = prefill_decode_noop;
+            }
+            ds.evict_ops = ops;
+        }
+        ds.evict_ops_frozen = true;
+    }
+
+    if (!stats_.async_h2d_active) {
+        transfer_ops_ = make_builtin_moe_transfer_ops("sync_ordinary");
+    } else if (!async_h2d_dual_branch_enabled()) {
+        transfer_ops_ = make_builtin_moe_transfer_ops("single_stream_async_h2d");
+    } else if (ggml_ext::SchedBridge::has_conditional_skip_node()) {
+        transfer_ops_ = make_builtin_moe_transfer_ops("dual_branch_sched_skip");
+    } else {
+        transfer_ops_ = make_builtin_moe_transfer_ops("dual_branch_ordinary_add");
+    }
+    dispatch_ops_frozen_ = true;
+}
+
 void HeteroExperts::maybe_promote_to_protected(const DeviceState & dev, ClassStorage & cls,
                                                std::size_t slot, std::size_t il, std::size_t expert) {
+    if (dev.evict_ops_frozen && dev.evict_ops.on_hit_promote != nullptr &&
+        !devices_.empty() &&
+        &dev >= devices_.data() && &dev < devices_.data() + devices_.size() &&
+        !dev.classes.empty() &&
+        &cls >= dev.classes.data() && &cls < dev.classes.data() + dev.classes.size()) {
+        const std::size_t dev_idx = static_cast<std::size_t>(&dev - devices_.data());
+        const std::size_t class_idx = static_cast<std::size_t>(&cls - dev.classes.data());
+        dev.evict_ops.on_hit_promote(this, dev_idx, class_idx, slot, il, expert);
+        return;
+    }
+    promote_to_protected_freq2q(dev, cls, slot, il, expert);
+}
+
+void HeteroExperts::promote_to_protected_freq2q(const DeviceState & dev, ClassStorage & cls,
+                                                std::size_t slot, std::size_t il, std::size_t expert) {
     if (dev.effective_vram_policy != HeteroVramPolicy::freq_2q || cls.protected_cap == 0) {
         return;
     }
-    auto & ent = cls.entries[slot];
-    if (ent.protected_hot) {
-        return;
-    }
-    const std::uint16_t my_freq = expert_freq_[il][expert];
-    if (my_freq < 8) {
-        return;
-    }
-    if (cls.protected_count < cls.protected_cap) {
-        cls.remove_prob_slot(slot);
-        ent.protected_hot = true;
-        ++cls.protected_count;
-        cls.invalidate_weakest_prot();
-        return;
-    }
-    // O(1) fast path via cached weakest Protected slot: between frequency decays, frequencies
-    // are monotonically non-decreasing, so cached weakest_prot_freq is a valid lower bound on
-    // every Protected slot's frequency.
-    if (cls.weakest_prot_valid && cls.weakest_prot_slot < cls.slots) {
-        const auto & wc = cls.entries[cls.weakest_prot_slot];
-        if (wc.occupied && wc.protected_hot && cls.weakest_prot_slot != slot) {
-            const std::uint16_t live_wf = expert_freq_[wc.layer][wc.expert];
-            if (my_freq <= cls.weakest_prot_freq) {
-                return;
-            }
-            if (live_wf == cls.weakest_prot_freq) {
-                const std::size_t weakest = cls.weakest_prot_slot;
-                cls.entries[weakest].protected_hot = false;
-                cls.add_prob_slot(weakest);
-                cls.remove_prob_slot(slot);
-                ent.protected_hot = true;
-                cls.invalidate_weakest_prot();
-                return;
-            }
-        }
-        cls.invalidate_weakest_prot();
-    }
-    std::size_t weakest = kMissing;
-    std::uint16_t weakest_freq = UINT16_MAX;
-    std::uint64_t weakest_use = UINT64_MAX;
-    for (std::size_t s = 0; s < cls.slots; ++s) {
-        const auto & cand = cls.entries[s];
-        if (!cand.occupied || !cand.protected_hot || s == slot) {
-            continue;
-        }
-        const std::uint16_t cf = expert_freq_[cand.layer][cand.expert];
-        if (cf < weakest_freq || (cf == weakest_freq && cand.last_use < weakest_use)) {
-            weakest = s;
-            weakest_freq = cf;
-            weakest_use = cand.last_use;
-        }
-    }
-    if (weakest != kMissing && my_freq > weakest_freq) {
-        cls.entries[weakest].protected_hot = false;
-        cls.add_prob_slot(weakest);
-        cls.remove_prob_slot(slot);
-        ent.protected_hot = true;
-        cls.invalidate_weakest_prot();
-    } else if (weakest != kMissing) {
-        cls.weakest_prot_slot = weakest;
-        cls.weakest_prot_freq = weakest_freq;
-        cls.weakest_prot_valid = true;
-    }
+    Freq2qPolicyParams params{};
+    params.promo_hysteresis = config_.vram_promo_hysteresis;
+    params.evict_cooldown_steps = config_.vram_evict_cooldown_steps;
+    params.promo_grace_steps = config_.vram_promo_grace_steps;
+    params.max_promo_per_layer = config_.max_promotions_per_layer;
+    params.promo_hysteresis_explicit = freq2q_promo_hysteresis_explicit_;
+    params.evict_cooldown_explicit = freq2q_evict_cooldown_explicit_;
+    params.promo_grace_explicit = freq2q_promo_grace_explicit_;
+    params.max_promo_per_layer_explicit = freq2q_max_promo_per_layer_explicit_;
+    params.prefill_protect_decode_hot = dev.effective_prefill_protect_decode_hot;
+    params.l1l2_antipingpong = l1l2_antipingpong_enabled_;
+
+    Freq2qPromoteCounters counters{};
+    (void) freq2q_promote_to_protected(
+        cls, slot, il, expert, expert_freq_, &cs_cooldown_until_step_, decode_steps_,
+        params, current_step_is_decode_, freq2q_prot_promos_this_layer_, counters);
+    stats_.vram_promotions += counters.vram_promotions;
+    stats_.vram_promo_blocked_cooldown += counters.promo_blocked_cooldown;
+    stats_.vram_promo_blocked_hysteresis += counters.promo_blocked_hysteresis;
+    stats_.vram_grace_overrides += counters.grace_overrides;
 }
 
 std::uint16_t HeteroExperts::coldest_vram_freq(const ClassStorage & cls, std::size_t il,
@@ -146,6 +245,31 @@ std::size_t HeteroExperts::select_vram_victim(const DeviceState & dev, ClassStor
                                               bool allow_grace_override,
                                               bool * out_overrode_grace,
                                               bool * out_cold_recycled) const {
+    if (dev.evict_ops_frozen && dev.evict_ops.select_victim != nullptr &&
+        !devices_.empty() &&
+        &dev >= devices_.data() && &dev < devices_.data() + devices_.size() &&
+        !dev.classes.empty() &&
+        &cls >= dev.classes.data() && &cls < dev.classes.data() + dev.classes.size()) {
+        const std::size_t dev_idx = static_cast<std::size_t>(&dev - devices_.data());
+        const std::size_t class_idx = static_cast<std::size_t>(&cls - dev.classes.data());
+        return dev.evict_ops.select_victim(
+            const_cast<HeteroExperts *>(this), dev_idx, class_idx, il,
+            allow_grace_override, out_overrode_grace, out_cold_recycled);
+    }
+    if (dev.cold_cpu_active) {
+        return select_vram_victim_cold_cpu(dev, cls, il, allow_grace_override, out_overrode_grace, out_cold_recycled);
+    }
+    if (dev.effective_vram_policy == HeteroVramPolicy::lru || cls.protected_cap == 0) {
+        return select_vram_victim_lru(dev, cls, il, allow_grace_override, out_overrode_grace, out_cold_recycled);
+    }
+    return select_vram_victim_freq2q(dev, cls, il, allow_grace_override, out_overrode_grace, out_cold_recycled);
+}
+
+std::size_t HeteroExperts::select_vram_victim_cold_cpu(const DeviceState & /*dev*/, ClassStorage & cls,
+                                                       std::size_t il,
+                                                       bool allow_grace_override,
+                                                       bool * out_overrode_grace,
+                                                       bool * out_cold_recycled) const {
     if (out_overrode_grace) {
         *out_overrode_grace = false;
     }
@@ -153,8 +277,6 @@ std::size_t HeteroExperts::select_vram_victim(const DeviceState & dev, ClassStor
         *out_cold_recycled = false;
     }
 
-    // Track a guaranteed-progress fallback victim among unused slots currently inside their
-    // promotion grace window so mandatory GPU demand NEVER deadlocks when CS is full.
     std::size_t grace_victim = kMissing;
     std::uint16_t grace_min_freq = UINT16_MAX;
     std::uint64_t grace_oldest = UINT64_MAX;
@@ -167,164 +289,14 @@ std::size_t HeteroExperts::select_vram_victim(const DeviceState & dev, ClassStor
         }
     };
 
-    if (dev.cold_cpu_active) {
-        // Under Cold-CPU mode, VRAM holds the hottest resident experts:
-        // Priority 0: free slot;
-        // Priority 1: lowest decayed freq non-grace slot (tie-break oldest);
-        // Priority 2 (mandatory fallback): lowest decayed freq grace-protected unused slot.
-        std::size_t victim = kMissing;
-        std::uint16_t min_freq = UINT16_MAX;
-        std::uint64_t oldest = UINT64_MAX;
-        for (std::size_t s = 0; s < cls.slots; ++s) {
-            const auto & ent = cls.entries[s];
-            if (!ent.occupied) {
-                return s;
-            }
-            if (ent.layer == il && seen_gen_[ent.expert] == current_gen_) {
-                continue;
-            }
-            if (ent.grace_until_step > decode_steps_) {
-                consider_grace(s, ent);
-                continue;
-            }
-            const std::uint16_t cf = expert_freq_[ent.layer][ent.expert];
-            if (cf < min_freq || (cf == min_freq && ent.last_use < oldest)) {
-                min_freq = cf;
-                oldest = ent.last_use;
-                victim = s;
-            }
-        }
-        if (victim != kMissing) {
-            return victim;
-        }
-        if (allow_grace_override && grace_victim != kMissing) {
-            if (out_overrode_grace) {
-                *out_overrode_grace = true;
-            }
-            return grace_victim;
-        }
-        return kMissing;
-    }
-
-    if (dev.effective_vram_policy == HeteroVramPolicy::lru || cls.protected_cap == 0) {
-        std::size_t victim = kMissing;
-        std::uint64_t oldest = UINT64_MAX;
-        for (std::size_t s = 0; s < cls.slots; ++s) {
-            const auto & ent = cls.entries[s];
-            if (!ent.occupied) {
-                return s;
-            }
-            if (ent.layer == il && seen_gen_[ent.expert] == current_gen_) {
-                continue;
-            }
-            if (ent.grace_until_step > decode_steps_) {
-                consider_grace(s, ent);
-                continue;
-            }
-            if (ent.last_use < oldest) {
-                oldest = ent.last_use;
-                victim = s;
-            }
-        }
-        if (victim != kMissing) {
-            return victim;
-        }
-        if (allow_grace_override && grace_victim != kMissing) {
-            if (out_overrode_grace) {
-                *out_overrode_grace = true;
-            }
-            return grace_victim;
-        }
-        return kMissing;
-    }
-
-    // O(1) amortized free-slot lookup before scanning occupied entries.
-    if (cls.occupied_count < cls.slots && cls.slots > 0) {
-        std::size_t cur = cls.free_scan_cursor % cls.slots;
-        for (std::size_t step = 0; step < cls.slots; ++step) {
-            const std::size_t s = (cur + step) % cls.slots;
-            if (!cls.entries[s].occupied) {
-                cls.free_scan_cursor = (s + 1) % cls.slots;
-                return s;
-            }
-        }
-    }
-
-    // Frequency-protected 2Q (+ v0.6.2 S3-FIFO anti-pingpong cold-probation recycling):
-    // Priority 0: free (handled above)
-    // Priority 1 (when l1l2_antipingpong_enabled_): 1-hit transient cold Probation (reside_hits<=1 && freq<=4),
-    //             recycled immediately so one-hit cold experts don't evict warm multi-hit experts
-    // Priority 2: weakest non-grace Probation (frequency-first with LRU tie-break when antipingpong enabled;
-    //             pure LRU otherwise)
-    // Priority 3: weakest non-grace Protected (lowest freq, oldest tie-break)
-    // Priority 4 (mandatory fallback): weakest grace-protected unused slot.
-    std::size_t cold_prob_victim = kMissing;
-    std::uint16_t cold_prob_min_freq = UINT16_MAX;
-    std::uint64_t cold_prob_oldest = UINT64_MAX;
-    std::size_t prob_victim = kMissing;
-    std::uint16_t prob_min_freq = UINT16_MAX;
-    std::uint64_t prob_oldest = UINT64_MAX;
-
-    // Fast path: scan only Probation slots (~12.5% of cls.slots, 8x faster on large shared pools).
-    for (const std::uint32_t s_u32 : cls.prob_slots) {
-        const std::size_t s = static_cast<std::size_t>(s_u32);
-        const auto & ent = cls.entries[s];
-        if (!ent.occupied) {
-            return s;
-        }
-        if (ent.protected_hot) {
-            continue;
-        }
-        if (ent.layer == il && seen_gen_[ent.expert] == current_gen_) {
-            continue;
-        }
-        if (ent.grace_until_step > decode_steps_) {
-            consider_grace(s, ent);
-            continue;
-        }
-        const std::uint16_t cf = expert_freq_[ent.layer][ent.expert];
-        if (l1l2_antipingpong_enabled_) {
-            if (ent.reside_hits <= 1U && cf <= 4U) {
-                if (cf < cold_prob_min_freq || (cf == cold_prob_min_freq && ent.last_use < cold_prob_oldest)) {
-                    cold_prob_min_freq = cf;
-                    cold_prob_oldest = ent.last_use;
-                    cold_prob_victim = s;
-                }
-            }
-            if (cf < prob_min_freq || (cf == prob_min_freq && ent.last_use < prob_oldest)) {
-                prob_min_freq = cf;
-                prob_oldest = ent.last_use;
-                prob_victim = s;
-            }
-        } else {
-            if (ent.last_use < prob_oldest) {
-                prob_oldest = ent.last_use;
-                prob_victim = s;
-            }
-        }
-    }
-    if (l1l2_antipingpong_enabled_ && cold_prob_victim != kMissing) {
-        if (out_cold_recycled) {
-            *out_cold_recycled = true;
-        }
-        return cold_prob_victim;
-    }
-    if (prob_victim != kMissing) {
-        return prob_victim;
-    }
-
-    // Fallback: no evictable non-grace Probation slot; scan Protected slots for Priority 3 / Priority 4.
-    std::size_t prot_victim = kMissing;
-    std::uint16_t prot_min_freq = UINT16_MAX;
-    std::uint64_t prot_oldest = UINT64_MAX;
+    std::size_t victim = kMissing;
+    std::uint16_t min_freq = UINT16_MAX;
+    std::uint64_t oldest = UINT64_MAX;
     for (std::size_t s = 0; s < cls.slots; ++s) {
         const auto & ent = cls.entries[s];
         if (!ent.occupied) {
             return s;
         }
-        if (!ent.protected_hot) {
-            continue;
-        }
         if (ent.layer == il && seen_gen_[ent.expert] == current_gen_) {
             continue;
         }
@@ -333,15 +305,14 @@ std::size_t HeteroExperts::select_vram_victim(const DeviceState & dev, ClassStor
             continue;
         }
         const std::uint16_t cf = expert_freq_[ent.layer][ent.expert];
-        if (cf < prot_min_freq || (cf == prot_min_freq && ent.last_use < prot_oldest)) {
-            prot_min_freq = cf;
-            prot_oldest = ent.last_use;
-            prot_victim = s;
+        if (cf < min_freq || (cf == min_freq && ent.last_use < oldest)) {
+            min_freq = cf;
+            oldest = ent.last_use;
+            victim = s;
         }
     }
-    const std::size_t regular = prot_victim;
-    if (regular != kMissing) {
-        return regular;
+    if (victim != kMissing) {
+        return victim;
     }
     if (allow_grace_override && grace_victim != kMissing) {
         if (out_overrode_grace) {
@@ -350,6 +321,74 @@ std::size_t HeteroExperts::select_vram_victim(const DeviceState & dev, ClassStor
         return grace_victim;
     }
     return kMissing;
+}
+
+std::size_t HeteroExperts::select_vram_victim_lru(const DeviceState & /*dev*/, ClassStorage & cls,
+                                                  std::size_t il,
+                                                  bool allow_grace_override,
+                                                  bool * out_overrode_grace,
+                                                  bool * out_cold_recycled) const {
+    if (out_overrode_grace) {
+        *out_overrode_grace = false;
+    }
+    if (out_cold_recycled) {
+        *out_cold_recycled = false;
+    }
+
+    std::size_t grace_victim = kMissing;
+    std::uint16_t grace_min_freq = UINT16_MAX;
+    std::uint64_t grace_oldest = UINT64_MAX;
+    auto consider_grace = [&](std::size_t s, const SlotEntry & ent) {
+        const std::uint16_t cf = expert_freq_[ent.layer][ent.expert];
+        if (cf < grace_min_freq || (cf == grace_min_freq && ent.last_use < grace_oldest)) {
+            grace_min_freq = cf;
+            grace_oldest = ent.last_use;
+            grace_victim = s;
+        }
+    };
+
+    std::size_t victim = kMissing;
+    std::uint64_t oldest = UINT64_MAX;
+    for (std::size_t s = 0; s < cls.slots; ++s) {
+        const auto & ent = cls.entries[s];
+        if (!ent.occupied) {
+            return s;
+        }
+        if (ent.layer == il && seen_gen_[ent.expert] == current_gen_) {
+            continue;
+        }
+        if (ent.grace_until_step > decode_steps_) {
+            consider_grace(s, ent);
+            continue;
+        }
+        if (ent.last_use < oldest) {
+            oldest = ent.last_use;
+            victim = s;
+        }
+    }
+    if (victim != kMissing) {
+        return victim;
+    }
+    if (allow_grace_override && grace_victim != kMissing) {
+        if (out_overrode_grace) {
+            *out_overrode_grace = true;
+        }
+        return grace_victim;
+    }
+    return kMissing;
+}
+
+std::size_t HeteroExperts::select_vram_victim_freq2q(const DeviceState & dev, ClassStorage & cls,
+                                                     std::size_t il,
+                                                     bool allow_grace_override,
+                                                     bool * out_overrode_grace,
+                                                     bool * out_cold_recycled) const {
+    if (cls.protected_cap == 0) {
+        return select_vram_victim_lru(dev, cls, il, allow_grace_override, out_overrode_grace, out_cold_recycled);
+    }
+    return freq2q_select_victim(
+        cls, il, seen_gen_, current_gen_, expert_freq_, decode_steps_,
+        l1l2_antipingpong_enabled_, allow_grace_override, out_overrode_grace, out_cold_recycled);
 }
 
 
@@ -436,7 +475,7 @@ bool HeteroExperts::on_copy_slot_map(ggml_backend_t backend, const ggml_tensor *
 
         const std::size_t n_experts = source_->layer_experts(il);
 
-        const bool use_async_h2d = async_h2d_active();
+        const bool use_async_h2d = dispatch_ops_frozen_ ? transfer_ops_.async_h2d_enabled : async_h2d_active();
         ids_buf_.resize(n_ids);
         {
             RoctxScope roctx_sync(roctx_range_push_fn_, roctx_range_pop_fn_,
@@ -467,6 +506,8 @@ bool HeteroExperts::on_copy_slot_map(ggml_backend_t backend, const ggml_tensor *
         // single-token operator constraints (Cold-CPU, single-token router signal tap, lookahead).
         const bool is_decode_step = (batch_phase_ == HeteroBatchPhase::decode);
         const bool is_single_tok_decode = (is_decode_step && n_tokens == 1 && !spec_verify_batch_);
+        current_step_is_decode_ = is_decode_step;
+        freq2q_prot_promos_this_layer_ = 0;
         auto & st_bkt = is_decode_step ? stats_.stage_decode : stats_.stage_prefill;
         if (stage_trace_enabled_) {
             ++st_bkt.callbacks;
@@ -940,7 +981,11 @@ bool HeteroExperts::on_copy_slot_map(ggml_backend_t backend, const ggml_tensor *
                     } else {
                         cls.remove_prob_slot(victim);
                     }
-                    if (use_cold_cpu_this_layer && config_.vram_evict_cooldown_steps > 0) {
+                    if ((use_cold_cpu_this_layer ||
+                         (is_decode_step && freq2q_evict_cooldown_explicit_)) &&
+                        config_.vram_evict_cooldown_steps > 0 &&
+                        ev_layer < cs_cooldown_until_step_.size() &&
+                        ev_expert < cs_cooldown_until_step_[ev_layer].size()) {
                         cs_cooldown_until_step_[ev_layer][ev_expert] =
                             decode_steps_ + config_.vram_evict_cooldown_steps;
                     }
@@ -1091,19 +1136,18 @@ bool HeteroExperts::on_copy_slot_map(ggml_backend_t backend, const ggml_tensor *
             // and GPU misses), launch zero-copy pinned-HS misses immediately on ppr_h2d_stream,
             // upload hot_slot_map WITHOUT syncing ppr_h2d_stream, and return so GPU Split B
             // (Hot VRAM experts) executes concurrently with Callback 2's HS/NVMe + H2D wave!
-            static const bool dual_branch_disabled = []() {
-                const char * v = std::getenv("PPR_ASYNC_DUAL_BRANCH");
-                return v != nullptr &&
-                       (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 ||
-                        std::strcmp(v, "false") == 0 || std::strcmp(v, "OFF") == 0);
-            }();
             const bool has_dual_graph =
                 (virt_il < miss_branch_nodes_.size() && !miss_branch_nodes_[virt_il].empty());
             const bool has_h2d_misses = !demand_miss_indices_.empty();
+            const bool has_hits = (layer_vram_hits + layer_l2_hits > 0);
             const bool engage_dual_branch =
-                !dual_branch_disabled &&
-                has_dual_graph && use_layer_async_h2d && is_decode_step &&
-                (layer_vram_hits + layer_l2_hits > 0) && has_h2d_misses;
+                (dispatch_ops_frozen_ && transfer_ops_.should_engage_dual_branch != nullptr)
+                    ? transfer_ops_.should_engage_dual_branch(
+                          &transfer_ops_, has_dual_graph, use_layer_async_h2d,
+                          is_decode_step, has_hits, has_h2d_misses)
+                    : (async_dual_branch_mode_ != AsyncOverlapMode::off &&
+                       has_dual_graph && use_layer_async_h2d && is_decode_step &&
+                       has_hits && has_h2d_misses);
 
             if (engage_dual_branch) {
                 // Fast-path: submit already-ready pinned Host HS direct DMAs immediately onto
